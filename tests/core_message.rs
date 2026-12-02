@@ -18,6 +18,61 @@ fn request() -> Message {
         content: "literal JSON quote \" newline\n中文 $(no shell)".into(),
     }
 }
+
+#[test]
+fn antigravity_core_dispatch_uses_the_native_idle_gate_and_hook_receipt() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    let transport = agy_hook::HookTransport::new(&binding.worker.context.instance, "native-worker");
+    set_antigravity_status(&fixture, "idle");
+    let message = request();
+    let receipt = message::send(&binding, &message, &transport).unwrap();
+    assert_eq!(receipt.transport, "hook-injected");
+    assert!(receipt.native_turn.is_none());
+    let output = transport.reply.take().unwrap();
+    let text = output["injectSteps"][0]["userMessage"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(text).unwrap(),
+        serde_json::json!(receipt.envelope)
+    );
+    let ticket = transport.ticket.take().unwrap();
+    assert_eq!(
+        fixture.sends(),
+        [serde_json::json!({"terminal":"t1","text":ticket,"force":false,"wait":false,"if":"idle"})]
+    );
+}
+
+#[test]
+fn antigravity_core_never_types_while_the_native_status_is_unknown_or_blocked() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    assert!(message::send(&binding, &request(), &Native).is_err());
+    set_antigravity_status(&fixture, "blocked");
+    assert!(message::send(&binding, &request(), &Native).is_err());
+    assert!(fixture.sends().is_empty());
+}
+
+#[test]
+fn antigravity_core_preserves_native_permission_refusal_even_after_done() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    set_antigravity_status(&fixture, "done");
+    fixture.state.lock().unwrap()["mode"] = serde_json::json!("blocked");
+    let denied = message::send(&binding, &request(), &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(denied.contains("native dialog needs attention"));
+    let sent = fixture.sends();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["force"], false);
+    assert!(sent[0].get("if").is_none());
+}
+
+fn set_antigravity_status(fixture: &Fixture, status: &str) {
+    let mut state = fixture.state.lock().unwrap();
+    state["t1"]["reported"] = serde_json::json!(true);
+    state["t1"]["status"] = serde_json::json!({"app":"agy","state":status});
+}
 #[test]
 fn native_socket_protocol_delivers_both_directions_without_cli_autostart_or_state_fields() {
     let fixture = Fixture::new();
@@ -565,3 +620,5 @@ fn core_guard_prefix_rejects_malformed_values_and_still_checks_the_agent_executa
     }
     assert!(fixture.sends().is_empty());
 }
+#[path = "support/agy_hook.rs"]
+mod agy_hook;

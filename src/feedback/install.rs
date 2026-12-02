@@ -1,4 +1,4 @@
-//! Edits only marked CrewMoor handlers in the two native user-level JSON files.
+//! Edits only marked CrewMoor handlers in native user-level JSON files.
 use super::{event, model};
 use crate::{Result, config::AgentKind};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,8 @@ use std::{
 
 const MARKER: &str = ": crewmoor-feedback-v1; exec ";
 const LABEL: &str = "CrewMoor feedback (v1)";
+const ANTIGRAVITY_BLOCK: &str = "crewmoor-feedback-v1";
+const ANTIGRAVITY_EVENTS: [&str; 3] = ["SessionStart", "Stop", "PreInvocation"];
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Plan {
@@ -30,6 +32,7 @@ pub fn user_path(agent: &AgentKind) -> Result<PathBuf> {
     let (variable, fallback, file) = match agent {
         AgentKind::Codex => ("CODEX_HOME", ".codex", "hooks.json"),
         AgentKind::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
+        AgentKind::Antigravity => ("ANTIGRAVITY_CLI_CONFIG_DIR", ".gemini/config", "hooks.json"),
         AgentKind::OpenCode => {
             return Err("OpenCode uses its native session API, not user hooks".into());
         }
@@ -47,14 +50,20 @@ pub fn handler(agent: &AgentKind, registry: &Path, binary: &Path) -> Value {
         agent.name(),
         quote(registry)
     );
-    json!({"type":"command","command":command,"timeout":2,"statusMessage":LABEL})
+    let mut entry = json!({"type":"command","command":command,"timeout":2});
+    if *agent != AgentKind::Antigravity {
+        entry["statusMessage"] = json!(LABEL);
+    }
+    entry
 }
 fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 fn owned(value: &Value) -> bool {
+    value["statusMessage"] == LABEL && marked_command(value)
+}
+fn marked_command(value: &Value) -> bool {
     value["type"] == "command"
-        && value["statusMessage"] == LABEL
         && value["command"]
             .as_str()
             .is_some_and(|cmd| cmd.starts_with(MARKER))
@@ -64,8 +73,21 @@ pub fn edit(document: &Value, agent: &AgentKind, action: &str, entry: &Value) ->
     let object = result
         .as_object_mut()
         .ok_or("native settings must be an object")?;
+    if *agent == AgentKind::Antigravity {
+        edit_antigravity(object, action, entry)?;
+    } else {
+        edit_grouped(object, agent, action, entry)?;
+    }
+    Ok(result)
+}
+fn edit_grouped(
+    object: &mut serde_json::Map<String, Value>,
+    agent: &AgentKind,
+    action: &str,
+    entry: &Value,
+) -> Result<()> {
     if action == "uninstall" && !object.contains_key("hooks") {
-        return Ok(result);
+        return Ok(());
     }
     let hooks = object
         .entry("hooks")
@@ -80,7 +102,62 @@ pub fn edit(document: &Value, agent: &AgentKind, action: &str, entry: &Value) ->
         "uninstall" => {}
         _ => return Err("choose install or uninstall".into()),
     }
-    Ok(result)
+    Ok(())
+}
+fn edit_antigravity(
+    document: &mut serde_json::Map<String, Value>,
+    action: &str,
+    entry: &Value,
+) -> Result<()> {
+    let existing = document.get(ANTIGRAVITY_BLOCK);
+    if existing.is_some_and(|block| !owns_antigravity_block(block)) {
+        return Err("Antigravity hook name is already in use".into());
+    }
+    match action {
+        "install" => {
+            let mut block = antigravity_block(entry)?;
+            if let Some(enabled) = existing.and_then(|block| block.get("enabled")) {
+                block["enabled"] = enabled.clone();
+            }
+            document.insert(ANTIGRAVITY_BLOCK.into(), block);
+        }
+        "uninstall" => {
+            document.remove(ANTIGRAVITY_BLOCK);
+        }
+        _ => return Err("choose install or uninstall".into()),
+    }
+    Ok(())
+}
+fn antigravity_block(entry: &Value) -> Result<Value> {
+    let command = entry["command"]
+        .as_str()
+        .ok_or("missing Antigravity hook command")?;
+    let mut stop = entry.clone();
+    stop["command"] = json!(format!("{command} --stop"));
+    stop["timeout"] = json!(10);
+    let mut delivery = entry.clone();
+    delivery["command"] = json!(format!("{command} --deliver"));
+    delivery["timeout"] = json!(6);
+    Ok(json!({"SessionStart":[entry], "Stop":[stop], "PreInvocation":[delivery]}))
+}
+fn owns_antigravity_block(block: &Value) -> bool {
+    block.as_object().is_some_and(|object| {
+        ["SessionStart", "Stop"]
+            .iter()
+            .all(|event| object.contains_key(*event))
+            && object
+                .iter()
+                .all(|(event, entry)| owned_antigravity_event(event, entry))
+    })
+}
+fn owned_antigravity_event(event: &str, entry: &Value) -> bool {
+    if event == "enabled" {
+        return entry.is_boolean();
+    }
+    ANTIGRAVITY_EVENTS.contains(&event)
+        && entry
+            .as_array()
+            .is_some_and(|entries| entries.len() == 1 && marked_command(&entries[0]))
 }
 fn append_handlers(
     hooks: &mut serde_json::Map<String, Value>,
@@ -108,7 +185,10 @@ fn remove_owned(groups: &mut Vec<Value>) {
         !(removed && handlers.is_empty() && group.as_object().is_some_and(|g| g.len() == 1))
     });
 }
-fn own_entries(document: &Value) -> Value {
+fn own_entries(document: &Value, agent: &AgentKind) -> Value {
+    if *agent == AgentKind::Antigravity {
+        return antigravity_entries(document);
+    }
     let mut entries = Vec::new();
     if let Some(hooks) = document["hooks"].as_object() {
         for (event, groups) in hooks {
@@ -125,6 +205,21 @@ fn own_entries(document: &Value) -> Value {
         }
     }
     json!(entries)
+}
+fn antigravity_entries(document: &Value) -> Value {
+    let block = &document[ANTIGRAVITY_BLOCK];
+    if !owns_antigravity_block(block) {
+        return json!([]);
+    }
+    Value::Array(
+        ANTIGRAVITY_EVENTS
+            .iter()
+            .filter_map(|event| {
+                let handler = block.get(*event)?.get(0)?;
+                Some(json!({"event":event,"handler":handler}))
+            })
+            .collect(),
+    )
 }
 pub fn preview(
     agent: AgentKind,
@@ -144,7 +239,6 @@ pub fn preview(
         &handler(&agent, registry, binary),
     )?;
     let plan = Plan {
-        agent,
         action: action.into(),
         path: path.clone(),
         registry: registry.into(),
@@ -152,8 +246,9 @@ pub fn preview(
         before_exists: before.is_some(),
         original_mode: mode(&path)?,
         changed: original != proposed,
-        removed: own_entries(&original),
-        added: own_entries(&proposed),
+        removed: own_entries(&original, &agent),
+        added: own_entries(&proposed, &agent),
+        agent,
     };
     save_preview(directory, before.as_deref(), &proposed, &plan)?;
     Ok(plan)
@@ -247,9 +342,27 @@ fn verify_proposal(plan: &Plan, before: &[u8], after: &[u8]) -> Result<()> {
         &plan.action,
         &handler(&plan.agent, &plan.registry, &plan.binary),
     )?;
-    if serde_json::from_slice::<Value>(after)? != expected {
+    let actual: Value = serde_json::from_slice(after)?;
+    verify_hook_document(plan, expected, actual)
+}
+fn verify_hook_document(plan: &Plan, mut expected: Value, actual: Value) -> Result<()> {
+    if plan.agent == AgentKind::Antigravity
+        && plan.action == "install"
+        && actual[ANTIGRAVITY_BLOCK].get("PreInvocation").is_none()
+    {
+        prior_antigravity_install(&mut expected)?;
+    }
+    if actual != expected {
         return Err("proposal differs from owned-handler edit; no write".into());
     }
+    Ok(())
+}
+fn prior_antigravity_install(expected: &mut Value) -> Result<()> {
+    let block = expected[ANTIGRAVITY_BLOCK]
+        .as_object_mut()
+        .ok_or("missing Antigravity hook block")?;
+    block.remove("PreInvocation");
+    block["Stop"][0]["timeout"] = json!(2);
     Ok(())
 }
 fn replace(plan: &Plan, desired: Option<&[u8]>) -> Result<()> {

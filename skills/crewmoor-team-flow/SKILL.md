@@ -22,14 +22,15 @@ crewmoor team bind /returned/team_dir WORKER_ROLE
 随后直接在其返回的 pane / terminal 输入自然语言，不需要另建用户角色、自发自收
 消息或 binding。不保留外层调度 Agent，不收养既有会话。
 
-`team bind` 需要两端原生关联已建立：Codex/Claude 用 SessionStart，OpenCode v2
+`team bind` 需要两端原生关联已建立。Codex、Claude 和 Antigravity 用 SessionStart，OpenCode v2
 用本次私有原生 API session.create 返回的主 session。它为每个 worker 写入
 一次 `TEAM_DIR/roles/WORKER_ROLE/binding.json`，之后请求与回复都复用该文件；
 不要再用独立的 `message bind` 覆盖或重复创建。缺少 session/binding 时报告具体
 缺项一次，不轮询、不盲目重复启动、不自动 rebind。启动受理、进程位置和退出事实
 只用于资源定位，不等于 Agent ready 或业务完成。
 
-Codex/Claude 的 `initial_prompt` 使用原生交互 positional prompt，OpenCode 在原生 API
+Codex/Claude 的 `initial_prompt` 使用原生交互 positional prompt，Antigravity 使用
+`--prompt-interactive`，OpenCode 在原生 API
 建立固定主 session 后使用交互子进程的 `--prompt`；都在 `team bind` 前经同一启动路径
 传递一次说明，之后才进入团队消息
 协议；core 模式同样如此，不依赖 `HERDR_ENV`。TUI / App/core 使用同一角色与消息

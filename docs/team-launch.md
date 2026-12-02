@@ -107,9 +107,9 @@ The shortest existing chain is:
    is not hooks state, readiness or business completion; an unknown start outcome
    must not be blindly repeated.
 2. Supply the team directory, CLI path and exact binding paths to the dispatcher.
-   A Codex, Claude or OpenCode `initial_prompt` may carry startup instructions through native argv,
+   An `initial_prompt` may carry startup instructions through native argv,
    before later team messages. Keep workers waiting for assignments.
-3. After both native associations exist (SessionStart for Codex/Claude, actual
+3. After both native associations exist (SessionStart for Codex, Claude and Antigravity, actual
    session.create for OpenCode), run
    `team bind TEAM_DIR WORKER_ROLE` once per worker. Report a missing session or
    binding once, without adding a polling loop or ready gate.
@@ -253,7 +253,7 @@ constraints do not replace mechanical Hook rules.
 
 ### Optional initialization with `initial_prompt`
 
-Each role may provide one `initial_prompt`, for Codex, Claude or OpenCode. Omit it
+Each role may provide one `initial_prompt`. Omit it
 to keep the existing launch without startup text. `team generate` preserves the
 caller-supplied text; it never invents authorization, business tasks or tool
 commands. The same existing field carries initialization instructions: there is
@@ -351,7 +351,11 @@ and private endpoint are pinned to the role; browsing another UI page leaves tha
 binding unchanged. Its Herdr root/subtree report is not a strict page getter.
 Model/profile/variant are native session options, and startup text uses --prompt,
 not an unsupported root --model. The following session-change Hook rules retain
-their existing meaning for Codex/Claude.
+their existing meaning for Codex/Claude and Antigravity. Antigravity also
+[compares the live conversation in `PreInvocation`](messages.md#antigravity-cli)
+before the fixed binding can release a message. Install the updated Antigravity
+Hook before starting team roles. Antigravity uses its own native tool-permission
+settings, and does not accept a CrewMoor `tool_policy` selection.
 
 ## Session change halts the team
 

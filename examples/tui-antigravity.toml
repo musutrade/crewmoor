@@ -1,0 +1,12 @@
+team = "sample-antigravity"
+role = "probe"
+runtime = "tui"
+cwd = "/absolute/project"
+store = "/absolute/crewmoor-bindings"
+runtime_binary = "/home/gem/.local/bin/herdr"
+runtime_version = "herdr 0.9.5"
+agent = "antigravity"
+agent_executable = "/home/gem/.local/bin/agy"
+agent_version = "1.5.22"
+# Optional, for an explicit prompt on this new conversation.
+# initial_prompt = "Summarize the project structure and wait for instructions."

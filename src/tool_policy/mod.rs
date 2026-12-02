@@ -37,6 +37,9 @@ impl Policy {
         self.resolve(cwd).validate()?;
         crate::config::validate_args(kind, args)?;
         match kind {
+            crate::config::AgentKind::Antigravity => {
+                Err("Antigravity CLI does not support CrewMoor tool_policy".into())
+            }
             crate::config::AgentKind::Codex => codex::validate(args),
             crate::config::AgentKind::Claude => launch::validate_claude(args, cwd),
             crate::config::AgentKind::OpenCode => {

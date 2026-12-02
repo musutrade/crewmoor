@@ -1,3 +1,5 @@
+#[path = "support/agy_hook.rs"]
+mod agy_hook;
 #[path = "support/common.rs"]
 mod common;
 #[path = "support/opencode_watch.rs"]
@@ -87,17 +89,15 @@ initial_prompt = "Claude 初始化：\"原样\""
         team::read(&path).unwrap()
     }
     fn start(&self) -> crewmoor::Result<Value> {
+        self.start_config(self.team())
+    }
+    fn start_config(&self, config: team::Team) -> crewmoor::Result<Value> {
         let mut next = 0;
-        team::start(
-            self.team(),
-            self.dir.path(),
-            &mut no_layout,
-            &mut |cfg, root| {
-                let fake = &self.fakes[next];
-                next += 1;
-                engine::launch(cfg, root, fake)
-            },
-        )
+        team::start(config, self.dir.path(), &mut no_layout, &mut |cfg, root| {
+            let fake = &self.fakes[next];
+            next += 1;
+            engine::launch(cfg, root, fake)
+        })
     }
     fn team_dir(&self) -> std::path::PathBuf {
         self.dir.path().join("teams/smoke")
@@ -121,8 +121,12 @@ initial_prompt = "Claude 初始化：\"原样\""
         context["instance"].as_str().unwrap().into()
     }
     fn session_start(&self, role: &str, kind: AgentKind, session: &str, source: &str) -> bool {
-        let input = json!({"session_id":session,"cwd":self.base(),
-            "hook_event_name":"SessionStart","source":source});
+        let input = if kind == AgentKind::Antigravity {
+            json!({"conversationId":session,"cwd":self.base(),"hookEventName":"SessionStart"})
+        } else {
+            json!({"session_id":session,"cwd":self.base(),
+                "hook_event_name":"SessionStart","source":source})
+        };
         feedback::ingest(
             &self.base().join("registry"),
             &self.instance(role),
@@ -137,14 +141,18 @@ initial_prompt = "Claude 初始化：\"原样\""
     /// Herdr CLI fixture state: Claude has a container session, idle Codex has none.
     fn native_state(&self) {
         let mut state = json!({"processes":{}});
-        for (role, kind) in [("lead", "claude"), ("worker", "codex")] {
+        for role in ["lead", "worker"] {
             let record = self.record(role);
+            let kind = record.config.agent.executable_name();
             let fake = self.fake(&record);
             let pane = fake.pane_id();
             let mut agent = json!({"agent":kind,"pane_id":pane,
                 "terminal_id":fake.terminal_id(),"workspace_id":fake.workspace_id()});
             if kind == "claude" {
                 agent["agent_session"] = json!({"kind":"id","value":"lead-session"});
+            }
+            if kind == "agy" {
+                agent["agent_session"] = json!({"kind":"id","value":"worker-session"});
             }
             state[&pane] = agent;
             state["processes"][&pane] = json!([{"name":kind,"pid":common::child_pid(&fake.agent)}]);
@@ -275,6 +283,126 @@ fn team_bind_needs_registered_sessions_then_binds_launched_resources_and_message
         .unwrap_err()
         .to_string();
     assert!(error.contains("process"));
+}
+
+fn bind_antigravity(setup: &Setup) -> Binding {
+    let mut team_config = setup.team();
+    let worker = &mut team_config.roles[0];
+    worker.agent = AgentKind::Antigravity;
+    worker.agent_args.clear();
+    setup.start_config(team_config).unwrap();
+    setup.native_state();
+    assert!(setup.session_start("lead", AgentKind::Claude, "lead-session", "startup"));
+    assert!(setup.session_start(
+        "worker",
+        AgentKind::Antigravity,
+        "worker-session",
+        "startup"
+    ));
+    let result = team::bind(&setup.team_dir(), "worker", &Native).unwrap();
+    assert_eq!(result["worker_session"], "worker-session");
+    let path = result["binding"].as_str().unwrap();
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn antigravity_tui_team_delivers_exact_envelope_once_through_the_native_hook() {
+    let setup = Setup::new();
+    let binding = bind_antigravity(&setup);
+    let instance = &binding.worker.context.instance;
+    let transport = agy_hook::HookTransport::new(instance, "worker-session");
+    let message = request("antigravity");
+    let receipt = message::send(&binding, &message, &transport).unwrap();
+    assert_eq!(receipt.transport, "hook-injected");
+    let output = transport.reply.take().unwrap();
+    let text = output["injectSteps"][0]["userMessage"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        json!(receipt.envelope)
+    );
+    let sent: Value =
+        serde_json::from_slice(&fs::read(setup.socket.with_extension("submitted")).unwrap())
+            .unwrap();
+    let ticket = transport.ticket.take().unwrap();
+    assert_eq!(sent["args"][4], ticket);
+    assert!(!sent.to_string().contains(&message.content));
+    let repeat = agy_hook::callback(
+        &binding.config.feedback_registry,
+        instance,
+        "worker-session",
+        &ticket,
+    );
+    assert_eq!(repeat, json!({}));
+}
+
+#[test]
+fn antigravity_tui_session_switch_never_releases_the_envelope_to_the_new_conversation() {
+    let setup = Setup::new();
+    let binding = bind_antigravity(&setup);
+    let transport =
+        agy_hook::HookTransport::new(&binding.worker.context.instance, "switched-conversation");
+    let message = request("refused-delivery");
+    let error = message::send(&binding, &message, &transport)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("different instance or conversation"));
+    let output = transport.reply.take().unwrap();
+    assert_eq!(output["terminationBehavior"], "terminate");
+    assert!(output["injectSteps"][0]["userMessage"].is_null());
+    assert!(!output.to_string().contains(&message.content));
+    assert_eq!(
+        binding.worker.native_session.as_deref(),
+        Some("worker-session")
+    );
+}
+
+#[test]
+fn antigravity_tui_ignores_tickets_whose_delivery_has_expired() {
+    struct NoHook;
+    impl message::Transport for NoHook {
+        fn call(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+            Native.call(config, args)
+        }
+        fn remaining(&self) -> std::time::Duration {
+            std::time::Duration::from_millis(200)
+        }
+    }
+    let setup = Setup::new();
+    let binding = bind_antigravity(&setup);
+    let error = message::send(&binding, &request("expired"), &NoHook)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Hook did not claim the ticket"));
+    let sent: Value =
+        serde_json::from_slice(&fs::read(setup.socket.with_extension("submitted")).unwrap())
+            .unwrap();
+    let output = agy_hook::callback(
+        &binding.config.feedback_registry,
+        &binding.worker.context.instance,
+        "worker-session",
+        sent["args"][4].as_str().unwrap(),
+    );
+    assert_eq!(output, json!({}));
+}
+
+#[test]
+fn antigravity_tui_cannot_send_as_the_bound_role_from_a_resumed_conversation() {
+    let setup = Setup::new();
+    let binding = bind_antigravity(&setup);
+    let result = agy_hook::callback(
+        &binding.config.feedback_registry,
+        &binding.worker.context.instance,
+        "resumed-other-branch",
+        "ordinary human prompt",
+    );
+    assert_eq!(result, json!({}));
+    let mut outgoing = request("foreign-sender");
+    std::mem::swap(&mut outgoing.from, &mut outgoing.to);
+    let error = message::send(&binding, &outgoing, &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("changed native session"));
+    assert!(!setup.socket.with_extension("submitted").exists());
 }
 
 #[test]

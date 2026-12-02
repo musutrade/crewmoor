@@ -6,6 +6,8 @@
 
 [English](../README.md)
 
+[Antigravity CLI](runtime-launch.md#antigravity-cli) 支持在两种容器里使用原生终端界面和固定会话派工。
+
 ```mermaid
 flowchart TD
     You["你\n需求 / 决策"]
@@ -60,7 +62,7 @@ crewmoor feedback hooks plan claude install REGISTRY BINARY PLAN_DIR
 crewmoor feedback hooks apply PLAN_DIR
 ```
 
-对团队使用的每种 Agent（`claude` / `codex`）分别安装，保留其他处理器并完成原生
+对团队使用的每种 Agent（`claude`、`codex`、`antigravity`）分别安装，保留其他处理器并完成原生
 Hook 审阅。仅收集已注册的任务实例；`team bind` 后，worker 的 Stop / SessionEnd
 才会自动转发给 dispatcher。详见 [Hook 安装](agent-feedback.md) 和版本化的
 [crewmoor-team-flow 技能](../skills/crewmoor-team-flow/SKILL.md)。

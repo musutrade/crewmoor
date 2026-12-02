@@ -90,13 +90,7 @@ pub fn prepare(config: &Config, policy: &Policy, root: &Path, context: &Context)
         settings: None,
         plugin: None,
     };
-    match config.agent {
-        AgentKind::Claude => guard.claude(config, root)?,
-        AgentKind::OpenCode => guard.prepare_opencode(&policy)?,
-        AgentKind::Codex => {
-            guard.codex_args = Some(super::codex::inject(&config.agent_args, &guard.command())?)
-        }
-    }
+    guard.prepare_agent(config, root, &policy)?;
     Ok(guard)
 }
 fn write_context(config: &Config, root: &Path, context: &Context) -> Result<PathBuf> {
@@ -114,6 +108,19 @@ fn write_context(config: &Config, root: &Path, context: &Context) -> Result<Path
     Ok(snapshot)
 }
 impl Guard {
+    fn prepare_agent(&mut self, config: &Config, root: &Path, policy: &Policy) -> Result<()> {
+        match config.agent {
+            AgentKind::Codex => {
+                self.codex_args = Some(super::codex::inject(&config.agent_args, &self.command())?);
+                Ok(())
+            }
+            AgentKind::Claude => self.claude(config, root),
+            AgentKind::OpenCode => self.prepare_opencode(policy),
+            AgentKind::Antigravity => {
+                Err("Antigravity CLI does not support CrewMoor tool policies".into())
+            }
+        }
+    }
     fn prepare_opencode(&mut self, policy: &Policy) -> Result<()> {
         self.plugin = Some(
             policy
@@ -172,6 +179,9 @@ impl Guard {
         self.validate_agent(&config.agent)
     }
     fn validate_agent(&self, agent: &AgentKind) -> Result<()> {
+        if *agent == AgentKind::Antigravity {
+            return Err("Antigravity CLI does not support CrewMoor tool policies".into());
+        }
         if *agent == AgentKind::Claude && self.settings.is_none() {
             return Err("Claude role guard needs local settings".into());
         }
@@ -248,7 +258,7 @@ impl Guard {
                     args.extend(["--settings".into(), path.display().to_string()]);
                 }
             }
-            AgentKind::OpenCode => {}
+            AgentKind::OpenCode | AgentKind::Antigravity => {}
         }
     }
     pub(crate) fn opencode_content(&self, existing: Option<&str>) -> Result<String> {

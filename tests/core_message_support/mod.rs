@@ -24,12 +24,15 @@ pub struct Fixture {
 }
 impl Fixture {
     pub fn new() -> Self {
+        Self::with_worker(AgentKind::Claude)
+    }
+    pub fn with_worker(kind: AgentKind) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let listener = UnixListener::bind(dir.path().join("core.sock")).unwrap();
         let children = vec![spawn(dir.path()), spawn(dir.path())];
         let peers = [
             peer(dir.path(), "dispatcher", "t0", AgentKind::Codex),
-            peer(dir.path(), "worker", "t1", AgentKind::Claude),
+            peer(dir.path(), "worker", "t1", kind),
         ];
         let [dispatcher, worker] = peers;
         let mut config = Config {

@@ -94,6 +94,85 @@ fn hook_callback_is_a_real_rust_subprocess_but_fixture_evidence_stays_synthetic(
     let view = feedback::show(dir.path(), &context.instance).unwrap();
     assert_eq!(view["events"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn antigravity_hooks_use_the_native_conversation_and_keep_stop_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut entry = registration(dir.path());
+    entry.agent = AgentKind::Antigravity;
+    entry.agent_version = "1.5.22".into();
+    let context = feedback::register(dir.path(), entry).unwrap();
+    let instance = &context.instance;
+    let registry = dir.path();
+    for name in ["SessionStart", "Stop"] {
+        let input = json!({"conversationId":"agy-native-1", "cwd":registry, "hookEventName":name,
+            "fullyIdle":false, "continuationActive":true, "lastUserInput":"SECRET_PROMPT"});
+        feedback::ingest(
+            registry,
+            instance,
+            &AgentKind::Antigravity,
+            &serde_json::to_vec(&input).unwrap(),
+        )
+        .unwrap();
+    }
+    let show = feedback::show(registry, instance).unwrap();
+    assert_eq!(
+        show["latest_native_event"]["native_session_id"],
+        "agy-native-1"
+    );
+    assert_eq!(
+        show["latest_native_event"]["native"],
+        json!({"fully_idle":false,"continuation_active":true})
+    );
+    assert_eq!(show["agent_state"], "unknown");
+    assert!(show["latest_business_report"].is_null());
+    assert!(!show.to_string().contains("SECRET_PROMPT"));
+}
+
+#[test]
+fn antigravity_hooks_refuse_to_replace_the_registered_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut entry = registration(dir.path());
+    entry.agent = AgentKind::Antigravity;
+    entry.native_session_id = Some("original-session".into());
+    let context = feedback::register(dir.path(), entry).unwrap();
+    let input = json!({"conversationId":"switched-session", "cwd":dir.path(), "hookEventName":"SessionStart"});
+    let result = feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Antigravity,
+        &serde_json::to_vec(&input).unwrap(),
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("native session differs")
+    );
+    let show = feedback::show(dir.path(), &context.instance).unwrap();
+    assert_eq!(
+        show["latest_session_rejection"]["native"]["associated_session"],
+        "original-session"
+    );
+    assert!(show["latest_native_event"].is_null());
+}
+
+#[test]
+fn unassociated_antigravity_stop_hook_preserves_the_native_stop() {
+    let output = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args([
+            "feedback",
+            "hook",
+            "antigravity",
+            "/unused/registry",
+            "--stop",
+        ])
+        .env_remove(feedback::INSTANCE_ENV)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"{\"decision\":\"stop\"}\n");
+}
 #[test]
 fn unassociated_global_hook_does_not_wait_for_input_or_create_records() {
     let dir = tempfile::tempdir().unwrap();

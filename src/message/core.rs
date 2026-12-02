@@ -136,6 +136,38 @@ pub fn submitted(binding: &Binding, value: &Value, transport: &impl Transport) -
     binding.guard()?;
     Ok(turn)
 }
+pub(super) fn antigravity_trigger(
+    binding: &Binding,
+    recipient: &Member,
+    ticket: &str,
+    transport: &impl Transport,
+) -> Result<()> {
+    let value = transport.call(&binding.config, &strings(&["get", &recipient.handle]))?;
+    binding.verify(recipient, &value)?;
+    let args = antigravity_input(&value, &recipient.handle, ticket)?;
+    binding.guard()?;
+    let receipt = transport.call(&binding.config, &args)?;
+    receipt["turn"]
+        .as_u64()
+        .ok_or("missing core ticket submission receipt")?;
+    Ok(())
+}
+fn antigravity_input(value: &Value, terminal: &str, ticket: &str) -> Result<Vec<String>> {
+    if value["reported"] == true {
+        match value["status"]["state"].as_str() {
+            Some(state @ ("idle" | "working")) => {
+                return Ok(strings(&["send", terminal, ticket, "--if", state]));
+            }
+            // hc 0.1.17 cannot condition on done. Its native blocked check still applies.
+            Some("done") => return Ok(strings(&["send", terminal, ticket])),
+            _ => {}
+        }
+    }
+    Err(
+        "Antigravity has not reported idle, working or done on this core terminal; ticket not submitted"
+            .into(),
+    )
+}
 pub fn call(config: &Config, args: &[String], limit: std::time::Duration) -> Result<Value> {
     let (method, params) = request(args)?;
     crate::app::exchange_within(&config.socket, method, params, limit)
@@ -154,13 +186,18 @@ fn terminal_request(args: &[String]) -> Result<(&'static str, Value)> {
             crate::app::component(terminal)?;
             Ok(("terminal.get", json!({"terminal":terminal})))
         }
-        [send, terminal, text] if send == "send" => {
-            crate::app::component(terminal)?;
-            Ok((
-                "terminal.send",
-                json!({"terminal":terminal,"text":text,"force":false,"wait":false}),
-            ))
+        [send, terminal, text] if send == "send" => send_request(terminal, text, None),
+        [send, terminal, text, gate, state] if send == "send" && gate == "--if" => {
+            send_request(terminal, text, Some(state))
         }
         _ => Err("core messages permit only existing local status/get/send".into()),
     }
+}
+fn send_request(terminal: &str, text: &str, state: Option<&str>) -> Result<(&'static str, Value)> {
+    crate::app::component(terminal)?;
+    let mut params = json!({"terminal":terminal,"text":text,"force":false,"wait":false});
+    if let Some(state) = state {
+        params["if"] = json!(state);
+    }
+    Ok(("terminal.send", params))
 }

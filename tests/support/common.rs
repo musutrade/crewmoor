@@ -272,7 +272,7 @@ impl Fake {
             return json!({"agent":value});
         }
         value["name"] = json!(r.config.role);
-        value["agent"] = json!(r.config.agent.name());
+        value["agent"] = json!(r.config.agent.executable_name());
         value["state_change_seq"] = json!(0);
         value["interactive_ready"] = json!(true);
         json!({"agent":value})
@@ -309,7 +309,7 @@ impl Fake {
         }
         let mut list = Vec::new();
         if let Some(pid) = child_pid(&self.agent) {
-            list.push(json!({"pid":pid,"name":r.config.agent.name(),"argv":["synthetic-sensitive-unrelated-value"]}));
+            list.push(json!({"pid":pid,"name":r.config.agent.executable_name(),"argv":["synthetic-sensitive-unrelated-value"]}));
         }
         json!({"process_info":{"pane_id":self.pane_id(),"shell_pid":child_pid(&self.shell),"foreground_processes":list}})
     }

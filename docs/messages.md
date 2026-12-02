@@ -2,7 +2,7 @@
 
 Issue #9 adds a message entry for one fixed dispatcher/worker pair; Issue #11 adds
 the existing herdr-core socket path. Both roles use the same local runtime socket.
-Codex, Claude and explicit OpenCode v2 identities are accepted,
+Codex, Claude, Antigravity CLI and explicit OpenCode v2 identities are accepted,
 using the existing AgentKind and Issue #4 feedback contexts. This entry does not
 launch, register with Herdr, rename, move or close an Agent, pane or server.
 OpenCode uses a [fixed native-session API transport](opencode.md), in both
@@ -137,6 +137,28 @@ cross-container routing, state forwarding (#6) or requirement intake (#8) is
 introduced. Neither terminal output nor Herdr detection state is interpreted
 as hooks state. Business progress and hooks retain their existing feedback
 entry and semantics.
+
+## Antigravity CLI
+
+The binding pins the conversation registered by Antigravity's `SessionStart`
+Hook. `crewmoor message send` keeps the envelope in memory and sends a
+one-time ticket to the native `agy` pane or terminal. Before the model call,
+the [Antigravity `PreInvocation` Hook](https://antigravity.google/docs/hooks#preinvocation)
+claims the ticket over a private local socket using the role's instance marker
+and the actual `conversationId`. Only a matching claim receives the envelope.
+The Hook returns it as a native injected user message. A different conversation
+receives a rejection, and the binding is retained. Each ticket expires with the
+send and can release its envelope once. If the user runs a normal prompt in
+a resumed conversation, the Hook records the mismatch to prevent that
+conversation from sending as the bound role.
+
+`transport: hook-injected` means the matching Hook wrote its injection response.
+Actual processing and task completion still come from an authored reply or
+report. For App/core the CLI requires a native OSC 7501 `idle`, `working`, or
+`done` report and uses `terminal.send` with `force: false`. For `idle` or
+`working` it also passes the exact native `if` condition. The core refuses a permission dialog it reports as
+`blocked`. A missing Hook receipt after release is unconfirmed. CrewMoor never
+resends automatically.
 
 ## Recipient constraints in the same submission
 
