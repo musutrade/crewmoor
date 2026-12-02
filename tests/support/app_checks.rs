@@ -25,8 +25,8 @@ pub(super) fn binding(base: &std::path::Path) -> Binding {
     }
 }
 #[test]
-fn app_both_agents_use_keep_local_labels_and_preserve_external_host_even_when_empty() {
-    for agent in [AgentKind::Codex, AgentKind::Claude] {
+fn app_agents_use_keep_local_labels_and_preserve_external_host_even_when_empty() {
+    for agent in [AgentKind::Codex, AgentKind::Claude, AgentKind::Antigravity] {
         for extra in [false, true] {
             let (dir, mut cfg, fake) = common::setup(Runtime::Core);
             cfg.agent = agent.clone();
@@ -52,7 +52,7 @@ fn app_both_agents_use_keep_local_labels_and_preserve_external_host_even_when_em
             assert_eq!(params["labels"]["herdr.tab"], "tb-existing");
             assert_eq!(params["env"], json!({}));
             assert_eq!(params["wait"], false);
-            if r.config.agent == AgentKind::Claude {
+            if r.config.agent != AgentKind::Codex {
                 assert!(!r.config.argv().contains(&"--no-daemon".to_owned()));
             }
             engine::stop(&mut r, &fake).unwrap();

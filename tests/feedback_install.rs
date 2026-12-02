@@ -23,7 +23,8 @@ fn command(home: &Path) -> Command {
         .arg("hooks")
         .env("HOME", home)
         .env_remove("CODEX_HOME")
-        .env_remove("CLAUDE_CONFIG_DIR");
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("ANTIGRAVITY_CLI_CONFIG_DIR");
     cmd
 }
 fn prepare(home: &Path, kind: &str) -> std::path::PathBuf {
@@ -274,4 +275,129 @@ fn installed_command_quotes_executable_and_registry_as_data_and_reaches_rust_rec
             .len(),
         1
     );
+}
+
+#[test]
+fn antigravity_named_hooks_preserve_other_integrations_and_support_rollback() {
+    let home = tempfile::tempdir().unwrap();
+    let native = home.path().join(".gemini/config/hooks.json");
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    let original = json!({"herdr":{"PreInvocation":[{"command":"herdr-session"}]}});
+    let original_bytes = serde_json::to_vec(&original).unwrap();
+    fs::write(&native, &original_bytes).unwrap();
+    let preview = plan(home.path(), "antigravity", "install", "agy-install");
+    assert!(preview.status.success());
+    assert_eq!(fs::read(&native).unwrap(), original_bytes);
+    let changes: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(changes["added"].as_array().unwrap().len(), 3);
+    let plan_dir = home.path().join("agy-install");
+    assert!(
+        command(home.path())
+            .arg("apply")
+            .arg(&plan_dir)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let installed: Value = serde_json::from_slice(&fs::read(&native).unwrap()).unwrap();
+    assert_eq!(installed["herdr"], original["herdr"]);
+    let block = &installed["crewmoor-feedback-v1"];
+    assert!(block["SessionStart"][0]["command"].is_string());
+    assert!(
+        block["Stop"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" --stop")
+    );
+    assert!(
+        block["PreInvocation"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" --deliver")
+    );
+    assert!(
+        command(home.path())
+            .arg("rollback")
+            .arg(plan_dir)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&native).unwrap(), original_bytes);
+}
+
+#[test]
+fn antigravity_hook_name_already_used_by_the_user_is_preserved() {
+    let existing = json!({"crewmoor-feedback-v1":{"Stop":[{"command":"custom"}]}});
+    let kind = AgentKind::Antigravity;
+    let handler = install::handler(&kind, Path::new("/registry"), Path::new("/bin/crewmoor"));
+    for action in ["install", "uninstall"] {
+        assert!(install::edit(&existing, &kind, action, &handler).is_err());
+    }
+    assert_eq!(
+        install::edit(&json!({}), &kind, "uninstall", &handler).unwrap(),
+        json!({})
+    );
+}
+
+#[test]
+fn antigravity_previous_hook_plan_can_roll_back_and_upgrade_to_delivery() {
+    let home = tempfile::tempdir().unwrap();
+    let native = home.path().join(".gemini/config/hooks.json");
+    let preview = plan(home.path(), "antigravity", "install", "old-plan");
+    assert!(preview.status.success());
+    let prior = home.path().join("old-plan");
+    let proposed = prior.join("after.json");
+    let mut original: Value = serde_json::from_slice(&fs::read(&proposed).unwrap()).unwrap();
+    let original_hooks = &mut original["crewmoor-feedback-v1"];
+    original_hooks
+        .as_object_mut()
+        .unwrap()
+        .remove("PreInvocation");
+    original_hooks["Stop"][0]["timeout"] = json!(2);
+    fs::write(&proposed, serde_json::to_vec(&original).unwrap()).unwrap();
+    assert!(
+        command(home.path())
+            .arg("apply")
+            .arg(&prior)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let upgrade = plan(home.path(), "antigravity", "install", "upgrade");
+    assert!(upgrade.status.success());
+    let upgrade = home.path().join("upgrade");
+    assert!(
+        command(home.path())
+            .arg("apply")
+            .arg(&upgrade)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let upgraded: Value = serde_json::from_slice(&fs::read(&native).unwrap()).unwrap();
+    assert!(upgraded["crewmoor-feedback-v1"]["PreInvocation"].is_array());
+    assert!(
+        command(home.path())
+            .arg("rollback")
+            .arg(upgrade)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        command(home.path())
+            .arg("rollback")
+            .arg(prior)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!native.exists());
 }

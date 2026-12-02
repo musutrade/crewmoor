@@ -393,6 +393,24 @@ fn omitted_factual_fields_discover_path_but_explicit_missing_hint_never_falls_ba
     failed(&f.run(&[]));
 }
 #[test]
+fn antigravity_team_generation_discovers_the_native_agy_binary() {
+    let mut fixture = Fixture::new();
+    let binary = executable(
+        &fixture.root().join("bin"),
+        "agy",
+        json!({"version":"1.5.22"}),
+    );
+    let role = &mut fixture.input["roles"][1];
+    role["agent"] = json!("antigravity");
+    role["agent_args"] = json!(["--mode", "plan"]);
+    role.as_object_mut().unwrap().remove("agent_executable");
+    let team = parse(&fixture.run(&[]));
+    let worker = team.role("worker").unwrap();
+    assert_eq!(worker.agent_executable, binary.canonicalize().unwrap());
+    assert_eq!(worker.agent_version, "1.5.22");
+    assert_eq!(worker.agent, crewmoor::config::AgentKind::Antigravity);
+}
+#[test]
 fn requested_new_file_is_valid_and_existing_or_symlink_output_is_never_overwritten() {
     let f = Fixture::new();
     let path = f.root().join("generated.toml");

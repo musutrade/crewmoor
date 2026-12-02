@@ -14,13 +14,16 @@ impl std::fmt::Display for NotStarted {
 impl std::error::Error for NotStarted {}
 pub trait Transport {
     fn call(&self, config: &Config, args: &[String]) -> Result<Value>;
+    fn remaining(&self) -> Duration {
+        Duration::from_secs(10)
+    }
     fn session_prompt(
         &self,
         config: &Config,
         member: &super::Member,
         text: &str,
     ) -> Result<crate::opencode::api::PromptReceipt> {
-        crate::opencode::binding::prompt(config, member, text, Duration::from_secs(10))
+        crate::opencode::binding::prompt(config, member, text, self.remaining())
     }
 }
 pub struct Native;
@@ -43,20 +46,23 @@ impl Bounded {
     }
 }
 impl Transport for Bounded {
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
     fn session_prompt(
         &self,
         config: &Config,
         member: &super::Member,
         text: &str,
     ) -> Result<crate::opencode::api::PromptReceipt> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let left = self.remaining();
         if left.is_zero() {
             return Err(NotStarted.into());
         }
         crate::opencode::binding::prompt(config, member, text, left)
     }
     fn call(&self, config: &Config, args: &[String]) -> Result<Value> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let left = self.remaining();
         if left.is_zero() {
             return Err(NotStarted.into());
         }

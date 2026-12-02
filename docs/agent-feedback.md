@@ -20,7 +20,7 @@ All listed events have automated synthetic tests or a supported schema path. The
 
 ## Native user-level installation
 
-The only install scope is user-level: `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) and `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`). There is no session/project Hook-config loading mode.
+CrewMoor installs user-level hooks in `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`), or the Antigravity CLI path below.
 
 The installed Herdr scripts identify Claude integration v11/Codex v10 and explicitly tell users to add independent hooks alongside them. Their reporting is gated by Herdr identity/environment. Existing user files contain both Herdr and Orca entries. Orca 1.4.240's installed scripts are `~/.orca/agent-hooks/{claude,codex}-hook.sh`; they gate on Orca pane/endpoint metadata and exit without it. Their HTTP/spool transport is not copied. CrewMoor follows only the coexistence/owned-handler pattern and uses a Rust file record directly.
 
@@ -43,6 +43,27 @@ Apply refuses a changed native file or a modified proposal; rollback refuses lat
 
 Codex's `features.hooks` is enabled on this machine. New/changed definitions require native `/hooks` review and trust before they run. CrewMoor does not write `[hooks.state]`, reuse an old trusted hash or pass `--dangerously-bypass-hook-trust`. If managed policy blocks user hooks, status stays unknown. Any native review/reload or user action must be completed explicitly; no existing service is restarted automatically.
 
+### Antigravity CLI
+
+Use `antigravity` as the Agent in the install commands and registration JSON.
+The plan targets `$ANTIGRAVITY_CLI_CONFIG_DIR/hooks.json`, or
+`~/.gemini/config/hooks.json` by default. Its named `crewmoor-feedback-v1` block
+can coexist with Herdr's own entry. Use a fresh plan directory for each install
+or uninstall, and the original applied plan for rollback.
+
+For a TUI or App/core standalone launch, set `feedback_instance` to the ID
+returned by `feedback register`. CrewMoor records `SessionStart` and `Stop`
+from Antigravity's native `conversationId`. The new conversation's first
+`SessionStart` associates the instance. A `Stop` may record `fullyIdle` and
+`continuationActive`, and does not mark the task complete. The Stop callback
+returns the native `stop` decision, which lets the execution loop end.
+[Google Hooks reference](https://antigravity.google/docs/hooks#antigravity-cli).
+
+Team roles also use `PreInvocation` to claim the envelope for an explicit
+`crewmoor message send` ticket. Apply a fresh `antigravity install` plan if the
+existing CrewMoor block only contains `SessionStart` and `Stop`. Run that plan
+with the `feedback_registry` used by the team.
+
 ## Task and instance ownership
 
 Global Hook installation is not permission to collect every session. Register a task using an example JSON with real team/role/task, Agent version, canonical cwd and evidence class:
@@ -53,11 +74,11 @@ crewmoor feedback register /absolute/registry /absolute/registration.json
 
 This creates one private UUID instance and returns its context. Set only the routing metadata `CREWMOOR_FEEDBACK_INSTANCE=<returned-instance>` when starting that task's Agent through its native environment capability. This key selects a previously registered task, not another Hook config. Agent/model startup still requires its own authorization. Issue #2 launch receipts and current containers are not modified by registration.
 
-Without that marker, the global callback returns `{}` without reading stdin or opening session records. An invalid/unregistered marker or wrong Agent kind is rejected before stdin is read and creates no journal record or session association. Direct ingest uses the same Agent/instance guard before parsing native input. Association uses the registered instance marker, Agent kind and immutable native `session_id`. If the context has no pre-known session, only its first main SessionStart, with canonical cwd equal to the registered launch cwd, can bind the native ID; no prompt/Stop or subagent SessionStart guesses it. Once a session is known, its events can arrive from a parent, child or other current directory, including a directory that no longer exists. Session comparison still happens under the journal lock, and another native session is never adopted. A pre-known session can also carry an explicit Agent/skill report even if no Hook arrived. This is local trusted task routing, not cryptographic attestation of the caller.
+Without that marker, the global callback returns a neutral response without reading stdin or opening session records. An invalid/unregistered marker or wrong Agent kind is rejected before stdin is read and creates no journal record or session association. Direct ingest uses the same Agent/instance guard before parsing native input. Association uses the registered instance marker, Agent kind and immutable native session ID. If the context has no pre-known session, only its first main SessionStart, with canonical cwd equal to the registered launch cwd, can bind the native ID; no prompt/Stop or subagent SessionStart guesses it. Once a session is known, its events can arrive from a parent, child or other current directory, including a directory that no longer exists. Session comparison still happens under the journal lock, and another native session is never adopted. A pre-known session can also carry an explicit Agent/skill report even if no Hook arrived. This is local trusted task routing, not cryptographic attestation of the caller.
 
 Checked on 2026-11-03 against Claude Code 2.1.316's installed input schema and the [official common input fields](https://code.claude.com/docs/en/hooks#common-input-fields): `cwd` is the current directory when the hook runs, while `session_id` identifies the session. The [official Codex Hooks guide](https://learn.chatgpt.com/docs/hooks) and [0.166.0 native Stop input schema](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/hooks/schema/generated/stop.command.input.schema.json) likewise provide `session_id` and `cwd`. Neither cwd nor transcript path is used as a continuing session identity; transcripts are never opened.
 
-The callback reads native JSON on stdin, keeps only event name/native session and bounded source/reason/turn/tool/error-kind metadata, and appends a short JSON record with receipt time. It drops prompt, last assistant message, transcript paths, tool inputs, background task contents and all other fields. Failed/unassociated feedback returns neutral `{}` with no decision, replay or completion output. Failures may print a generic diagnostic; work is not replayed. A busy local record lock fails this one callback rather than starting a queue or recovery loop.
+The callback reads native JSON on stdin, keeps the event name, native session ID and event-specific metadata, and appends a short JSON record with receipt time. It drops prompt, last assistant message, transcript paths, tool inputs, background task contents and all other fields. Failed or unassociated feedback returns a neutral response. Failures may print a generic diagnostic; work is not replayed. A busy local record lock fails this one callback rather than starting a queue or recovery loop.
 
 Error handling is event-specific: `PostToolUseFailure.error` is free-form tool output and is never recorded; only `error_present` is kept. For `StopFailure`, only the documented kinds `rate_limit`, `overloaded`, `authentication_failed`, `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `invalid_request`, `model_not_found`, `server_error`, `max_output_tokens`, `cloud_credential_error`, `unknown` are stored. Missing/unrecognized kinds become the fixed value `unknown`; error details and rendered error text are discarded. An `error` field on any other event is ignored.
 

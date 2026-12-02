@@ -14,6 +14,8 @@ pub enum AgentKind {
     Codex,
     Claude,
     OpenCode,
+    #[serde(alias = "agy")]
+    Antigravity,
 }
 impl AgentKind {
     pub fn name(&self) -> &'static str {
@@ -21,6 +23,13 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
+        }
+    }
+    pub fn executable_name(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy",
+            _ => self.name(),
         }
     }
 }
@@ -157,7 +166,7 @@ impl Config {
             args.extend(crate::opencode::prepare::arguments(self));
             return args;
         }
-        let native_args = self.native_args();
+        let native_args = self.interactive_args();
         if self.runtime == Runtime::Core
             && self.agent == AgentKind::Codex
             && !native_args.iter().any(|a| a == "--no-daemon")
@@ -165,13 +174,22 @@ impl Config {
             args.push("--no-daemon".into());
         }
         args.extend(native_args);
-        args.extend(self.initial_prompt.clone());
         args
     }
     pub fn native_args(&self) -> Vec<String> {
         let mut args = self.agent_args.clone();
         if let Some(guard) = &self.tool_guard {
             guard.apply(&self.agent, &mut args);
+        }
+        args
+    }
+    pub(crate) fn interactive_args(&self) -> Vec<String> {
+        let mut args = self.native_args();
+        if let Some(prompt) = &self.initial_prompt {
+            if self.agent == AgentKind::Antigravity {
+                args.push("--prompt-interactive".into());
+            }
+            args.push(prompt.clone());
         }
         args
     }
@@ -216,10 +234,27 @@ fn agent_arg<'a>(
     match kind {
         AgentKind::Codex => codex_arg(arg, values),
         AgentKind::Claude => claude_arg(arg, values),
+        AgentKind::Antigravity => antigravity_arg(arg, values),
         AgentKind::OpenCode => match arg {
             "--auto" => Ok(()),
             _ => unsupported(),
         },
+    }
+}
+fn antigravity_arg<'a>(arg: &str, values: &mut impl Iterator<Item = &'a String>) -> Result<()> {
+    match arg {
+        "--model" => model(values.next()),
+        "--add-dir" => dir(values.next()),
+        "--sandbox" => Ok(()),
+        "--mode" => match values.next().map(String::as_str) {
+            Some("accept-edits" | "auto" | "plan") => Ok(()),
+            _ => Err("Antigravity --mode requires accept-edits, auto or plan".into()),
+        },
+        "--effort" => match values.next().map(String::as_str) {
+            Some("low" | "medium" | "high" | "xhigh" | "max") => Ok(()),
+            _ => Err("Antigravity --effort requires low, medium, high, xhigh or max".into()),
+        },
+        _ => unsupported(),
     }
 }
 fn codex_arg<'a>(arg: &str, values: &mut impl Iterator<Item = &'a String>) -> Result<()> {

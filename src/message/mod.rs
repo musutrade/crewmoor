@@ -1,3 +1,4 @@
+pub(crate) mod antigravity;
 mod binding;
 mod cli;
 mod constraint;
@@ -180,16 +181,37 @@ fn do_send<'a>(
         message,
     };
     let text = envelope.encode(compact)?;
-    if recipient.context.registration.agent == crate::config::AgentKind::OpenCode {
-        return send_opencode(binding, recipient, envelope, &text, transport);
+    match recipient.context.registration.agent {
+        crate::config::AgentKind::OpenCode => {
+            return send_opencode(binding, recipient, envelope, &text, transport);
+        }
+        crate::config::AgentKind::Antigravity => {
+            antigravity::send(binding, recipient, &text, transport)?;
+            return Ok(Receipt {
+                envelope,
+                transport: "hook-injected",
+                native_turn: None,
+                native_prompt: None,
+            });
+        }
+        _ => {}
     }
+    send_terminal(binding, recipient, envelope, &text, transport)
+}
+fn send_terminal<'a>(
+    binding: &'a Binding,
+    recipient: &Member,
+    envelope: Envelope<'a>,
+    text: &str,
+    transport: &impl Transport,
+) -> Result<Receipt<'a>> {
     #[cfg(target_os = "linux")]
     if binding.config.runtime == crate::config::Runtime::Tui {
-        size::linux_argument(&text)?;
+        size::linux_argument(text)?;
     }
     let args = match binding.config.runtime {
-        crate::config::Runtime::Tui => strings(&["agent", "prompt", &recipient.handle, &text]),
-        crate::config::Runtime::Core => strings(&["send", &recipient.handle, &text]),
+        crate::config::Runtime::Tui => strings(&["agent", "prompt", &recipient.handle, text]),
+        crate::config::Runtime::Core => strings(&["send", &recipient.handle, text]),
     };
     let result = transport.call(&binding.config, &args);
     let native_turn = submission(binding, recipient, result, transport)?;

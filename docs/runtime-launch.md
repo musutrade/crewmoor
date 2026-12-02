@@ -47,6 +47,28 @@ State must be new, absolute and ≤45 bytes for Unix socket paths. Private mode 
 
 A startup intent is saved before the single native startup call. Native/version calls have a ten-second bound plus at most one second to reap their own timed-out CLI. Native error/timeout is unknown admission and never triggers another CrewMoor startup call. TUI performs one process-info observation even after the CLI reports a startup error; core uses its returned address and a full get. Neither command exit 0 nor `accepted=true` proves an Agent process. `process_verified` is only resource evidence. No terminal content, unrelated foreground argv or native semantic status is stored.
 
+## Antigravity CLI
+
+Use `agent = "antigravity"` (alias `"agy"`) with `crewmoor launch`. The
+[TUI example](../examples/tui-antigravity.toml) uses `herdr agent start --kind agy`
+on the returned pane. For core, set `runtime = "core"` and pin the `hc` path and
+version. Core starts the configured `agy` executable in the returned terminal.
+To place it in Herdr App, also set `app_target` as shown in the
+[App launch guide](app-launch.md). Use the launch state directory with
+`crewmoor inspect` and `crewmoor stop`.
+
+Set `agent_version` to the exact output of `agy --version`. CrewMoor accepts
+`--model`, `--effort`, `--mode`, `--add-dir`, and `--sandbox`. An optional
+`initial_prompt` uses `agy --prompt-interactive` once and leaves the session open.
+CLI contracts were checked with Antigravity `1.5.22`, Herdr `0.9.5`, and hc `0.1.17`.
+[Google CLI reference](https://antigravity.google/docs/cli/reference),
+[Herdr automation](https://herdr.dev/tui/docs/agent-automation/).
+
+Use the same Agent kind for a team role. Install the
+[Antigravity Hooks](agent-feedback.md#antigravity-cli) with the team's registry
+before starting it. The role stays in the native CLI and its
+[message delivery](messages.md#antigravity-cli) checks the bound conversation.
+
 ## External TUI host (Issue #15)
 
 With `host = { socket, server_version }`, a TUI launch uses the user's existing

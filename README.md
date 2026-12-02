@@ -6,6 +6,8 @@ Supports **Herdr TUI** and **Herdr App** (via herdr-core). Orca support planned.
 
 [中文说明](docs/README.zh.md)
 
+[Antigravity CLI](docs/runtime-launch.md#antigravity-cli) supports the native terminal UI and fixed-conversation team messaging in both runtimes.
+
 ```mermaid
 flowchart TD
     You["You\nrequirements / decisions"]
@@ -62,7 +64,7 @@ crewmoor feedback hooks plan claude install REGISTRY BINARY PLAN_DIR
 crewmoor feedback hooks apply PLAN_DIR
 ```
 
-Repeat for each Agent kind used (`claude` or `codex`), preserving existing
+Repeat for each Agent kind used (`claude`, `codex` or `antigravity`), preserving existing
 handlers and completing any native Hook review. Only registered task instances
 are collected; worker Stop / SessionEnd forwarding starts after `team bind`.
 See [Hook installation](docs/agent-feedback.md) and the versioned
@@ -102,8 +104,8 @@ Read `roles[]` in the start result: select the role named by the configuration's
 requirements and decisions there in ordinary language; the human needs no
 separate role or self-binding. The launcher supplies `team_dir`, CLI path and
 worker binding paths to that dispatcher. Bind each worker after both native
-associations exist: SessionStart for Codex/Claude, API-created main session for
-[OpenCode v2](docs/opencode.md). OpenCode messages target that fixed session even
+associations exist (SessionStart for Codex, Claude and Antigravity, API-created main session for
+[OpenCode v2](docs/opencode.md)). OpenCode messages target that fixed session even
 while its UI browses another one. If a session or binding
 is missing, report it once; do not poll, re-launch or adopt another session.
 `accepted` is launch admission, not Agent readiness or task completion.
@@ -224,9 +226,9 @@ CrewMoor passes these IDs as native adoption labels. The connected App creates a
 
 ## Session integrity
 
-Roles may set optional `initial_prompt` with user-supplied or explicitly authorized initialization text. Codex/Claude receive one literal interactive positional prompt; OpenCode receives native `--prompt` on its API-created fixed main session. This occurs on the new role's native launch before binding; generate, bind and Hooks do not replay it. Omit the field for the existing behavior. CrewMoor currently requires nonblank text, at most 4096 UTF-8 bytes, no control characters (including newlines), and no leading `-`; these are CrewMoor restrictions. Configuration snapshots and startup argv retain the body: do not include passwords, API keys or tokens. Submission, actual receipt, guard invocation and configuration effect require separate evidence; see [initialization and failure handling](docs/team-launch.md#optional-initialization-with-initial_prompt).
+Roles may set optional `initial_prompt` with user-supplied or explicitly authorized initialization text. Codex and Claude receive a literal interactive positional prompt, Antigravity uses `--prompt-interactive`, and OpenCode uses `--prompt` on its API-created main session. The prompt is supplied once during native launch before binding. CrewMoor requires nonblank text of at most 4096 UTF-8 bytes, with neither control characters nor a leading `-`. Configuration snapshots and startup argv retain the body. Keep passwords, API keys and tokens out of it. [Initialization and failure handling](docs/team-launch.md#optional-initialization-with-initial_prompt).
 
-CrewMoor records each agent's native session at bind time. For Codex/Claude this comes from the Agent's Hook; a different Hook session records `session-rejected` and refuses normal sends while preserving the binding. Report the change once, without automatic rebind, restart or recovery. Rejected worker Hooks may forward one halt notice per event, with no transport deduplication; dispatcher events stay local. OpenCode instead pins its API-created main session and private endpoint: browsing UI B still sends to bound A, while a missing or changed real endpoint/session association is refused. View facts with `feedback show`; a turn ending is not business completion.
+CrewMoor records each Agent's native session at bind time. Codex, Claude and Antigravity use native Hooks. A changed session reported to the journal produces `session-rejected` and blocks normal sends while preserving the binding. Antigravity also checks the live `conversationId` before releasing each message. OpenCode pins its API-created main session and private endpoint, so its messages still go to the bound session when the UI browses elsewhere. Use `feedback show` to see native events and authored business reports. [Antigravity message delivery](docs/messages.md#antigravity-cli) · [OpenCode transport](docs/opencode.md).
 
 ## No daemon
 

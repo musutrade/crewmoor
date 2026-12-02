@@ -24,14 +24,23 @@ use std::{
 };
 
 #[test]
-fn four_combinations_use_native_handles_and_keep_hook_status_unknown() {
+fn native_launches_use_owned_handles_and_keep_hook_status_unknown() {
     for runtime in [Runtime::Tui, Runtime::Core] {
-        for agent in [AgentKind::Codex, AgentKind::Claude] {
+        for agent in [AgentKind::Codex, AgentKind::Claude, AgentKind::Antigravity] {
             let (dir, mut cfg, fake) = common::setup(runtime.clone());
             cfg.agent = agent.clone();
             cfg.agent_args = match agent {
                 AgentKind::Codex => strings(&["--no-alt-screen"]),
                 AgentKind::Claude => strings(&["--model", "claude-test-model"]),
+                AgentKind::Antigravity => strings(&[
+                    "--model",
+                    "Gemini Test",
+                    "--effort",
+                    "high",
+                    "--mode",
+                    "plan",
+                    "--sandbox",
+                ]),
                 AgentKind::OpenCode => Vec::new(),
             };
             *fake.minimal_agent.borrow_mut() = agent == AgentKind::Claude;
@@ -76,7 +85,12 @@ fn assert_native_contract(r: &Record, fake: &common::Fake) {
     } else {
         assert_eq!(
             &call[3..7],
-            strings(&["--kind", r.config.agent.name(), "--pane", "w1:p1"])
+            strings(&[
+                "--kind",
+                r.config.agent.executable_name(),
+                "--pane",
+                "w1:p1"
+            ])
         );
     }
     expected.extend(r.config.agent_args.clone());
@@ -121,10 +135,28 @@ fn official_tui_arguments_do_not_repeat_host_alias_flags_or_poll_state() {
         .any(|a| a == "wait" || a == "prompt");
     assert!(!semantic_call);
 }
+
+#[test]
+fn antigravity_config_alias_preserves_interactive_launch() {
+    let agent: AgentKind = serde_json::from_value(json!("agy")).unwrap();
+    assert_eq!(agent, AgentKind::Antigravity);
+    assert_eq!(serde_json::to_value(&agent).unwrap(), "antigravity");
+    config::validate_args(&agent, &strings(&["--add-dir", "/tmp/other"])).unwrap();
+    for args in [
+        &["--print", "text"][..],
+        &["--prompt-interactive", "text"],
+        &["--continue"],
+        &["--conversation", "old"],
+        &["--mode", "unknown"],
+        &["--effort", "unknown"],
+    ] {
+        assert!(config::validate_args(&agent, &strings(args)).is_err());
+    }
+}
 #[test]
 fn ambiguous_start_does_not_resend_and_process_location_is_independent() {
     for runtime in [Runtime::Tui, Runtime::Core] {
-        for agent in [AgentKind::Codex, AgentKind::Claude] {
+        for agent in [AgentKind::Codex, AgentKind::Claude, AgentKind::Antigravity] {
             uncertain_initial_prompt(runtime.clone(), agent);
         }
     }
@@ -177,6 +209,11 @@ fn uncertain_initial_prompt(runtime: Runtime, agent: AgentKind) {
             .as_deref(),
         Some("一次初始化：\"中文\"")
     );
+    if r.config.agent == AgentKind::Antigravity {
+        assert!(fake.calls.borrow().iter().any(|args| {
+            args.ends_with(&strings(&["--prompt-interactive", "一次初始化：\"中文\""]))
+        }));
+    }
     if runtime == Runtime::Tui {
         engine::stop(&mut r, &fake).unwrap();
     }

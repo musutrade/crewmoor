@@ -21,6 +21,34 @@ use std::path::Path;
 /// Journal source of a note that forwarding a recorded Hook event was not confirmed.
 pub const UNCONFIRMED: &str = "native-hook-unconfirmed";
 
+/// A resumed Antigravity conversation may invoke the model without a new SessionStart.
+pub(crate) fn note_antigravity_invocation(
+    registry: &Path,
+    context: &Context,
+    conversation: &str,
+) -> Result<()> {
+    let bound = journal::registered_session(registry, context)?;
+    if bound
+        .as_deref()
+        .is_some_and(|session| session != conversation)
+    {
+        journal::record(
+            registry,
+            context,
+            &Event {
+                received_ms: journal::now()?,
+                source: "native-hook".into(),
+                event: "PreInvocation".into(),
+                native_session_id: conversation.into(),
+                native: serde_json::json!({}),
+                summary: None,
+            },
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn record_native(
     registry: &Path,
     context: &Context,
@@ -45,7 +73,7 @@ pub(crate) fn record_native(
     }
 }
 
-/// What one Hook callback did. The callback still answers the Agent with `{}`.
+/// What one Hook callback recorded or forwarded. Its native response remains neutral.
 pub struct HookOutcome {
     /// The Hook event itself was recorded (neither refused nor rejected).
     pub recorded: bool,

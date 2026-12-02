@@ -61,11 +61,14 @@ fn capture_process(
 /// Agent kind must match; a container session, when present, must equal the registered one.
 pub fn session_matches(member: &Member, value: &Value) -> Result<()> {
     let registration = &member.context.registration;
-    if text(value, "/agent")? != registration.agent.name() {
+    if text(value, "/agent")? != registration.agent.executable_name() {
         return Err("bound Agent kind changed".into());
     }
-    // Herdr reports a root/subtree, possibly retained on home. It is not a UI gate.
-    if registration.agent == crate::config::AgentKind::OpenCode {
+    // OpenCode uses its session API. Antigravity checks the active session in PreInvocation.
+    if matches!(
+        registration.agent,
+        crate::config::AgentKind::OpenCode | crate::config::AgentKind::Antigravity
+    ) {
         return Ok(());
     }
     let container = value.get("agent_session").filter(|v| !v.is_null());
@@ -121,7 +124,7 @@ fn observe(
     let list = info["foreground_processes"]
         .as_array()
         .ok_or("missing pane foreground processes")?;
-    let kind = context.registration.agent.name();
+    let kind = context.registration.agent.executable_name();
     let mut matches = list.iter().filter(|v| v["name"] == kind);
     let found = matches
         .next()

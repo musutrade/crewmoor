@@ -219,7 +219,10 @@ fn role(input: RoleInput) -> Result<Role> {
     }
     config::validate_args(&input.agent, &input.agent_args)?;
     config::initial_prompt(&input.agent, input.initial_prompt.as_deref())?;
-    let agent_executable = executable(input.agent_executable.as_deref(), input.agent.name())?;
+    let agent_executable = executable(
+        input.agent_executable.as_deref(),
+        input.agent.executable_name(),
+    )?;
     let agent_version = version(&agent_executable)?;
     Ok(Role {
         role: input.role,

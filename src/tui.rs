@@ -87,7 +87,7 @@ pub fn launch_args(r: &Record) -> Result<Vec<String>> {
         "start",
         &r.config.role,
         "--kind",
-        r.config.agent.name(),
+        r.config.agent.executable_name(),
         "--pane",
         pane,
         "--timeout",
@@ -97,8 +97,7 @@ pub fn launch_args(r: &Record) -> Result<Vec<String>> {
     if r.config.agent == crate::config::AgentKind::OpenCode {
         args.extend(crate::opencode::prepare::tui_arguments(&r.config));
     } else {
-        args.extend(r.config.native_args());
-        args.extend(r.config.initial_prompt.clone());
+        args.extend(r.config.interactive_args());
     }
     Ok(args)
 }
@@ -163,7 +162,7 @@ fn observed_agent(r: &Record, info: &Value) -> Result<Option<process::Identity>>
     };
     let mut matches = list
         .iter()
-        .filter(|value| value["name"] == r.config.agent.name());
+        .filter(|value| value["name"] == r.config.agent.executable_name());
     let Some(value) = matches.next() else {
         return Ok(None);
     };

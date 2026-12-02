@@ -43,10 +43,16 @@ fn register(args: &[String]) -> Result<()> {
     }
 }
 fn receive_command(args: &[String]) -> Result<()> {
-    let [agent, registry] = args else {
-        return Err("usage: feedback hook AGENT REGISTRY".into());
-    };
-    hook(agent, Path::new(registry));
+    match args {
+        [agent, registry] => hook(agent, Path::new(registry), false),
+        [agent, registry, flag] if agent == "antigravity" && flag == "--stop" => {
+            hook(agent, Path::new(registry), true);
+        }
+        [agent, registry, flag] if agent == "antigravity" && flag == "--deliver" => {
+            return crate::message::antigravity::hook(Path::new(registry));
+        }
+        _ => return Err("usage: feedback hook AGENT REGISTRY".into()),
+    }
     Ok(())
 }
 fn show(args: &[String]) -> Result<()> {
@@ -108,15 +114,19 @@ fn print(value: &impl serde::Serialize) -> Result<()> {
     println!("{encoded}");
     Ok(())
 }
-fn hook(agent: &str, registry: &Path) {
+fn hook(agent: &str, registry: &Path, stop: bool) {
     // No CrewMoor marker: do not read stdin, look up sessions, or collect anything.
     if let Some(instance) = std::env::var_os(INSTANCE_ENV)
         && !receive(agent, registry, &instance.to_string_lossy())
     {
         eprintln!("CrewMoor feedback not recorded; task is not replayed");
     }
-    // No decision, additional context, retry or task-completion signal to the Agent.
-    println!("{{}}");
+    if stop {
+        // Antigravity requires a decision field. Preserve the native stop.
+        println!(r#"{{"decision":"stop"}}"#);
+    } else {
+        println!("{{}}");
+    }
 }
 /// Forwarding budget env var; value in milliseconds. Falls back to `DEFAULT_FORWARD_BUDGET_MS`.
 pub const FORWARD_BUDGET_ENV: &str = "CREWMOOR_FORWARD_BUDGET_MS";

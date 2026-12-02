@@ -8,10 +8,15 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
-struct Input {
+struct Identity {
     session_id: String,
     cwd: PathBuf,
     hook_event_name: String,
+}
+#[derive(Deserialize)]
+struct Input {
+    #[serde(flatten)]
+    identity: Identity,
     turn_id: Option<String>,
     source: Option<String>,
     reason: Option<String>,
@@ -25,6 +30,15 @@ struct Input {
     background_tasks: Vec<serde_json::Value>,
     #[serde(default)]
     session_crons: Vec<serde_json::Value>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityInput {
+    conversation_id: String,
+    cwd: PathBuf,
+    hook_event_name: String,
+    fully_idle: Option<bool>,
+    continuation_active: Option<bool>,
 }
 pub fn events(agent: &AgentKind) -> &'static [&'static str] {
     match agent {
@@ -47,6 +61,7 @@ pub fn events(agent: &AgentKind) -> &'static [&'static str] {
             "PermissionRequest",
         ],
         AgentKind::OpenCode => &[],
+        AgentKind::Antigravity => &["SessionStart", "Stop"],
     }
 }
 pub fn ingest(registry: &Path, instance: &str, agent: &AgentKind, bytes: &[u8]) -> Result<()> {
@@ -66,21 +81,66 @@ pub fn hook(
     bytes: &[u8],
 ) -> Result<journal::Appended> {
     let context = model::load_for_agent(registry, instance, agent)?;
+    if *agent == AgentKind::Antigravity {
+        return antigravity_hook(registry, &context, bytes);
+    }
     let input: Input = match serde_json::from_slice(bytes) {
         Ok(input) => input,
         Err(_) => return journal::refuse(registry, instance, "unknown", "invalid-input"),
     };
-    if let Err(reason) = checked_input(registry, &context, agent, &input) {
-        return refuse_input(registry, instance, &input, reason);
+    let native = metadata(&input);
+    record_hook(
+        registry,
+        &context,
+        input.identity,
+        input.agent_id.is_some(),
+        native,
+    )
+}
+fn antigravity_hook(
+    registry: &Path,
+    context: &super::Context,
+    bytes: &[u8],
+) -> Result<journal::Appended> {
+    let input: AntigravityInput = match serde_json::from_slice(bytes) {
+        Ok(input) => input,
+        Err(_) => return journal::refuse(registry, &context.instance, "unknown", "invalid-input"),
+    };
+    let mut native = json!({});
+    if input.hook_event_name == "Stop" {
+        if let Some(idle) = input.fully_idle {
+            native["fully_idle"] = json!(idle);
+        }
+        if let Some(active) = input.continuation_active {
+            native["continuation_active"] = json!(active);
+        }
     }
-    let native = match metadata(&input) {
+    let identity = Identity {
+        session_id: input.conversation_id,
+        cwd: input.cwd,
+        hook_event_name: input.hook_event_name,
+    };
+    record_hook(registry, context, identity, false, Ok(native))
+}
+fn record_hook(
+    registry: &Path,
+    context: &super::Context,
+    input: Identity,
+    subagent: bool,
+    native: Result<Value>,
+) -> Result<journal::Appended> {
+    let agent = &context.registration.agent;
+    if let Err(reason) = checked_input(registry, context, agent, &input, subagent) {
+        return refuse_input(registry, &context.instance, &input, reason);
+    }
+    let native = match native {
         Ok(native) => native,
-        Err(_) => return refuse_input(registry, instance, &input, "invalid-metadata"),
+        Err(_) => return refuse_input(registry, &context.instance, &input, "invalid-metadata"),
     };
     let enroll = input.hook_event_name == "SessionStart";
     journal::record(
         registry,
-        &context,
+        context,
         &Event {
             received_ms: journal::now()?,
             source: "native-hook".into(),
@@ -96,13 +156,14 @@ fn checked_input(
     registry: &Path,
     context: &super::Context,
     agent: &AgentKind,
-    input: &Input,
+    input: &Identity,
+    subagent: bool,
 ) -> std::result::Result<(), &'static str> {
     if !events(agent).contains(&input.hook_event_name.as_str()) {
         return Err("uncollected-event");
     }
     let enroll = input.hook_event_name == "SessionStart";
-    if enroll && input.agent_id.is_some() {
+    if enroll && subagent {
         return Err("subagent-enrollment");
     }
     model::identifier(&input.session_id).map_err(|_| "invalid-session")?;
@@ -111,7 +172,7 @@ fn checked_input(
 fn initial_association(
     registry: &Path,
     context: &super::Context,
-    input: &Input,
+    input: &Identity,
     enroll: bool,
 ) -> std::result::Result<(), &'static str> {
     if journal::registered_session(registry, context)
@@ -133,7 +194,7 @@ fn initial_association(
 fn refuse_input(
     registry: &Path,
     instance: &str,
-    input: &Input,
+    input: &Identity,
     reason: &str,
 ) -> Result<journal::Appended> {
     let event = input.hook_event_name.as_str();
@@ -164,7 +225,7 @@ fn metadata(input: &Input) -> Result<Value> {
     if let Some(value) = input.stop_hook_active {
         result["stop_hook_active"] = json!(value);
     }
-    if input.hook_event_name == "Stop" {
+    if input.identity.hook_event_name == "Stop" {
         let bt = input.background_tasks.len();
         let sc = input.session_crons.len();
         if bt > 0 {
@@ -178,7 +239,7 @@ fn metadata(input: &Input) -> Result<Value> {
     Ok(result)
 }
 fn error_metadata(input: &Input, result: &mut Value) {
-    match input.hook_event_name.as_str() {
+    match input.identity.hook_event_name.as_str() {
         "PostToolUseFailure" => result["error_present"] = json!(input.error.is_some()),
         "StopFailure" => result["error"] = json!(stop_failure_kind(input.error.as_deref())),
         _ => {}
