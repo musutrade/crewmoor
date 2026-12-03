@@ -153,7 +153,11 @@ fn session_identity(
     let expected = &snapshot.context;
     let session = feedback::registered_session(&snapshot.registry, expected)?
         .ok_or("native SessionStart/session association missing")?;
-    let field = if bridge { "sessionID" } else { "session_id" };
+    let field = match expected.registration.agent {
+        AgentKind::OpenCode => "sessionID",
+        AgentKind::Antigravity => "conversationId",
+        _ => "session_id",
+    };
     if input[field].as_str() != Some(&session) {
         return Err("native tool session mismatch".into());
     }

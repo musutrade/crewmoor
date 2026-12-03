@@ -13,6 +13,7 @@ pub const RULES_ENV: &str = "TOOL_RULE_HOOK_RULES";
 pub const VERIFY_ENV: &str = "TOOL_RULE_HOOK_VERIFY";
 pub const CONTEXT_ENV: &str = "TOOL_RULE_HOOK_CONTEXT";
 const OPENCODE: &[u8] = include_bytes!("../assets/opencode/index.ts");
+const USAGE: &str = "usage: tool-rule-hook hook|optional-hook|codex-hook|antigravity-hook|bridge; validate RULES; export-plugin|export-marketplace|export-opencode NEW_DIRECTORY; [codex-]session-bind|session-update|session-end|session-show STORE < REQUEST; bridge-session STORE REALM; rules-update DEST SOURCE";
 #[derive(Debug, Serialize)]
 pub struct Decision {
     pub decision: &'static str,
@@ -21,12 +22,19 @@ pub struct Decision {
 }
 pub fn cli(args: &[String]) -> Result<()> {
     match args {
-        [mode,path]=>cli_file(mode,Path::new(path)),
-        [mode,first,second]=>cli_three(mode,Path::new(first),second),
-        [mode] if mode=="optional-hook"=>emit_optional(),
-        [mode] if mode=="codex-hook"=>crate::codex::emit(),
-        [mode] if ["hook","bridge","compat-hook","compat-bridge"].contains(&mode.as_str())=>emit(mode),
-        _=>Err("usage: tool-rule-hook hook|optional-hook|codex-hook|bridge; validate RULES; export-plugin|export-marketplace|export-opencode NEW_DIRECTORY; [codex-]session-bind|session-update|session-end|session-show STORE < REQUEST; bridge-session STORE REALM; rules-update DEST SOURCE".into()),
+        [mode, path] => cli_file(mode, Path::new(path)),
+        [mode, first, second] => cli_three(mode, Path::new(first), second),
+        [mode] => cli_hook(mode),
+        _ => Err(USAGE.into()),
+    }
+}
+fn cli_hook(mode: &str) -> Result<()> {
+    match mode {
+        "optional-hook" => emit_optional(),
+        "codex-hook" => crate::codex::emit(),
+        "antigravity-hook" => emit_antigravity(),
+        "hook" | "bridge" | "compat-hook" | "compat-bridge" => emit(mode),
+        _ => Err(USAGE.into()),
     }
 }
 fn cli_file(mode: &str, path: &Path) -> Result<()> {
@@ -167,6 +175,31 @@ fn emit(mode: &str) -> Result<()> {
     println!("{output}");
     Ok(())
 }
+fn emit_antigravity() -> Result<()> {
+    let result = check_antigravity()
+        .unwrap_or_else(|error| deny("checker failure", &error.to_string(), "", true));
+    let output = match result.reason {
+        Some(reason) => json!({"decision":"deny","reason":reason}),
+        None => json!({"decision":"allow"}),
+    };
+    println!("{output}");
+    Ok(())
+}
+fn check_antigravity() -> Result<Decision> {
+    let value = input()?;
+    let tool = &value["toolCall"];
+    if value["hookEventName"] != "PreToolUse" || tool["name"] != "run_command" {
+        return Err("expected Antigravity PreToolUse run_command input".into());
+    }
+    let command = tool["args"]["CommandLine"]
+        .as_str()
+        .ok_or("Antigravity CommandLine missing")?;
+    let cwd = PathBuf::from(value["cwd"].as_str().ok_or("Antigravity cwd missing")?);
+    crate::absolute(&cwd)?;
+    let (policy, context) = selected(&value, false, "conversationId")?;
+    let scan = bounded(policy.clone(), cwd, command.into())?;
+    Ok(decide(policy, scan, context))
+}
 fn export(directory: &Path) -> Result<()> {
     fs::create_dir(directory)?;
     fs::write(directory.join("index.ts"), OPENCODE)?;
@@ -212,20 +245,24 @@ fn setup(value: Value, bridge: bool, compatibility: bool) -> Result<(Policy, Val
             value["context"].as_str().unwrap_or("").to_owned(),
         )
     } else {
-        let path = std::env::var_os(RULES_ENV)
-            .ok_or("TOOL_RULE_HOOK_RULES is missing in hook execution process")?;
-        let policy = load(Path::new(&path))?;
-        policy.validate()?;
-        let verified = verify(&value, bridge, policy.timeout_ms)?;
         let field = if bridge { "sessionID" } else { "session_id" };
-        let context = format!(
-            "calling_session={} rules_source={} {verified}",
-            value[field].as_str().unwrap_or("unknown"),
-            Path::new(&path).display()
-        );
+        let (policy, context) = selected(&value, bridge, field)?;
         (policy, value, context)
     };
     Ok(result)
+}
+fn selected(value: &Value, bridge: bool, session_field: &str) -> Result<(Policy, String)> {
+    let path = std::env::var_os(RULES_ENV)
+        .ok_or("TOOL_RULE_HOOK_RULES is missing in hook execution process")?;
+    let policy = load(Path::new(&path))?;
+    policy.validate()?;
+    let verified = verify(value, bridge, policy.timeout_ms)?;
+    let context = format!(
+        "calling_session={} rules_source={} {verified}",
+        value[session_field].as_str().unwrap_or("unknown"),
+        Path::new(&path).display()
+    );
+    Ok((policy, context))
 }
 fn verify(input: &Value, bridge: bool, timeout: u64) -> Result<String> {
     let verifier = std::env::var_os(VERIFY_ENV)

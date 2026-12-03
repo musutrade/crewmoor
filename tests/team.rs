@@ -306,6 +306,48 @@ fn bind_antigravity(setup: &Setup) -> Binding {
 }
 
 #[test]
+fn antigravity_role_declares_the_workspace_hook_before_launch() {
+    let setup = Setup::new();
+    let mut team = setup.team();
+    let worker = &mut team.roles[0];
+    worker.agent = AgentKind::Antigravity;
+    worker.agent_args = strings(&["--model", "gemini-4-neon-high", "--effort", "high"]);
+    worker.tool_policy = Some(rule_selection::policy(&setup.base()));
+    let error = setup.start_config(team.clone()).unwrap_err().to_string();
+    assert!(error.contains("needs its workspace hook"));
+    assert!(!setup.team_dir().exists());
+    let dir = setup.base().join(".agents");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("hooks.json");
+    fs::write(&path, "{}").unwrap();
+    assert!(
+        setup
+            .start_config(team.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("must declare the fixed")
+    );
+    let command = format!("'{FIXTURE}' antigravity-hook");
+    let document = json!({"crewmoor-tool-rule-hook-v1":{"PreToolUse":[{
+        "matcher":"^run_command$","hooks":[{"type":"command","command":command,"timeout":10}]
+    }]}});
+    fs::write(path, document.to_string()).unwrap();
+    setup.start_config(team).unwrap();
+    let record = setup.record("worker");
+    let guard = record.config.tool_guard.as_ref().unwrap();
+    let env = crewmoor::tui::workspace_args(&record);
+    assert!(env.contains(&format!(
+        "TOOL_RULE_HOOK_CONTEXT={}",
+        guard.snapshot.display()
+    )));
+    assert!(env.contains(&format!(
+        "TOOL_RULE_HOOK_RULES={}/external-rules.json",
+        setup.base().display()
+    )));
+    assert!(setup.record("lead").config.tool_guard.is_none());
+}
+
+#[test]
 fn antigravity_tui_team_delivers_exact_envelope_once_through_the_native_hook() {
     let setup = Setup::new();
     let binding = bind_antigravity(&setup);

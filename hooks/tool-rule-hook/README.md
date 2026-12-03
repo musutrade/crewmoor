@@ -100,6 +100,16 @@ configuration, unreadable source, unsupported syntax, missing identity and timeo
 produce checker denial; dynamic unrecognized execution may produce `no_match`
 with `unresolved:true`.
 
+## Antigravity CLI 1.5.22: native command hook
+
+Register `/absolute/bin/tool-rule-hook antigravity-hook` as a workspace
+`PreToolUse` command with matcher `^run_command$`. The command requires
+`TOOL_RULE_HOOK_RULES` and supports the same optional verifier pair as the
+process-local `hook` entry. The verifier receives the original Antigravity
+event, including `conversationId`. The checker scans `toolCall.args.CommandLine`
+at the event's `cwd` and returns Antigravity's `decision: deny` on a match or
+checker failure, otherwise `decision: allow` for the host's normal checks.
+
 ## Codex 0.167.0: native session rules
 
 The fixed global Codex entry selects from this plugin's own host-provided

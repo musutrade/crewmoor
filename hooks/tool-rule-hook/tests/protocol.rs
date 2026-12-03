@@ -16,6 +16,30 @@ struct Fixture {
     root: tempfile::TempDir,
     rules: PathBuf,
 }
+#[test]
+fn antigravity_pre_tool_use_blocks_a_suite_and_allows_the_exact_target() {
+    let fixture = Fixture::new();
+    fixture.edit(|rules| {
+        rules["allow"] = json!([["cargo", "test", "--test", "query"]]);
+    });
+    let mut event = json!({
+        "hookEventName":"PreToolUse",
+        "conversationId":"agy-native",
+        "cwd":fixture.root.path(),
+        "toolCall":{"name":"run_command","args":{"CommandLine":"cargo test --workspace"}}
+    });
+    let run = |input: &Value| output(fixture.command("antigravity-hook", &fixture.rules), input);
+    let blocked = run(&event);
+    assert_eq!(blocked["decision"], "deny");
+    let reason = blocked["reason"].as_str().unwrap();
+    assert!(reason.contains("Matched rule: suite"));
+    assert!(reason.contains("calling_session=agy-native"));
+    event["toolCall"]["args"]["CommandLine"] = json!("cargo test --test query");
+    assert_eq!(run(&event), json!({"decision":"allow"}));
+    event["cwd"] = json!("");
+    assert_eq!(run(&event)["decision"], "deny");
+    assert_eq!(run(&json!({}))["decision"], "deny");
+}
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
