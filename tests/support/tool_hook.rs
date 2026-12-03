@@ -2,6 +2,10 @@
 pub fn dispatch(args: &[String]) -> Option<crewmoor::Result<()>> {
     match args.get(1).map(String::as_str) {
         Some("validate") => Some(Ok(())),
+        Some("antigravity-hook") => {
+            println!("{{\"decision\":\"deny\"}}");
+            Some(Ok(()))
+        }
         Some("session-bind") => {
             println!("{{\"revision\":1}}");
             Some(Ok(()))

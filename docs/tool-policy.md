@@ -105,6 +105,41 @@ data location, bind/update/end, snapshot timing, parent/caller separation and
 the version0.1.1 asset/cache/trust migration. Existing running teams and installed
 declarations are never silently rewritten.
 
+## Antigravity CLI workspace hook
+
+Select the independent checker and rules through the same `roles.tool_policy`
+fields. Add this named block to the role's workspace `.agents/hooks.json` using
+the same absolute checker path as the role. Keep any existing named blocks:
+
+```json
+{
+  "crewmoor-tool-rule-hook-v1": {
+    "PreToolUse": [{
+      "matcher": "^run_command$",
+      "hooks": [{
+        "type": "command",
+        "command": "'/absolute/bin/tool-rule-hook' antigravity-hook",
+        "timeout": 10
+      }]
+    }]
+  }
+}
+```
+
+CrewMoor checks the declaration and checker protocol before launching roles.
+It passes each guarded role its own rule and verifier environment through the
+existing TUI or App/core launch. The verifier checks the registered instance and
+the actual `conversationId` against the native `SessionStart` association.
+The separate installed Antigravity feedback Hook remains necessary for that
+association and for message delivery. The workspace block requires an explicit
+rule selection, so use a dedicated workspace when unrelated agy sessions should
+use their normal permissions. No user Hook file or startup flag is changed.
+
+The checker reads the native `toolCall.args.CommandLine` and event `cwd` from agy
+`run_command`. It returns a denial only on a match or checker error. For a
+no-match it defers to Antigravity's normal tool permissions. Verify actual Hook
+loading and denial separately from the launch-time protocol check.
+
 ## OpenCode: native session selection
 
 The fixed V2 plugin directory is shared by roles. Its server options contain only

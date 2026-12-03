@@ -355,7 +355,8 @@ their existing meaning for Codex/Claude and Antigravity. Antigravity also
 [compares the live conversation in `PreInvocation`](messages.md#antigravity-cli)
 before the fixed binding can release a message. Install the updated Antigravity
 Hook before starting team roles. Antigravity uses its own native tool-permission
-settings, and does not accept a CrewMoor `tool_policy` selection.
+settings. A role can also select an independent checker through
+[`tool_policy`](tool-policy.md#antigravity-cli-workspace-hook).
 
 ## Session change halts the team
 
