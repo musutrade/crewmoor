@@ -12,22 +12,31 @@ use std::{fs, path::Path};
 pub fn launch(mut config: Config, root: &Path, runner: &impl Runner) -> Result<Record> {
     config.resolve_target()?;
     let mut record = Record::prepare(config, root)?;
-    let _lock = record.lock()?;
-    let result = start(&mut record, runner);
-    preserve(&mut record, result)?;
+    crate::opencode::prepare::prepare(&record)?;
+    start_prepared(&mut record, runner)?;
     Ok(record)
 }
+/// Finish launching a `Record` whose OpenCode launcher alias is already prepared.
+pub fn start_prepared(record: &mut Record, runner: &impl Runner) -> Result<()> {
+    let _lock = record.lock()?;
+    let result = start(record, runner);
+    preserve(record, result)
+}
 fn start(record: &mut Record, runner: &impl Runner) -> Result<()> {
-    crate::opencode::prepare::prepare(record)?;
+    capture_image(record)?;
     connect_instance(record, runner)?;
     create(record, runner)?;
-    capture_image(record)?;
     inspect(record, runner)
 }
-/// The launched file's kernel identity, read right after the start request, so later
-/// disk upgrades (rename, unlink or version symlink switch) never fail identity checks.
+/// Capture the launched file's kernel identity before starting the container, so an
+/// upgrade on disk during or after startup never invalidates the running process.
 fn capture_image(record: &mut Record) -> Result<()> {
     record.agent_image = Some(process::Executable::capture(&launched_executable(record))?);
+    if record.config.agent == crate::config::AgentKind::OpenCode {
+        record.native_image = Some(process::Executable::capture(
+            &record.config.agent_executable,
+        )?);
+    }
     record.save()
 }
 /// OpenCode starts through its private alias to this launcher; others start the Agent itself.

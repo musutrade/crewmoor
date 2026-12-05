@@ -419,6 +419,7 @@ fn peer(dir: &Path, role: &str) -> Result<Peer> {
     let argv = (record.config.runtime == Runtime::Core).then(|| crate::core::launch_argv(&record));
     let launch = message::Launch {
         image: record.agent_image.clone(),
+        native_image: record.native_image.clone(),
         argv,
     };
     Ok(Peer {

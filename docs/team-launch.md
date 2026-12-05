@@ -412,9 +412,10 @@ snapshot. An on-disk upgrade therefore never blocks a live team:
 | Switch a version symlink and remove the old target | Claude `versions/<ver>`, Codex `current -> releases/<ver>` | old target, later `(deleted)` | unchanged |
 | Replace a service/launcher binary in place | `herdr`, `hc`, `crewmoor` (OpenCode launcher) | old path or `(deleted)` | unchanged |
 
-The launch record stores `agent_image` (canonical path, device and inode of the
-configured executable, or the OpenCode alias target) right after the official start
-request. Inspect, `team bind` and message checks compare the located process with
+The launch record captures `agent_image` (canonical path, device and inode of the
+configured executable, or the OpenCode alias target) and for OpenCode also
+`native_image` (the native `opencode` executable) before starting the container
+process. Inspect, `team bind` and message checks compare the located process with
 that image or with the recorded process; they never re-resolve the disk path. Core
 binding compares the terminal argv literally with the recorded launch argv. A
 binding therefore succeeds even when the disk was upgraded between `team start` and

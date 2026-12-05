@@ -431,3 +431,100 @@ fn core_uses_the_same_fixed_api_and_rejects_a_replaced_terminal_generation() {
     assert_eq!(posts(root.path()).len(), 1);
     assert_eq!(binding.worker.native_session.as_deref(), Some("ses_A"));
 }
+
+#[test]
+fn opencode_binding_survives_native_executable_delete_and_refuses_wrong_image() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = root.path().join("registry");
+    let cwd = std::env::current_dir().unwrap();
+    let bin = root.path().join("bin/opencode");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_opencode-fixture"), &bin).unwrap();
+    let native_image = process::Executable::capture(&bin).unwrap();
+    let server = Server::new(root.path());
+    let receiver = context(&registry, &cwd, "receiver", Some("ses_A"));
+    let sender = context(&registry, &cwd, "sender", Some("ses_D"));
+    let mut endpoint = private_endpoint(&registry, &receiver, &server, "ses_A");
+    let mut sender_endpoint = private_endpoint(&registry, &sender, &server, "ses_D");
+    let mut tui_child = Command::new(&bin)
+        .args(["--server", &server.url, "--session", "ses_A"])
+        .env("OPENCODE_PASSWORD", "unit-private")
+        .env("CM_OPENCODE_TEST_TRACE", root.path().join("trace.jsonl"))
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let tui_identity = process::identity(tui_child.id()).unwrap();
+    endpoint.tui = tui_identity.clone();
+    sender_endpoint.tui = tui_identity;
+    for (context, endpoint) in [(&receiver, &endpoint), (&sender, &sender_endpoint)] {
+        fs::write(
+            crewmoor::opencode::endpoint::path(&registry, &context.instance).unwrap(),
+            serde_json::to_vec(endpoint).unwrap(),
+        )
+        .unwrap();
+    }
+    // Delete and reinstall the native `opencode` binary on disk before `Binding::bind`.
+    fs::remove_file(&bin).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_opencode-fixture"), &bin).unwrap();
+    let socket = root.path().join("container.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let container = Container {
+        calls: RefCell::new(Vec::new()),
+    };
+    let mut dispatcher = peer(&sender, "pD");
+    dispatcher.agent_executable = Some(bin.clone());
+    dispatcher.launch = Some(message::Launch {
+        image: None,
+        native_image: Some(native_image.clone()),
+        argv: None,
+    });
+    let mut worker = peer(&receiver, "pA");
+    worker.agent_executable = Some(bin.clone());
+    worker.launch = Some(message::Launch {
+        image: None,
+        native_image: Some(native_image),
+        argv: None,
+    });
+    let mut config = message::Config {
+        team_config: None,
+        worker_constraint: None,
+        runtime: Runtime::Tui,
+        core_id: None,
+        core_version: None,
+        runtime_binary: "/unused/herdr".into(),
+        socket: socket.clone(),
+        feedback_registry: registry.clone(),
+        dispatcher,
+        worker,
+    };
+    running_team::configure(&mut config, "opencode-upgrade", "sender", "receiver");
+    let binding = Binding::bind(config, &container).unwrap();
+    endpoint.verify(Duration::from_secs(5)).unwrap();
+    assert_eq!(binding.worker.native_session.as_deref(), Some("ses_A"));
+    // Without `native_image` (legacy) or with a mismatched image, bind rejects `endpoint.tui`.
+    let mut wrong_image = message::Config {
+        team_config: None,
+        worker_constraint: None,
+        runtime: Runtime::Tui,
+        core_id: None,
+        core_version: None,
+        runtime_binary: "/unused/herdr".into(),
+        socket,
+        feedback_registry: registry,
+        dispatcher: native_peer(&sender, "pD"),
+        worker: native_peer(&receiver, "pA"),
+    };
+    wrong_image.worker.agent_executable = Some(bin);
+    let legacy_error = Binding::bind(wrong_image, &container)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        legacy_error.contains("Agent executable changed"),
+        "{legacy_error}"
+    );
+    let _ = tui_child.kill();
+    let _ = tui_child.wait();
+}

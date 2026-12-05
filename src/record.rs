@@ -34,6 +34,9 @@ pub struct Record {
     /// Executable image selected at launch; absent in records saved before #78.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_image: Option<crate::process::Executable>,
+    /// Native Agent executable image when distinct from `agent_image` (OpenCode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_image: Option<crate::process::Executable>,
     pub terminal_process: Option<Identity>,
     pub core_holders: Option<Vec<crate::holders::Holder>>,
     pub ending_process: Option<Identity>,
@@ -79,6 +82,7 @@ impl Record {
             created_ms: None,
             agent_process: None,
             agent_image: None,
+            native_image: None,
             terminal_process: None,
             core_holders: None,
             ending_process: None,

@@ -42,12 +42,22 @@ pub fn capture(config: &Config, context: &Context, peer: &Peer) -> Result<Option
     }
     let endpoint = endpoint::load(&config.feedback_registry, context)?;
     endpoint.verify(Duration::from_secs(10))?;
-    peer.agent_executable
+    let executable = peer
+        .agent_executable
         .as_deref()
         .ok_or("missing native OpenCode executable")?;
-    // The endpoint recorded the spawned TUI with its image; a disk upgrade keeps it.
-    process::verify_cwd_as("opencode-tui", &endpoint.tui, &context.registration.cwd)
-        .map_err(|e| format!("OpenCode native TUI process differs from its endpoint: {e}"))?;
+    let tui = process::agent_identity(
+        endpoint.tui.pid,
+        process::Expected::pick(peer.native_image(), executable),
+        &context.registration.cwd,
+    )?;
+    if !endpoint.tui.same_process(&tui) {
+        return Err(format!(
+            "OpenCode native TUI process differs from its endpoint: {}",
+            process::mismatch("opencode-tui", &endpoint.tui, &tui)
+        )
+        .into());
+    }
     Ok(Some(Bound::from(&endpoint)))
 }
 pub fn check(config: &Config, member: &Member) -> Result<()> {

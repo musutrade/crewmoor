@@ -23,10 +23,6 @@ impl Runner for Host<'_> {
             let (method, params) = crewmoor::app::request(r, args)?;
             assert_eq!(method, "terminal.run");
             assert_eq!(params["argv"], json!(crewmoor::core::launch_argv(r)));
-            let alias = crewmoor::opencode::prepare::alias(r);
-            // Synthetic host uses the transport process, not a native OpenCode TUI.
-            fs::remove_file(&alias)?;
-            std::os::unix::fs::symlink(FIXTURE, alias)?;
         }
         self.0.call(r, args)
     }
@@ -138,7 +134,18 @@ initial_prompt = "Claude 初始化：\"原样\""
         team::start(team, &self.state(), &mut layout(self), &mut |cfg, root| {
             let fake = &self.fakes[next];
             next += 1;
-            engine::launch(cfg, root, &Host(fake))
+            let mut cfg = cfg;
+            cfg.resolve_target()?;
+            let mut record = Record::prepare(cfg, root)?;
+            crewmoor::opencode::prepare::prepare(&record)?;
+            if record.config.agent == AgentKind::OpenCode {
+                let alias = crewmoor::opencode::prepare::alias(&record);
+                // Synthetic host uses the transport process, not a native OpenCode TUI.
+                fs::remove_file(&alias)?;
+                std::os::unix::fs::symlink(FIXTURE, alias)?;
+            }
+            engine::start_prepared(&mut record, &Host(fake))?;
+            Ok(record)
         })
     }
     /// Roles start dispatcher first: lead uses fake 0, worker fake 1.
@@ -472,7 +479,18 @@ fn start_team(setup: &Setup, team: team::Team) -> crewmoor::Result<Value> {
         &mut |cfg, root| {
             let fake = &setup.fakes[next];
             next += 1;
-            engine::launch(cfg, root, &Host(fake))
+            let mut cfg = cfg;
+            cfg.resolve_target()?;
+            let mut record = Record::prepare(cfg, root)?;
+            crewmoor::opencode::prepare::prepare(&record)?;
+            if record.config.agent == AgentKind::OpenCode {
+                let alias = crewmoor::opencode::prepare::alias(&record);
+                // Synthetic host uses the transport process, not a native OpenCode TUI.
+                fs::remove_file(&alias)?;
+                std::os::unix::fs::symlink(FIXTURE, alias)?;
+            }
+            engine::start_prepared(&mut record, &Host(fake))?;
+            Ok(record)
         },
     )
 }

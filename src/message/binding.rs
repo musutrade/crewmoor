@@ -24,12 +24,18 @@ pub struct Peer {
 pub struct Launch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<crate::process::Executable>,
+    /// Native Agent executable image when distinct from `image` (OpenCode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_image: Option<crate::process::Executable>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv: Option<Vec<String>>,
 }
 impl Peer {
     pub(super) fn image(&self) -> Option<&crate::process::Executable> {
         self.launch.as_ref()?.image.as_ref()
+    }
+    pub(crate) fn native_image(&self) -> Option<&crate::process::Executable> {
+        self.launch.as_ref()?.native_image.as_ref()
     }
     pub(super) fn argv(&self) -> Option<&[String]> {
         self.launch.as_ref()?.argv.as_deref()

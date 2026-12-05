@@ -24,9 +24,10 @@ pub fn run(args: &[String]) -> Result<()> {
         return Err("OpenCode launch arguments differ from owned config".into());
     }
     let context = launch_context(config)?;
+    let image = process::Executable::capture(&config.agent_executable)?;
     let password = uuid::Uuid::new_v4().simple().to_string();
     let mut server = start_server(&launch, &password)?;
-    let result = interact(&launch, &context, &password, &mut server);
+    let result = interact(&launch, &context, &password, &image, &mut server);
     finish(&launch.root, result, server)
 }
 fn finish(root: &Path, result: Result<()>, mut server: Child) -> Result<()> {
@@ -110,12 +111,13 @@ fn connect(
     config: &Config,
     context: &feedback::Context,
     password: &str,
+    image: &process::Executable,
     server: &mut Child,
 ) -> Result<Connected> {
     let url = ready(server)?;
     let api = Api::new(&url, password, Duration::from_secs(10))?;
     let info = api.get("/api/info")?;
-    check_server(config, server, &info)?;
+    check_server(config, server, &info, image)?;
     let session = create_session(config, context, &api)?;
     super::events::start(config, context, &url, password)?;
     Ok(Connected {
@@ -144,10 +146,11 @@ fn interact(
     launch: &prepare::Launch,
     context: &feedback::Context,
     password: &str,
+    image: &process::Executable,
     server: &mut Child,
 ) -> Result<()> {
     let config = &launch.config;
-    let connected = connect(config, context, password, server)?;
+    let connected = connect(config, context, password, image, server)?;
     let mut tui = start_tui(launch, &connected)?;
     let recorded = publish(config, context, &connected, server, &tui);
     if recorded.is_err() {
@@ -176,7 +179,12 @@ fn publish(
     )
 }
 
-fn check_server(config: &Config, server: &Child, info: &Value) -> Result<()> {
+fn check_server(
+    config: &Config,
+    server: &Child,
+    info: &Value,
+    image: &process::Executable,
+) -> Result<()> {
     let expected = config
         .agent_version
         .trim_start_matches("opencode ")
@@ -184,8 +192,7 @@ fn check_server(config: &Config, server: &Child, info: &Value) -> Result<()> {
     if info["version"] != expected || info["pid"].as_u64() != Some(u64::from(server.id())) {
         return Err("private native server returned a different version/PID".into());
     }
-    let image = process::Executable::capture(&config.agent_executable)?;
-    process::agent_identity(server.id(), process::Expected::Image(&image), &config.cwd)?;
+    process::agent_identity(server.id(), process::Expected::Image(image), &config.cwd)?;
     Ok(())
 }
 

@@ -47,8 +47,6 @@ impl<'a> Tui<'a> {
         let issued = Record::load(&record.root)?.request_issued;
         assert!(issued);
         let alias = prepare::alias(record);
-        fs::remove_file(&alias)?;
-        symlink(env!("CARGO_BIN_EXE_crewmoor"), &alias)?;
         let registry = record.config.feedback_registry.as_ref().unwrap();
         let instance = record.config.feedback_instance.as_ref().unwrap();
         let ready = opencode_watch::watch(&registry.join("instances").join(instance));
@@ -134,7 +132,13 @@ fn start(setup: &Setup, tui: &Tui<'_>) -> Result<Value> {
         &mut no_layout,
         &mut |config, root| {
             if config.agent == AgentKind::OpenCode {
-                engine::launch(config, root, tui)
+                let mut record = Record::prepare(config, root)?;
+                prepare::prepare(&record)?;
+                let alias = prepare::alias(&record);
+                fs::remove_file(&alias)?;
+                symlink(env!("CARGO_BIN_EXE_crewmoor"), alias)?;
+                engine::start_prepared(&mut record, tui)?;
+                Ok(record)
             } else {
                 engine::launch(config, root, &setup.fakes[0])
             }
