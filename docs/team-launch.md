@@ -65,7 +65,14 @@ including teams with no role tab overrides. The connected App creates unknown
 tabs through native adoption labels and removes empty new tabs after their
 terminals end. Typing a different valid ID creates an extra tab. ID syntax and
 exact configured machine-prefix checks remain, and CrewMoor never writes layout
-documents. Project placement with both target IDs omitted is unchanged.
+documents.
+
+Project placement (both target IDs omitted, no role `tab_id`) keeps one team in
+one App Space: the dispatcher resolves its project from its own cwd, and every
+later role reuses that project's Space with a new Tab of its own, while keeping
+its own worktree cwd. `terminal.run` uses the team-scoped `name` (`<team>-<role>`
+when it fits 32 bytes, otherwise `<role>-<team hash>`) and adds the label
+`crewmoor-role=<role>`, so several teams on one core never hit `name_taken`.
 
 Discovery and ordinary launch-option validation finish before any output.
 Stdout mode contains valid reviewable TOML only; errors go to stderr.
@@ -194,7 +201,7 @@ initial_prompt = "You are the worker. Wait for a team message before acting."
 `feedback_registry` must be the registry that the user-level Hook callback was
 installed with, because the global callback only reads that registry.
 
-## Start: one workspace per role in the user's default server
+## Start: one team workspace with one labeled tab per role
 
 The team runs in the user's existing Herdr server (`host`). This is the same
 server used by the #9 and #6 real acceptance and by the env probe. `team start`
@@ -202,8 +209,40 @@ launches the dispatcher first, then each worker. For each role it:
 
 1. registers a feedback context without a session id;
 2. calls Issue #2 launch with `host` and `feedback_instance` set;
-3. launch runs `workspace create --cwd CWD --label OWNER --no-focus --env CREWMOOR_FEEDBACK_INSTANCE=INSTANCE`,
-   then the official `agent start ROLE --kind KIND --pane PANE --timeout 5000 -- ARGS [INITIAL_PROMPT]`.
+3. the dispatcher runs `workspace create --cwd CWD --label WORKSPACE_LABEL --no-focus --env CREWMOOR_FEEDBACK_INSTANCE=INSTANCE`,
+   records the returned workspace/tab/root pane/terminal ids, and labels them with
+   `tab rename TAB ROLE_LABEL` and `pane rename PANE ROLE_LABEL`;
+4. every later role runs `tab create --workspace TEAM_WORKSPACE --cwd ROLE_CWD --label ROLE_LABEL --no-focus --env ...`
+   in that same workspace (its own cwd/worktree and env), then `pane rename PANE ROLE_LABEL`;
+5. each role then runs the official `agent start NAME --kind KIND --pane PANE --timeout 5000 -- ARGS [INITIAL_PROMPT]`.
+
+`WORKSPACE_LABEL` is the optional team `workspace_label` (default: the team
+name, never the internal owner UUID). `ROLE_LABEL` is the optional
+`[[roles]].label` (default `<role> · <agent>`, e.g. `dev · codex`); labels are
+1..64 characters without control characters, edge spaces or a leading `-`.
+`NAME` is team-scoped so that two teams with the same role names never collide
+in one server: `<team>-<role>` when that fits Herdr's `[a-z][a-z0-9_-]{0,31}`,
+otherwise `<role>-<7 hex digits of the team name hash>`.
+
+Optional `[host].workspace_id` places every role tab, including the
+dispatcher's, in an existing user workspace instead. `team start` only reads it
+with `workspace get` first; CrewMoor never renames, owns or closes that
+workspace (`workspace_owned=false`).
+
+```toml
+workspace_label = "FQ 455"      # optional; defaults to the team name
+[host]
+socket = "/home/gem/.config/herdr/herdr.sock"
+server_version = "0.9.5"
+# workspace_id = "w3"           # optional existing workspace; never closed
+[[roles]]
+role = "lead"
+label = "调度 dispatcher"       # optional; defaults to "lead · claude"
+```
+
+Herdr 0.9.5 `tab rename` and `pane rename` return `{"type":"ok"}`, which the
+CLI prints as empty stdout; the runner accepts that empty success like
+`pane run`.
 
 In host mode, CrewMoor does not boot, own or stop the server. It checks
 `status server` for the configured `server_version` and `socket`, and records the
@@ -282,9 +321,9 @@ no copy of the prompt. Browsing session B afterward never changes the binding.
 
 | Agent / runtime | Shortest startup path and returned identity |
 |---|---|
-| Codex / TUI | `workspace create` → returned pane/terminal/workspace → `agent start ROLE --kind codex --pane PANE --timeout 5000 -- [ARGS] PROMPT` → native SessionStart association |
-| Claude / TUI | `workspace create` → returned pane/terminal/workspace → `agent start ROLE --kind claude --pane PANE --timeout 5000 -- [ARGS] PROMPT` → native SessionStart association |
-| OpenCode / TUI | owned workspace/private PATH → `agent start ROLE --kind opencode --pane PANE --timeout 5000 -- --standalone [ARGS]` → existing Rust launcher → private stdio API lease → `session.create` returns A → interactive `opencode --server URL --session A --prompt PROMPT` |
+| Codex / TUI | `workspace create` (dispatcher) or `tab create --workspace` (later roles) → returned pane/terminal/workspace → `agent start NAME --kind codex --pane PANE --timeout 5000 -- [ARGS] PROMPT` → native SessionStart association |
+| Claude / TUI | `workspace create` (dispatcher) or `tab create --workspace` (later roles) → returned pane/terminal/workspace → `agent start NAME --kind claude --pane PANE --timeout 5000 -- [ARGS] PROMPT` → native SessionStart association |
+| OpenCode / TUI | team workspace/tab with private PATH → `agent start NAME --kind opencode --pane PANE --timeout 5000 -- --standalone [ARGS]` → existing Rust launcher → private stdio API lease → `session.create` returns A → interactive `opencode --server URL --session A --prompt PROMPT` |
 | Codex / core | existing App/core target → `terminal.run` with env and literal argv → `codex --no-daemon [ARGS] PROMPT` → returned address/generation and native SessionStart association |
 | Claude / core | existing App/core target → `terminal.run` with env and literal argv → `claude [ARGS] PROMPT` → returned address/generation and native SessionStart association |
 | OpenCode / core | `terminal.run` returns address/generation for existing Rust launcher → private stdio API lease → `session.create` returns A → interactive `opencode --server URL --session A --prompt PROMPT` |
@@ -334,7 +373,8 @@ exactly the ones recorded by this team directory's launch records.
   explicit registration session) is authoritative.
 - **Location uses process identity.** TUI uses `pane process-info` to find the
   single foreground process of the Agent kind, then checks PID, start time,
-  executable and cwd. Core checks terminal generation, argv, PID and cwd. A new
+  the launched executable image `(st_dev, st_ino)` and cwd (see
+  [disk upgrades](#disk-upgrades-of-running-agents-and-services-78)). Core checks terminal generation, argv, PID and cwd. A new
   TUI binding must supply each peer's `agent_executable` and always locates the
   process; only bindings saved before #15 may lack a process identity.
 - **Herdr `agent_session` is an extra check.** When present it must equal the
@@ -357,6 +397,44 @@ before the fixed binding can release a message. Install the updated Antigravity
 Hook before starting team roles. Antigravity uses its own native tool-permission
 settings. A role can also select an independent checker through
 [`tool_policy`](tool-policy.md#antigravity-cli-workspace-hook).
+
+### Disk upgrades of running Agents and services (#78)
+
+A running process is identified by PID, `/proc/<pid>/stat` start time and the
+kernel identity `(st_dev, st_ino)` of its loaded image, read with `stat` through
+`/proc/<pid>/exe`. The `readlink` text of that link is kept only as a diagnostic
+snapshot. An on-disk upgrade therefore never blocks a live team:
+
+| Upgrade form | Example | `/proc/<pid>/exe` text | Identity |
+|---|---|---|---|
+| Rename running file to `.old`, install a new inode | Antigravity `agy` self-upgrade | `agy.<ns>.old`, later `(deleted)` | unchanged |
+| Delete and reinstall at the same path | OpenCode package replace, #62 | `<path> (deleted)` | unchanged |
+| Switch a version symlink and remove the old target | Claude `versions/<ver>`, Codex `current -> releases/<ver>` | old target, later `(deleted)` | unchanged |
+| Replace a service/launcher binary in place | `herdr`, `hc`, `crewmoor` (OpenCode launcher) | old path or `(deleted)` | unchanged |
+
+The launch record captures `agent_image` (canonical path, device and inode of the
+configured executable, or the OpenCode alias target) and for OpenCode also
+`native_image` (the native `opencode` executable) before starting the container
+process. Inspect, `team bind` and message checks compare the located process with
+that image or with the recorded process; they never re-resolve the disk path. Core
+binding compares the terminal argv literally with the recorded launch argv. A
+binding therefore succeeds even when the disk was upgraded between `team start` and
+`team bind`; `message send`, Stop Hook forwarding, `inspect` and `team stop` keep
+working.
+
+Refusals stay strict: a new PID or start time, the same PID after `execve` into a
+file with different `(st_dev, st_ino)`, a changed cwd, or a changed native session
+(`/clear`, another conversation) are still rejected. Errors name the object
+(`bound(<role>) Agent`, `host-server`, `host-holder`, `core-server`,
+`opencode-launcher`, `opencode-server`, `opencode-tui`) and print
+`expected(pid, start_ticks, dev:ino, exe)` next to `actual(...)`. Records and
+bindings saved before #78 have no image; they keep the exact path comparison and are
+never silently relaxed or rebound.
+
+`team start` re-checks the runtime version and every role's Agent version before it
+creates `<state>/teams/<team>` or any container resource. When a binary upgraded after
+`team generate`, the start stops atomically and names the role with its configured
+and actual version; regenerate the configuration, then start again.
 
 ## Session change halts the team
 
@@ -394,7 +472,13 @@ record.
 
 `team stop TEAM_DIR` calls the existing Issue #2 stop once for each launched role.
 Roles already ended are skipped. In host mode stop closes only the role's own pane
-and, when it is empty, its own workspace. It never calls `session stop`. A role
+(Herdr reclaims its single-pane tab). It closes the team workspace only when
+CrewMoor created it (`workspace_owned`) and `workspace get` shows exactly one
+pane and one tab just before the last role's pane closes, i.e. after the last
+team role and with no user-created tab or pane left. An external
+`[host].workspace_id` or a workspace with user tabs is never closed. Records from
+before this field always created their own workspace and keep that rule. It never
+calls `session stop`. A role
 whose stop fails is reported; the others are still attempted, and evidence is
 retained.
 

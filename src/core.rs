@@ -11,8 +11,14 @@ pub fn status(r: &Record, runner: &impl Runner) -> Result<Value> {
     if value["version"].as_str() != r.config.runtime_version.strip_prefix("hc ") {
         return Err("core server version mismatch".into());
     }
-    if Some(process::identity(pid(&value, "/pid")?)?) != r.server {
-        return Err("native core server changed".into());
+    let server = r.server.as_ref().ok_or("missing core server identity")?;
+    let actual = process::identity(pid(&value, "/pid")?)?;
+    if !server.same_process(&actual) {
+        return Err(format!(
+            "native core server changed: {}",
+            process::mismatch("core-server", server, &actual)
+        )
+        .into());
     }
     Ok(value)
 }
@@ -57,7 +63,7 @@ pub fn launch_args(r: &Record) -> Result<Vec<String>> {
         "--no-parent",
         "--no-notify",
         "--name",
-        &r.config.role,
+        &r.config.scoped_name(),
         "--cwd",
     ]);
     args.push(r.config.cwd.display().to_string());
@@ -66,6 +72,8 @@ pub fn launch_args(r: &Record) -> Result<Vec<String>> {
         &format!("crewmoor-owner={}", r.owner),
         "--label",
         &format!("crewmoor-team={}", r.config.team),
+        "--label",
+        &format!("crewmoor-role={}", r.config.role),
     ]));
     if let Some(app) = &r.config.app {
         let (space, tab) = app.local_ids()?;
@@ -154,14 +162,10 @@ fn observed_process(r: &Record, value: &Value) -> Result<Option<process::Identit
     if value["pid"].is_null() || value["state"] != "live" {
         return Ok(None);
     }
-    let executable = if r.config.agent == crate::config::AgentKind::OpenCode {
-        crate::opencode::prepare::alias(r)
-    } else {
-        r.config.agent_executable.clone()
-    };
+    let executable = crate::engine::launched_executable(r);
     Ok(Some(process::agent_identity(
         pid(value, "/pid")?,
-        &executable,
+        process::Expected::pick(r.agent_image.as_ref(), &executable),
         &r.config.cwd,
     )?))
 }

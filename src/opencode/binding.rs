@@ -46,9 +46,17 @@ pub fn capture(config: &Config, context: &Context, peer: &Peer) -> Result<Option
         .agent_executable
         .as_deref()
         .ok_or("missing native OpenCode executable")?;
-    let tui = process::agent_identity(endpoint.tui.pid, executable, &context.registration.cwd)?;
-    if tui != endpoint.tui {
-        return Err("OpenCode native TUI process differs from its endpoint".into());
+    let tui = process::agent_identity(
+        endpoint.tui.pid,
+        process::Expected::pick(peer.native_image(), executable),
+        &context.registration.cwd,
+    )?;
+    if !endpoint.tui.same_process(&tui) {
+        return Err(format!(
+            "OpenCode native TUI process differs from its endpoint: {}",
+            process::mismatch("opencode-tui", &endpoint.tui, &tui)
+        )
+        .into());
     }
     Ok(Some(Bound::from(&endpoint)))
 }

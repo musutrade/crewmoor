@@ -109,7 +109,7 @@ fn run_params(r: &Record) -> Result<Value> {
     let app = r.config.app.as_ref().ok_or("missing App binding")?;
     let (space, tab) = app.local_ids()?;
     let mut labels = json!({"crewmoor-owner":r.owner,"crewmoor-team":r.config.team,
-        "herdr.space":space,"herdr.tab":tab});
+        "crewmoor-role":r.config.role,"herdr.space":space,"herdr.tab":tab});
     if let Some(project) = &r.project {
         labels["crewmoor-project"] = json!(project.id);
     }
@@ -118,7 +118,7 @@ fn run_params(r: &Record) -> Result<Value> {
         env[crate::feedback::INSTANCE_ENV] = json!(instance);
     }
     Ok(
-        json!({"argv":crate::core::launch_argv(r),"cwd":r.config.cwd,"name":r.config.role,
+        json!({"argv":crate::core::launch_argv(r),"cwd":r.config.cwd,"name":r.config.scoped_name(),
         "keep":true,"no_parent":true,"no_notify":true,"wait":false,"env":env,
         "labels":labels}),
     )
@@ -240,11 +240,11 @@ pub fn check_host(r: &Record, status: &Value) -> Result<()> {
 }
 /// Reuse the launch host guard for read-only generation before emitting a configuration.
 pub(crate) fn check_host_processes(server: &process::Identity, status: &Value) -> Result<()> {
-    process::same(server)?;
+    process::same_as("host-server", server)?;
     for holder in crate::holders::read(status)? {
-        process::same(&holder.process)?;
+        process::same_as("host-holder", &holder.process)?;
     }
-    process::same(server)
+    process::same_as("host-server", server)
 }
 pub fn check_layout(r: &mut Record, runner: &impl crate::native::Runner) -> Result<()> {
     let Some(app) = r.config.app.clone() else {

@@ -22,8 +22,21 @@ pub struct Record {
     pub handle: Option<String>,
     pub terminal_id: Option<String>,
     pub workspace_id: Option<String>,
+    /// TUI tab returned with this role's pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    /// TUI: whether CrewMoor created this workspace; absent in older records,
+    /// which always created their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_owned: Option<bool>,
     pub created_ms: Option<u64>,
     pub agent_process: Option<Identity>,
+    /// Executable image selected at launch; absent in records saved before #78.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_image: Option<crate::process::Executable>,
+    /// Native Agent executable image when distinct from `agent_image` (OpenCode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_image: Option<crate::process::Executable>,
     pub terminal_process: Option<Identity>,
     pub core_holders: Option<Vec<crate::holders::Holder>>,
     pub ending_process: Option<Identity>,
@@ -64,8 +77,12 @@ impl Record {
             handle: None,
             terminal_id: None,
             workspace_id: None,
+            tab_id: None,
+            workspace_owned: None,
             created_ms: None,
             agent_process: None,
+            agent_image: None,
+            native_image: None,
             terminal_process: None,
             core_holders: None,
             ending_process: None,
@@ -140,7 +157,10 @@ impl Record {
         if self.config.host.is_some() {
             return Ok(());
         }
-        crate::process::same(self.server.as_ref().ok_or("missing server identity")?)
+        crate::process::same_as(
+            "host-server",
+            self.server.as_ref().ok_or("missing server identity")?,
+        )
     }
     pub fn lock(&self) -> Result<Lock> {
         Lock::take(&self.root)

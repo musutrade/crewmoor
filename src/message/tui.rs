@@ -8,7 +8,6 @@ use crate::{
     process,
 };
 use serde_json::Value;
-use std::path::Path;
 
 pub fn capture(
     config: &Config,
@@ -48,15 +47,26 @@ fn capture_process(
     launcher: Option<&process::Identity>,
     transport: &impl Transport,
 ) -> Result<process::Identity> {
-    let executable = launcher
-        .map(|p| p.executable.as_path())
-        .or(peer.agent_executable.as_deref())
-        .ok_or("TUI binding needs the Agent executable for process location")?;
-    let actual = observe(config, context, handle, executable, transport)?;
-    if launcher.is_some_and(|expected| expected != &actual) {
-        return Err("OpenCode pane is not its API-recorded launcher".into());
+    let pid = locate(config, context, handle, transport)?;
+    let subject = subject(context);
+    // OpenCode: the API-recorded launcher process. Others: the image launched by the team.
+    if let Some(expected) = launcher {
+        if expected.pid != pid {
+            return Err("OpenCode pane is not its API-recorded launcher".into());
+        }
+        process::verify_cwd_as(&subject, expected, &context.registration.cwd)
+            .map_err(|e| format!("OpenCode pane is not its API-recorded launcher: {e}"))?;
+        return Ok(expected.clone());
     }
-    Ok(actual)
+    let executable = peer
+        .agent_executable
+        .as_deref()
+        .ok_or("TUI binding needs the Agent executable for process location")?;
+    process::agent_identity(
+        pid,
+        process::Expected::pick(peer.image(), executable),
+        &context.registration.cwd,
+    )
 }
 /// Agent kind must match; a container session, when present, must equal the registered one.
 pub fn session_matches(member: &Member, value: &Value) -> Result<()> {
@@ -89,30 +99,35 @@ pub fn session_matches(member: &Member, value: &Value) -> Result<()> {
     }
     Ok(())
 }
-/// Re-observe the pane's Agent process; any replacement is refused.
+/// Re-observe the pane's Agent process; any replacement, re-exec or cwd change is refused.
 pub fn check_process(config: &Config, member: &Member, transport: &impl Transport) -> Result<()> {
     let Some(expected) = &member.process else {
         return Ok(());
     };
-    let current = observe(
-        config,
-        &member.context,
-        &member.handle,
-        &expected.executable,
-        transport,
-    )?;
-    if &current != expected {
-        return Err("bound Agent process changed; refusing message".into());
+    let pid = locate(config, &member.context, &member.handle, transport)?;
+    let subject = subject(&member.context);
+    if pid != expected.pid {
+        let actual = process::identity(pid)?;
+        return Err(format!(
+            "bound Agent process changed; refusing message: {}",
+            process::mismatch(&subject, expected, &actual)
+        )
+        .into());
     }
-    Ok(())
+    process::verify_cwd_as(&subject, expected, &member.context.registration.cwd)
+        .map_err(|e| format!("bound Agent process changed; refusing message: {e}").into())
 }
-fn observe(
+/// Names the bound object in refusals, e.g. `worker(release) Agent`.
+fn subject(context: &Context) -> String {
+    format!("bound({}) Agent", context.registration.role)
+}
+/// The single foreground process of this Agent kind in the exact bound pane.
+fn locate(
     config: &Config,
     context: &Context,
     handle: &str,
-    executable: &Path,
     transport: &impl Transport,
-) -> Result<process::Identity> {
+) -> Result<u32> {
     let value = transport.call(
         config,
         &strings(&["pane", "process-info", "--pane", handle]),
@@ -132,5 +147,5 @@ fn observe(
     if matches.next().is_some() {
         return Err("multiple matching Agent processes; location unknown".into());
     }
-    process::agent_identity(pid(found, "/pid")?, executable, &context.registration.cwd)
+    pid(found, "/pid")
 }

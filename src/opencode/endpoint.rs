@@ -64,8 +64,12 @@ impl Endpoint {
     }
 
     pub fn verify(&self, timeout: Duration) -> Result<Value> {
-        for identity in [&self.launcher, &self.server, &self.tui] {
-            process::same(identity)?;
+        for (subject, identity) in [
+            ("opencode-launcher", &self.launcher),
+            ("opencode-server", &self.server),
+            ("opencode-tui", &self.tui),
+        ] {
+            process::same_as(subject, identity)?;
         }
         let api = self.api(timeout)?;
         let info = api.get("/api/info")?;

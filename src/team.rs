@@ -33,6 +33,9 @@ pub struct Team {
     pub feedback_registry: PathBuf,
     pub evidence: Evidence,
     pub dispatcher: String,
+    /// TUI team workspace label; defaults to the team name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
     pub roles: Vec<Role>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -55,6 +58,15 @@ pub struct Role {
     pub tab_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode: Option<crate::opencode::Options>,
+    /// TUI tab/pane label; defaults to `<role> · <agent>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+/// Placement the dispatcher's launch returns for the later roles of the same team.
+#[derive(Default)]
+struct Shared {
+    workspace: Option<String>,
+    project: Option<crate::project::Project>,
 }
 impl Team {
     pub fn validate(&self) -> Result<()> {
@@ -75,7 +87,10 @@ impl Team {
     /// TUI teams use an existing host; core teams use an existing App/core target.
     fn validate_target(&self) -> Result<()> {
         match (&self.runtime, &self.host, &self.app_target) {
-            (Runtime::Tui, Some(_), None) => Ok(()),
+            (Runtime::Tui, Some(host), None) => host
+                .workspace_id
+                .as_deref()
+                .map_or(Ok(()), crate::config::native_id),
             (Runtime::Core, None, Some(path)) => crate::config::absolute(path),
             (Runtime::Tui, _, _) => Err("runtime=tui team needs host and no app_target".into()),
             (Runtime::Core, _, _) => Err("runtime=core team needs app_target and no host".into()),
@@ -92,10 +107,18 @@ impl Team {
         }
         crate::config::name(&self.dispatcher)
     }
-    /// Per-role tabs place core terminals in the existing App only.
+    /// Per-role tabs place core terminals in the existing App only; labels are TUI tabs.
     fn validate_tabs(&self) -> Result<()> {
         if self.runtime != Runtime::Core && self.roles.iter().any(|r| r.tab_id.is_some()) {
             return Err("role tab_id needs runtime=core".into());
+        }
+        let labeled = self.roles.iter().any(|r| r.label.is_some());
+        if self.runtime != Runtime::Tui && (labeled || self.workspace_label.is_some()) {
+            return Err("workspace_label and role label need runtime=tui".into());
+        }
+        let labels = self.roles.iter().filter_map(|r| r.label.as_ref());
+        for label in labels.chain(&self.workspace_label) {
+            crate::config::label(label)?;
         }
         Ok(())
     }
@@ -163,7 +186,13 @@ impl Team {
             Runtime::Core => role_dir(dir, &role.role),
         }
     }
-    fn launch_config(&self, role: &Role, dir: &Path, instance: Option<&str>) -> Result<Config> {
+    fn launch_config(
+        &self,
+        role: &Role,
+        dir: &Path,
+        instance: Option<&str>,
+        shared: &Shared,
+    ) -> Result<Config> {
         let app = self.role_app(role)?;
         let app_target = app.is_none().then(|| self.app_target.clone()).flatten();
         Ok(Config {
@@ -187,7 +216,28 @@ impl Team {
             opencode: role.opencode.clone(),
             feedback_registry: Some(self.feedback_registry.clone()),
             tool_guard: None,
+            workspace_label: self.workspace_label.clone(),
+            label: role.label.clone(),
+            team_workspace: shared.workspace.clone(),
+            team_project: shared.project.clone(),
         })
+    }
+    /// After the dispatcher starts: its new TUI workspace, or its auto-placed core
+    /// project, hosts every later role. External or explicit placement needs nothing.
+    fn shared(&self, record: &Record) -> Result<Shared> {
+        let mut shared = Shared::default();
+        match self.runtime {
+            Runtime::Tui if self.host()?.workspace_id.is_none() => {
+                let id = record.workspace_id.clone();
+                shared.workspace = Some(id.ok_or("dispatcher workspace unknown")?);
+            }
+            Runtime::Core if self.app()?.space_id.is_none() => {
+                let project = record.project.clone();
+                shared.project = Some(project.ok_or("dispatcher project unknown")?);
+            }
+            _ => {}
+        }
+        Ok(shared)
     }
     fn registration(&self, role: &Role) -> Registration {
         Registration {
@@ -237,16 +287,37 @@ pub fn start(
     team.check_placement(layout)?;
     let dir = create(&team, state)?;
     let mut roles = Vec::new();
+    let mut shared = Shared::default();
     for role in team.ordered() {
-        roles.push(start_role(&team, role, &dir, launch).map_err(|e| {
-            format!(
-                "team {} role {} start failed: {e}",
-                dir.display(),
-                role.role
-            )
-        })?);
+        roles.push(
+            start_member(&team, role, &dir, &mut shared, launch).map_err(|e| {
+                format!(
+                    "team {} role {} start failed: {e}",
+                    dir.display(),
+                    role.role
+                )
+            })?,
+        );
     }
     Ok(json!({"team_dir":dir,"roles":roles}))
+}
+/// Start one role; the dispatcher's returned placement is shared with later roles.
+fn start_member(
+    team: &Team,
+    role: &Role,
+    dir: &Path,
+    shared: &mut Shared,
+    launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
+) -> Result<Value> {
+    let record = start_role(team, role, dir, shared, launch)?;
+    if role.role == team.dispatcher {
+        *shared = team.shared(&record)?;
+    }
+    Ok(
+        json!({"role":role.role,"feedback_instance":record.config.feedback_instance,
+        "handle":record.handle,"accepted":record.accepted,
+        "process_verified":record.process_verified,"phase":record.phase}),
+    )
 }
 fn create(team: &Team, state: &Path) -> Result<PathBuf> {
     team.validate()?;
@@ -263,8 +334,9 @@ fn start_role(
     team: &Team,
     role: &Role,
     dir: &Path,
+    shared: &Shared,
     launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
-) -> Result<Value> {
+) -> Result<Record> {
     let root = role_dir(dir, &role.role);
     new_dir(&root)?;
     let context = feedback::register(&team.feedback_registry, team.registration(role))?;
@@ -272,18 +344,13 @@ fn start_role(
         &root.join("context.json"),
         &serde_json::to_vec_pretty(&context)?,
     )?;
-    let mut config = team.launch_config(role, dir, Some(&context.instance))?;
+    let mut config = team.launch_config(role, dir, Some(&context.instance), shared)?;
     if let Some(policy) = &role.tool_policy {
         config.tool_guard = Some(crate::tool_policy::prepare(
             &config, policy, &root, &context,
         )?);
     }
-    let record = launch(config, &launch_root(dir, &role.role))?;
-    Ok(
-        json!({"role":role.role,"feedback_instance":context.instance,
-        "handle":record.handle,"accepted":record.accepted,
-        "process_verified":record.process_verified,"phase":record.phase}),
-    )
+    launch(config, &launch_root(dir, &role.role))
 }
 /// Bind one worker with the dispatcher. Errors if a session is not yet registered.
 pub fn bind(dir: &Path, worker: &str, transport: &impl Transport) -> Result<Value> {
@@ -349,10 +416,17 @@ fn message_config(team: &Team, dir: &Path, worker: &str) -> Result<message::Conf
 fn peer(dir: &Path, role: &str) -> Result<Peer> {
     let context = context(dir, role)?;
     let record = Record::load(&launch_root(dir, role))?;
+    let argv = (record.config.runtime == Runtime::Core).then(|| crate::core::launch_argv(&record));
+    let launch = message::Launch {
+        image: record.agent_image.clone(),
+        native_image: record.native_image.clone(),
+        argv,
+    };
     Ok(Peer {
         instance: context.instance,
         handle: record.handle.ok_or("role has no returned pane")?,
         agent_executable: Some(record.config.agent_executable),
+        launch: Some(launch),
     })
 }
 /// The bound pane/process must be exactly what this team directory launched.
@@ -371,11 +445,22 @@ fn same_resource(record: &Record, member: &message::Member) -> bool {
             && record
                 .agent_process
                 .as_ref()
-                .is_none_or(|p| p == &core.process);
+                .is_none_or(|p| p.same_process(&core.process));
     }
     record.terminal_id == member.terminal_id
         && record.workspace_id == member.workspace_id
-        && (record.agent_process.is_none() || record.agent_process == member.process)
+        && same_agent(record.agent_process.as_ref(), member.process.as_ref())
+}
+/// The recorded launch process, when known, must still be the bound live process.
+fn same_agent(
+    recorded: Option<&crate::process::Identity>,
+    bound: Option<&crate::process::Identity>,
+) -> bool {
+    match (recorded, bound) {
+        (None, _) => true,
+        (Some(recorded), Some(bound)) => recorded.same_process(bound),
+        (Some(_), None) => false,
+    }
 }
 /// Call the existing stop once for each launched role that is not already ended.
 pub fn stop(dir: &Path, operate: &mut impl FnMut(&Path) -> Result<Record>) -> Result<Value> {
@@ -399,6 +484,7 @@ fn stop_role(
     role: &str,
     operate: &mut impl FnMut(&Path) -> Result<Record>,
 ) -> Result<Value> {
+    revoke_role_tickets(dir, role)?;
     let root = launch_root(dir, role);
     if !root.join("record.json").exists() {
         return Ok(json!("not-launched"));
@@ -409,6 +495,18 @@ fn stop_role(
     }
     let stopped = operate(&root)?;
     Ok(json!(stopped.phase))
+}
+fn revoke_role_tickets(dir: &Path, role: &str) -> Result<()> {
+    let context_path = role_dir(dir, role).join("context.json");
+    if !context_path.exists() {
+        return Ok(());
+    }
+    let team = load(dir)?;
+    let context = context(dir, role)?;
+    if context.registration.agent == AgentKind::Antigravity {
+        crate::message::antigravity::revoke_instance(&team.feedback_registry, &context.instance)?;
+    }
+    Ok(())
 }
 const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | bind TEAM_DIR WORKER | stop TEAM_DIR | constraint TEAM_DIR ROLE TEXT_FILE";
 pub fn cli(args: &[String]) -> Result<()> {
@@ -445,9 +543,40 @@ fn stop_cli(args: &[String]) -> Result<Value> {
     };
     stop(Path::new(dir), &mut stop_native)
 }
+/// Re-check every role's configured versions before any team directory or container
+/// resource exists, so a disk upgrade after `team generate` never half-starts a team.
+pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>) -> Result<()> {
+    team.validate()?;
+    let runtime = version(&team.runtime_binary)?;
+    if runtime != team.runtime_version {
+        return Err(format!(
+            "runtime version changed since team generate: configured {}, actual {runtime}; nothing started",
+            team.runtime_version
+        )
+        .into());
+    }
+    for role in team.ordered() {
+        let actual = version(&role.agent_executable).map_err(|e| {
+            format!(
+                "role {} Agent version unavailable: {e}; nothing started",
+                role.role
+            )
+        })?;
+        if actual != role.agent_version {
+            return Err(format!(
+                "role {} Agent version changed since team generate: configured {}, actual {actual}; nothing started",
+                role.role, role.agent_version
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
 fn start_native(config: &str, state: &str) -> Result<Value> {
+    let team = read(Path::new(config))?;
+    preflight(&team, &mut crate::native::version)?;
     start(
-        read(Path::new(config))?,
+        team,
         Path::new(state),
         &mut crate::app::layout,
         &mut crate::engine::launch_native,

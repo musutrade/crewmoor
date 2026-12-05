@@ -14,6 +14,32 @@ pub struct Peer {
     pub instance: String,
     pub handle: String,
     pub agent_executable: Option<PathBuf>,
+    /// Launch-time facts from the team record; absent in configurations before #78.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Launch>,
+}
+/// What the team launched: the executable image and, for core terminals, the exact argv.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Launch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::process::Executable>,
+    /// Native Agent executable image when distinct from `image` (OpenCode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_image: Option<crate::process::Executable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+}
+impl Peer {
+    pub(super) fn image(&self) -> Option<&crate::process::Executable> {
+        self.launch.as_ref()?.image.as_ref()
+    }
+    pub(crate) fn native_image(&self) -> Option<&crate::process::Executable> {
+        self.launch.as_ref()?.native_image.as_ref()
+    }
+    pub(super) fn argv(&self) -> Option<&[String]> {
+        self.launch.as_ref()?.argv.as_deref()
+    }
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

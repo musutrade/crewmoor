@@ -12,16 +12,39 @@ use std::{fs, path::Path};
 pub fn launch(mut config: Config, root: &Path, runner: &impl Runner) -> Result<Record> {
     config.resolve_target()?;
     let mut record = Record::prepare(config, root)?;
-    let _lock = record.lock()?;
-    let result = start(&mut record, runner);
-    preserve(&mut record, result)?;
+    crate::opencode::prepare::prepare(&record)?;
+    start_prepared(&mut record, runner)?;
     Ok(record)
 }
+/// Finish launching a `Record` whose OpenCode launcher alias is already prepared.
+pub fn start_prepared(record: &mut Record, runner: &impl Runner) -> Result<()> {
+    let _lock = record.lock()?;
+    let result = start(record, runner);
+    preserve(record, result)
+}
 fn start(record: &mut Record, runner: &impl Runner) -> Result<()> {
-    crate::opencode::prepare::prepare(record)?;
+    capture_image(record)?;
     connect_instance(record, runner)?;
     create(record, runner)?;
     inspect(record, runner)
+}
+/// Capture the launched file's kernel identity before starting the container, so an
+/// upgrade on disk during or after startup never invalidates the running process.
+fn capture_image(record: &mut Record) -> Result<()> {
+    record.agent_image = Some(process::Executable::capture(&launched_executable(record))?);
+    if record.config.agent == crate::config::AgentKind::OpenCode {
+        record.native_image = Some(process::Executable::capture(
+            &record.config.agent_executable,
+        )?);
+    }
+    record.save()
+}
+/// OpenCode starts through its private alias to this launcher; others start the Agent itself.
+pub fn launched_executable(record: &Record) -> std::path::PathBuf {
+    if record.config.agent == crate::config::AgentKind::OpenCode {
+        return crate::opencode::prepare::alias(record);
+    }
+    record.config.agent_executable.clone()
 }
 fn connect_instance(record: &mut Record, runner: &impl Runner) -> Result<()> {
     record.phase = if record.server_owned {
@@ -213,7 +236,8 @@ fn print(record: &Record) -> Result<()> {
     Ok(())
 }
 pub fn verified_process(record: &Record) -> Result<()> {
-    process::same(
+    process::same_as(
+        "Agent",
         record
             .agent_process
             .as_ref()

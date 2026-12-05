@@ -1,4 +1,4 @@
-pub(crate) mod antigravity;
+pub mod antigravity;
 mod binding;
 mod cli;
 mod constraint;
@@ -8,7 +8,7 @@ mod size;
 mod transport;
 mod tui;
 
-pub use binding::{Binding, Config, Member, Peer};
+pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
 pub use transport::{Bounded, Native, NotStarted, Transport};
@@ -186,10 +186,10 @@ fn do_send<'a>(
             return send_opencode(binding, recipient, envelope, &text, transport);
         }
         crate::config::AgentKind::Antigravity => {
-            antigravity::send(binding, recipient, &text, transport)?;
+            let outcome = antigravity::send(binding, recipient, &message.id, &text, transport)?;
             return Ok(Receipt {
                 envelope,
-                transport: "hook-injected",
+                transport: outcome.transport(),
                 native_turn: None,
                 native_prompt: None,
             });

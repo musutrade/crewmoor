@@ -31,6 +31,8 @@ struct Template {
     feedback_registry: PathBuf,
     evidence: Evidence,
     dispatcher: String,
+    #[serde(default)]
+    workspace_label: Option<String>,
     roles: Vec<RoleInput>,
 }
 #[derive(Deserialize)]
@@ -39,6 +41,8 @@ struct HostInput {
     socket: PathBuf,
     #[serde(rename = "server_version")]
     _server_version: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +60,8 @@ struct RoleInput {
     tool_policy: Option<crate::tool_policy::Policy>,
     tab_id: Option<String>,
     opencode: Option<crate::opencode::Options>,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 struct Discovered {
@@ -98,6 +104,7 @@ fn generate(input: Template) -> Result<String> {
         feedback_registry: input.feedback_registry,
         evidence: input.evidence,
         dispatcher: input.dispatcher,
+        workspace_label: input.workspace_label,
         roles,
     };
     render(team, found.server_version, found.layout)
@@ -118,7 +125,8 @@ fn validate_launches(team: &Team) -> Result<()> {
     for role in &team.roles {
         // A validation-only copy: no instance is invented and no store is created.
         // The future team-start STATE is not a generation input; only absoluteness matters here.
-        let mut config = team.launch_config(role, &team.feedback_registry, None)?;
+        let mut config =
+            team.launch_config(role, &team.feedback_registry, None, &Default::default())?;
         config.resolve_target()?;
         config.validate()?;
     }
@@ -127,10 +135,11 @@ fn validate_launches(team: &Team) -> Result<()> {
 fn connection(input: &Template, binary: &Path, client: &str) -> Result<Discovered> {
     match (&input.runtime, &input.host, &input.app_target) {
         (Runtime::Tui, Some(host), None) => {
-            let host = tui(binary, &host.socket)?;
-            let version = host.server_version.clone();
+            let mut found = tui(binary, &host.socket)?;
+            found.workspace_id = host.workspace_id.clone();
+            let version = found.server_version.clone();
             Ok(Discovered {
-                host: Some(host),
+                host: Some(found),
                 server_version: version,
                 layout: None,
             })
@@ -173,6 +182,7 @@ fn tui_host(socket: &Path, status: &Value) -> Result<Host> {
     Ok(Host {
         socket: actual_socket,
         server_version,
+        workspace_id: None,
     })
 }
 fn same_socket(selected: &Path, actual: &Path) -> Result<()> {
@@ -236,6 +246,7 @@ fn role(input: RoleInput) -> Result<Role> {
         tool_policy: input.tool_policy,
         tab_id: input.tab_id,
         opencode: input.opencode,
+        label: input.label,
     })
 }
 fn version(binary: &Path) -> Result<String> {
