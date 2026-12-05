@@ -374,7 +374,8 @@ fn antigravity_tui_team_delivers_exact_envelope_once_through_the_native_hook() {
         "worker-session",
         &ticket,
     );
-    assert_eq!(repeat, json!({}));
+    assert_eq!(repeat["terminationBehavior"], "terminate");
+    assert!(!repeat.to_string().contains(&message.content));
 }
 
 #[test]
@@ -424,7 +425,7 @@ fn antigravity_tui_ignores_tickets_whose_delivery_has_expired() {
         "worker-session",
         sent["args"][4].as_str().unwrap(),
     );
-    assert_eq!(output, json!({}));
+    assert_eq!(output["terminationBehavior"], "terminate");
 }
 
 #[test]

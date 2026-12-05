@@ -12,10 +12,23 @@ impl std::fmt::Display for NotStarted {
     }
 }
 impl std::error::Error for NotStarted {}
+/// Post-submit wait of a Stop Hook forward for the Antigravity claim. Route checks made
+/// before submission do not shorten it; it leaves margin inside the native 10s Stop timeout.
+const BOUNDED_CLAIM_WINDOW: Duration = Duration::from_secs(6);
+/// Lifetime of an Antigravity ticket queued behind the receiver's working turn.
+const TICKET_TTL: Duration = Duration::from_secs(600);
 pub trait Transport {
     fn call(&self, config: &Config, args: &[String]) -> Result<Value>;
     fn remaining(&self) -> Duration {
         Duration::from_secs(10)
+    }
+    /// How long a send waits for the Antigravity Hook claim, measured from submission.
+    fn claim_window(&self) -> Duration {
+        self.remaining()
+    }
+    /// How long an Antigravity ticket stays claimable when the receiver was working.
+    fn ticket_ttl(&self) -> Duration {
+        TICKET_TTL
     }
     fn session_prompt(
         &self,
@@ -48,6 +61,9 @@ impl Bounded {
 impl Transport for Bounded {
     fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
+    }
+    fn claim_window(&self) -> Duration {
+        BOUNDED_CLAIM_WINDOW
     }
     fn session_prompt(
         &self,
