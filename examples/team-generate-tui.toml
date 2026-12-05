@@ -6,13 +6,19 @@ runtime = "tui"
 feedback_registry = "/absolute/feedback-registry"
 evidence = "native"
 dispatcher = "lead"
+# Optional: the one team workspace label; defaults to the team name.
+# workspace_label = "sample team"
 
 [host]
 # Select the already-running server explicitly; version comes from its status JSON.
 socket = "/home/gem/.config/herdr/herdr.sock"
+# Optional: add role tabs to this existing workspace; CrewMoor never closes it.
+# workspace_id = "w3"
 
 [[roles]]
 role = "lead"
+# Optional tab/pane label; defaults to "<role> · <agent>".
+# label = "调度 lead"
 cwd = "/absolute/project"
 agent = "claude"
 agent_args = []

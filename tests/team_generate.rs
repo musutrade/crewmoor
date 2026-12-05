@@ -369,6 +369,21 @@ fn tui_stdout_keeps_client_and_server_distinct_and_preserves_exact_task_choices(
     );
 }
 #[test]
+fn tui_generation_preserves_workspace_and_role_labels_and_an_external_workspace() {
+    let mut f = Fixture::new();
+    f.input["workspace_label"] = json!("FQ 455 团队");
+    f.input["host"]["workspace_id"] = json!("w3");
+    f.input["roles"][0]["label"] = json!("调度 lead");
+    let team = parse(&f.run(&[]));
+    assert_eq!(team.workspace_label.as_deref(), Some("FQ 455 团队"));
+    assert_eq!(team.host.unwrap().workspace_id.as_deref(), Some("w3"));
+    assert_eq!(team.roles[0].label.as_deref(), Some("调度 lead"));
+    assert_eq!(team.roles[1].label, None);
+    let mut f = Fixture::new();
+    f.input["roles"][1]["label"] = json!("bad\nlabel");
+    failed(&f.run(&[]));
+}
+#[test]
 fn omitted_factual_fields_discover_path_but_explicit_missing_hint_never_falls_back() {
     let mut f = Fixture::new();
     for key in ["runtime_binary", "runtime_version"] {

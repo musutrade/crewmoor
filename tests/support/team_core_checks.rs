@@ -432,6 +432,7 @@ fn core_team_example_and_target_rules() {
     team.host = Some(crewmoor::config::Host {
         socket: setup.socket.clone(),
         server_version: "0.9.4".into(),
+        workspace_id: None,
     });
     assert!(team.validate().is_err());
     // An unreadable target fails explicit placement preflight before any write/core call.

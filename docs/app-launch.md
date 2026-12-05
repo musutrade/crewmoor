@@ -17,9 +17,15 @@ The official chain is equivalent to:
 
 ```text
 HC_SESSION=EXPLICIT_SESSION HC_SOCKET=EXPLICIT_SOCKET hc run --bg --no-parent --no-notify --keep \
-  --name ROLE --cwd CWD --label crewmoor-owner=OWNER --label crewmoor-team=TEAM \
-  --label herdr.space=LOCAL_SPACE --label herdr.tab=LOCAL_TAB -- /absolute/agent [args]
+  --name TEAM-ROLE --cwd CWD --label crewmoor-owner=OWNER --label crewmoor-team=TEAM \
+  --label crewmoor-role=ROLE --label herdr.space=LOCAL_SPACE --label herdr.tab=LOCAL_TAB -- /absolute/agent [args]
 ```
+
+`TEAM-ROLE` is the team-scoped terminal name (`<team>-<role>` when it fits hc's
+1-32 `a-z 0-9 - _ .`, otherwise `<role>-<7 hex digits of the team name hash>`), so
+teams that reuse role names on one core never collide. In a team with project
+placement, later roles reuse the dispatcher's project Space and get their own
+new Tab ([team launch](team-launch.md)).
 
 App code reconciles labelled live terminals into the machine's layout ([v0.1.10 source](https://github.com/herdrdev/herdr-app/blob/36725d47c89cd19345994363d6d9cdee5c42c80b/src/window.rs#L1954)). Unknown IDs become unnamed spaces/tabs; an existing tab receives a new pane while keeping its focus. `--keep` supports adoption. A machine registered with `--temp` is excluded from App layout; use a persistent user-confirmed connection. CrewMoor neither creates nor changes that connection.
 

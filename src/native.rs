@@ -104,10 +104,8 @@ impl Runner for Native {
             let value = serde_json::from_slice::<Value>(&output.stderr).unwrap_or(Value::Null);
             return Err(crate::failure::NativeFailure::decode(&value).into());
         }
-        // Herdr 0.9.5 pane run uses send_ok_request and emits no success JSON.
-        if record.config.runtime == Runtime::Tui
-            && args.starts_with(&strings(&["pane", "run"]))
-            && output.stdout.is_empty()
+        // Herdr 0.9.5 pane run/rename and tab rename use send_ok_request: no success JSON.
+        if record.config.runtime == Runtime::Tui && empty_success(args) && output.stdout.is_empty()
         {
             return Ok(Value::Null);
         }
@@ -134,6 +132,16 @@ fn core_boot(record: &Record) -> Result<Identity> {
 }
 fn core_identity(record: &Record) -> Result<Identity> {
     identity_from(&Native.call(record, &strings(&["server", "status"]))?)
+}
+/// TUI commands whose official CLI success is an `ok` response with empty stdout.
+pub fn empty_success(args: &[String]) -> bool {
+    match args {
+        [group, action, ..] => matches!(
+            (group.as_str(), action.as_str()),
+            ("pane", "run" | "rename") | ("tab", "rename")
+        ),
+        _ => false,
+    }
 }
 pub fn identity_from(value: &Value) -> Result<Identity> {
     process::identity(pid(value, "/pid")?)

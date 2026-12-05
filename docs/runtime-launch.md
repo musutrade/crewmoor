@@ -14,11 +14,11 @@ The [official TUI LLM index](https://herdr.dev/llms.txt) currently pins stable 0
 
 | Runtime | Minimal native chain |
 |---|---|
-| TUI 0.9.5 | private server → workspace create → returned root pane → agent start → one process-info → pane close → empty owned workspace close |
+| TUI 0.9.5 | private server → workspace create (label: team) → returned tab/root pane → tab/pane rename (role label) → agent start TEAM-ROLE → one process-info → pane close → empty owned workspace close |
 | core 0.1.15 | private named Unix-socket core → run → returned terminal → get → kill/rm |
 | App on core 0.1.15 | confirmed target + project cwd → recorded project IDs (or explicit existing IDs) → run with keep/adoption labels → get → owned kill/rm; host retained |
 
-TUI calls `agent start ROLE --kind codex|claude --pane RETURNED_PANE --timeout 5000 -- AGENT_ARGS`. Its existing shell-busy handling and internal readiness wait are reused. CrewMoor does not add a busy loop, ready gate or status adapter. This installed CLI has a two-second busy-retry window; that is not an end-to-end two-second deadline. A slow/unavailable shell may still produce an unknown launch.
+TUI calls `agent start NAME --kind codex|claude --pane RETURNED_PANE --timeout 5000 -- AGENT_ARGS`. Its existing shell-busy handling and internal readiness wait are reused. CrewMoor does not add a busy loop, ready gate or status adapter. This installed CLI has a two-second busy-retry window; that is not an end-to-end two-second deadline. A slow/unavailable shell may still produce an unknown launch. `NAME` is team-scoped (`<team>-<role>`, or `<role>-<team hash>` beyond Herdr's 32-byte `[a-z][a-z0-9_-]{0,31}`), so two teams with the same role names never collide in one server. The created workspace is labeled with the team (or `workspace_label`), never the owner UUID; its tab and pane carry the role label.
 
 The official start request runs the kind's executable name plus passed arguments ([server implementation](https://github.com/herdrdev/herdr/blob/v0.9.5/src/app/agents.rs#L185)); it has no executable-path override. Configuration pins an executable/version for preflight and checks the resulting kernel executable/cwd once. An unexpected executable is not adopted.
 
@@ -80,7 +80,11 @@ target the same key goes into `terminal.run` `env`. Codex/Claude may take one
 positional `initial_prompt`; OpenCode uses `--prompt` on the actual interactive
 child attached to its API-created main session. See [initialization timing and
 limits](team-launch.md#optional-initialization-with-initial_prompt).
-Stop closes only the own pane and empty own workspace and never
+In a team the dispatcher creates the one team workspace and later roles open
+their own labeled `tab create --workspace` tabs in it; an optional
+`[host].workspace_id` adds every tab to an existing user workspace instead.
+Stop closes only the own pane, and the owned workspace only after its last
+team pane, never an external or user-tabbed workspace, and never
 calls `session stop`. See [team launch](team-launch.md).
 
 ## End only this target

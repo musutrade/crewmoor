@@ -110,7 +110,7 @@ fn official_tui_arguments_do_not_repeat_host_alias_flags_or_poll_state() {
         strings(&[
             "agent",
             "start",
-            "probe",
+            "test-team-probe",
             "--kind",
             "codex",
             "--pane",

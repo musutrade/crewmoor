@@ -20,34 +20,36 @@ impl Runner for Startup {
         match (args[0].as_str(), args[1].as_str()) {
             ("status", "server") => Ok(json!({"version":"0.9.5","socket":record.socket()})),
             ("workspace", "create") => Ok(
-                json!({"workspace":{"workspace_id":"w"},"root_pane":{"pane_id":"w:p","terminal_id":"t"}}),
+                json!({"workspace":{"workspace_id":"w"},"tab":{"tab_id":"w:t"},"root_pane":{"pane_id":"w:p","terminal_id":"t"}}),
             ),
+            ("tab" | "pane", "rename") => Ok(Value::Null),
             ("pane", "process-info") => {
                 Ok(json!({"process_info":{"pane_id":"w:p","shell_pid":self.shell}}))
             }
-            ("pane", "run") => {
-                let output = Command::new("/bin/bash")
-                    .args([
-                        "--noprofile",
-                        "--norc",
-                        "-c",
-                        &format!("PATH=/usr/bin:$PATH\n{}\ncommand -v opencode", args[3]),
-                    ])
-                    .env("PATH", record.root.join("opencode-bin"))
-                    .output()?;
-                if !output.status.success() {
-                    return Err("startup export failed".into());
-                }
-                let selected = String::from_utf8(output.stdout)?;
-                assert_eq!(selected.trim(), prepare::alias(record).to_str().unwrap());
-                Ok(json!({"type":"pane_input_sent"}))
-            }
+            ("pane", "run") => verify_pane_run(record, &args[3]),
             ("agent", "start") => Ok(
                 json!({"agent":{"pane_id":"w:p","terminal_id":"t","workspace_id":"w","name":"probe","agent_session":{"kind":"id","value":"reported-subtree-B","source":"herdr:opencode"},"agent_status":"working"}}),
             ),
             _ => Err("unexpected native operation".into()),
         }
     }
+}
+fn verify_pane_run(record: &Record, export_line: &str) -> Result<Value> {
+    let output = Command::new("/bin/bash")
+        .args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            &format!("PATH=/usr/bin:$PATH\n{export_line}\ncommand -v opencode"),
+        ])
+        .env("PATH", record.root.join("opencode-bin"))
+        .output()?;
+    if !output.status.success() {
+        return Err("startup export failed".into());
+    }
+    let selected = String::from_utf8(output.stdout)?;
+    assert_eq!(selected.trim(), prepare::alias(record).to_str().unwrap());
+    Ok(json!({"type":"pane_input_sent"}))
 }
 fn record(root: &Path) -> Record {
     let config = serde_json::from_value(json!({"team":"entry-test","role":"probe","runtime":"tui","cwd":root,"store":root.join("bindings"),"runtime_binary":"/unused/herdr","runtime_version":"herdr 0.9.5","agent":"opencode","agent_executable":env!("CARGO_BIN_EXE_opencode-fixture"),"agent_version":"opencode v2.2.5","host":{"socket":"/unused/host.sock","server_version":"0.9.5"}})).unwrap();

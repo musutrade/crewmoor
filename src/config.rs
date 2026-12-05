@@ -60,6 +60,18 @@ pub struct Config {
     pub feedback_registry: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_guard: Option<crate::tool_policy::Guard>,
+    /// TUI label of a newly created workspace; defaults to the team name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
+    /// TUI tab/pane label of this role; defaults to `<role> · <agent>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// TUI workspace this team already created; the role opens its own tab there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_workspace: Option<String>,
+    /// Core project placement shared by the team; the role keeps its own tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_project: Option<crate::project::Project>,
 }
 /// An existing TUI server that CrewMoor connects to but never owns or stops.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -67,6 +79,52 @@ pub struct Config {
 pub struct Host {
     pub socket: PathBuf,
     pub server_version: String,
+    /// Existing user workspace that receives role tabs; never renamed or closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+}
+/// Display labels: one readable line, never an option or control text.
+pub fn label(value: &str) -> Result<()> {
+    if value.trim() != value
+        || value.is_empty()
+        || value.chars().count() > 64
+        || value.starts_with('-')
+        || value.chars().any(char::is_control)
+    {
+        return Err(
+            "label must be 1..64 characters without control, edge spaces or leading -".into(),
+        );
+    }
+    Ok(())
+}
+/// Native layout ids such as Herdr `w1`; validated before they become CLI arguments.
+pub fn native_id(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 64
+        || value.starts_with('-')
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+    {
+        return Err("invalid native workspace id".into());
+    }
+    Ok(())
+}
+/// Team-scoped live name, valid for Herdr agents (`[a-z][a-z0-9_-]{0,31}`) and hc
+/// terminals (1-32 of `a-z 0-9 - _ .`): `<team>-<role>`, else `<role>-<team hash>`.
+pub fn scoped_name(team: &str, role: &str) -> String {
+    let joined = format!("{team}-{role}");
+    if joined.len() <= 32 && joined.starts_with(|c: char| c.is_ascii_lowercase()) {
+        return joined;
+    }
+    format!("{role}-{}", short_hash(team))
+}
+/// Seven hex digits of FNV-1a 64; stable across releases and platforms.
+fn short_hash(value: &str) -> String {
+    let hash = value.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{:016x}", hash)[..7].into()
 }
 pub fn name(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > 24 {
@@ -129,7 +187,7 @@ impl Config {
         }
         Ok(())
     }
-    fn validate_host(&self) -> Result<()> {
+    fn validate_host_endpoint(&self) -> Result<()> {
         let Some(host) = &self.host else {
             return Ok(());
         };
@@ -137,7 +195,60 @@ impl Config {
             return Err("external host mode requires tui".into());
         }
         absolute(&host.socket)?;
+        if let Some(id) = &host.workspace_id {
+            native_id(id)?;
+        }
         crate::feedback::model::identifier(&host.server_version)
+    }
+    fn validate_host(&self) -> Result<()> {
+        self.validate_host_endpoint()?;
+        self.validate_placement()
+    }
+    /// Labels and shared placement belong to one runtime; a role joins one workspace only.
+    fn validate_placement(&self) -> Result<()> {
+        let mut tui = false;
+        for value in [&self.workspace_label, &self.label, &self.team_workspace]
+            .into_iter()
+            .flatten()
+        {
+            tui = true;
+            label(value)?;
+        }
+        if tui && self.runtime != Runtime::Tui {
+            return Err("workspace labels and team workspace require tui".into());
+        }
+        self.validate_team_placement()
+    }
+    fn validate_team_placement(&self) -> Result<()> {
+        if let Some(id) = &self.team_workspace {
+            native_id(id)?;
+            if self.host.as_ref().is_none_or(|h| h.workspace_id.is_some()) {
+                return Err("team workspace needs a host without workspace_id".into());
+            }
+        }
+        if self.team_project.is_some()
+            && (self.runtime != Runtime::Core
+                || self.app.as_ref().is_some_and(|app| app.space_id.is_some()))
+        {
+            return Err("team project requires core project placement".into());
+        }
+        Ok(())
+    }
+    /// Team-scoped native name of this role's live Agent or terminal.
+    pub fn scoped_name(&self) -> String {
+        scoped_name(&self.team, &self.role)
+    }
+    /// Tab and pane label shown for this role.
+    pub fn role_label(&self) -> String {
+        self.label
+            .clone()
+            .unwrap_or_else(|| format!("{} · {}", self.role, self.agent.executable_name()))
+    }
+    /// Label of a workspace this role creates: readable, never an owner UUID.
+    pub fn workspace_title(&self) -> String {
+        self.workspace_label
+            .clone()
+            .unwrap_or_else(|| self.team.clone())
     }
     fn validate_marker(&self) -> Result<()> {
         let Some(instance) = &self.feedback_instance else {

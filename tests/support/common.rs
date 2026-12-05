@@ -36,6 +36,10 @@ pub fn config(base: &Path, runtime: Runtime) -> Config {
         opencode: None,
         feedback_registry: None,
         tool_guard: None,
+        workspace_label: None,
+        label: None,
+        team_workspace: None,
+        team_project: None,
     }
 }
 #[derive(Default)]
@@ -71,6 +75,8 @@ pub struct Fake {
     pub index: usize,
     /// Socket a host status reports instead of the configured one.
     pub reported_socket: RefCell<Option<std::path::PathBuf>>,
+    /// Team workspace this role's tab joined (`tab create --workspace`).
+    pub joined: RefCell<Option<String>>,
 }
 fn spawn(r: &Record) -> Result<Child> {
     use std::io::Read;
@@ -225,6 +231,7 @@ impl Fake {
         match args.first().map(String::as_str) {
             Some("status") => Ok(self.status(r)),
             Some("workspace") => self.workspace(r, args),
+            Some("tab") => self.tab(r, args),
             Some("agent") => {
                 self.start(r)?;
                 Ok(self.agent_info(r))
@@ -255,10 +262,16 @@ impl Fake {
         }
     }
     pub fn workspace_id(&self) -> String {
+        self.joined
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.own_workspace())
+    }
+    fn own_workspace(&self) -> String {
         format!("w{}", self.index + 1)
     }
     pub fn pane_id(&self) -> String {
-        format!("{}:p1", self.workspace_id())
+        format!("{}:p1", self.own_workspace())
     }
     pub fn terminal_id(&self) -> String {
         match self.index {
@@ -292,6 +305,7 @@ impl Fake {
         }
         match args.get(1).map(String::as_str) {
             Some("get") => Ok(json!({"pane":self.pane_info()})),
+            Some("rename") => Ok(Value::Null),
             Some("close") => {
                 if !*self.leave_actor.borrow() {
                     close(&self.agent)?;
@@ -331,7 +345,27 @@ impl Fake {
     fn create_workspace(&self, r: &Record) -> Result<Value> {
         *self.shell.borrow_mut() = Some(spawn(r)?);
         *self.created.borrow_mut() = true;
-        Ok(json!({"workspace":self.workspace_info(r),"root_pane":self.pane_info()}))
+        Ok(
+            json!({"workspace":self.workspace_info(r),"tab":self.tab_info(),"root_pane":self.pane_info()}),
+        )
+    }
+    fn tab_info(&self) -> Value {
+        json!({"tab_id":format!("{}:t1", self.own_workspace()),"workspace_id":self.workspace_id(),
+            "number":1,"label":"1","focused":false,"pane_count":1,"agent_status":"unknown"})
+    }
+    /// A later team role joins the dispatcher's workspace with its own tab.
+    fn tab(&self, r: &Record, args: &[String]) -> Result<Value> {
+        match args.get(1).map(String::as_str) {
+            Some("create") => {
+                assert_eq!(args.get(2).map(String::as_str), Some("--workspace"));
+                *self.joined.borrow_mut() = args.get(3).cloned();
+                *self.shell.borrow_mut() = Some(spawn(r)?);
+                *self.created.borrow_mut() = true;
+                Ok(json!({"tab":self.tab_info(),"root_pane":self.pane_info()}))
+            }
+            Some("rename") => Ok(Value::Null),
+            _ => Err("unexpected tab call".into()),
+        }
     }
     fn workspace_info(&self, r: &Record) -> Value {
         let panes = usize::from(!*self.closed.borrow()) + usize::from(*self.extra_pane.borrow());

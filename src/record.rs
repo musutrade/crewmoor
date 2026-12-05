@@ -22,6 +22,13 @@ pub struct Record {
     pub handle: Option<String>,
     pub terminal_id: Option<String>,
     pub workspace_id: Option<String>,
+    /// TUI tab returned with this role's pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    /// TUI: whether CrewMoor created this workspace; absent in older records,
+    /// which always created their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_owned: Option<bool>,
     pub created_ms: Option<u64>,
     pub agent_process: Option<Identity>,
     pub terminal_process: Option<Identity>,
@@ -64,6 +71,8 @@ impl Record {
             handle: None,
             terminal_id: None,
             workspace_id: None,
+            tab_id: None,
+            workspace_owned: None,
             created_ms: None,
             agent_process: None,
             terminal_process: None,

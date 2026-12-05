@@ -202,7 +202,7 @@ CrewMoor reads this file, verifies the running core identity, and routes all ter
 
 ### One App tab per role
 
-By default every role's terminal gets the `herdr.space` / `herdr.tab` labels from `app-target.toml`, so all roles share one tab. To give a role its own tab, set `tab_id` on that role in `team.toml`. Roles without `tab_id` keep using the `app-target.toml` tab.
+With project placement (no `space_id`/`tab_id` in `app-target.toml`), the whole team shares the dispatcher's project Space and each role automatically gets its own Tab, even when roles use different worktrees. With explicit IDs, every role's terminal gets the `herdr.space` / `herdr.tab` labels from `app-target.toml`, so all roles share one tab. To give a role its own tab, set `tab_id` on that role in `team.toml`. Roles without `tab_id` keep using the `app-target.toml` tab.
 
 ```toml
 [[roles]]
