@@ -176,9 +176,9 @@ fn team_start_injects_markers_creates_directory_once_and_reports_absolute_path()
         let fake = &setup.fakes[index];
         let marker = format!("{INSTANCE_ENV}={}", setup.instance(role));
         let calls = fake.calls.borrow();
-        let create = calls
-            .iter()
-            .find(|c| c[..2] == strings(&["workspace", "create"]));
+        // The dispatcher creates the team workspace; the worker opens a tab in it.
+        let action = [["workspace", "create"], ["tab", "create"]][index];
+        let create = calls.iter().find(|c| c[..2] == strings(&action));
         let create = create.unwrap();
         assert_eq!(create[create.len() - 2..], [String::from("--env"), marker]);
         assert!(!calls.iter().any(|c| c[0] == "session"));
@@ -690,6 +690,7 @@ fn host_mode_never_stops_the_server_while_private_tui_is_unchanged() {
     cfg.host = Some(Host {
         socket: setup.socket.clone(),
         server_version: "0.9.4".into(),
+        workspace_id: None,
     });
     let root = dir
         .path()
@@ -703,6 +704,7 @@ fn host_mode_never_stops_the_server_while_private_tui_is_unchanged() {
     wrong.host = Some(Host {
         socket: dir.path().join("other.sock"),
         server_version: "0.9.4".into(),
+        workspace_id: None,
     });
     let other = UnixListener::bind(dir.path().join("other.sock")).unwrap();
     let fake = common::Fake::default();

@@ -23,12 +23,31 @@ pub struct Project {
     pub tab_id: String,
 }
 pub fn prepare(r: &mut Record, app: &Binding, doc: &Value) -> Result<()> {
-    let project = resolve(&r.config.store, &app.core_id, &r.config.cwd, doc)?;
+    let project = match &r.config.team_project {
+        Some(shared) => team_tab(shared, &app.core_id, &r.config.cwd, doc)?,
+        None => resolve(&r.config.store, &app.core_id, &r.config.cwd, doc)?,
+    };
     let binding = r.config.app.as_mut().ok_or("missing App target")?;
     binding.space_id = Some(project.space_id.clone());
     binding.tab_id = Some(project.tab_id.clone());
     r.project = Some(project);
     r.save()
+}
+/// A later team role: the dispatcher's project and space, with a new tab for this role.
+pub fn team_tab(shared: &Project, core_id: &str, cwd: &Path, doc: &Value) -> Result<Project> {
+    validate(shared)?;
+    if shared.core_id != core_id {
+        return Err("team project belongs to another App core; request withheld".into());
+    }
+    let project = Project {
+        id: shared.id.clone(),
+        core_id: core_id.into(),
+        cwd: cwd.canonicalize()?,
+        space_id: shared.space_id.clone(),
+        tab_id: format!("tb{}", uuid::Uuid::new_v4().simple()),
+    };
+    ensure_new_tab(&project, doc)?;
+    Ok(project)
 }
 pub fn resolve(store: &Path, core_id: &str, cwd: &Path, doc: &Value) -> Result<Project> {
     let directory = store.join("projects");
@@ -84,10 +103,17 @@ fn validate(project: &Project) -> Result<()> {
     crate::config::absolute(&project.cwd)
 }
 pub fn ensure_unused(project: &Project, doc: &Value) -> Result<()> {
+    if layout_spaces(doc)?
+        .iter()
+        .any(|space| space["id"].as_str() == Some(&project.space_id))
+    {
+        return Err("new project Space ID collision".into());
+    }
+    ensure_new_tab(project, doc)
+}
+/// The App may already show the shared space; only the role's tab must be new.
+fn ensure_new_tab(project: &Project, doc: &Value) -> Result<()> {
     for space in layout_spaces(doc)? {
-        if space["id"].as_str() == Some(&project.space_id) {
-            return Err("new project Space ID collision".into());
-        }
         let tabs = array_or_empty(space.get("tabs"))?;
         if tabs
             .iter()

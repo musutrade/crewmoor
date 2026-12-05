@@ -12,7 +12,7 @@ pub fn create(r: &mut Record, runner: &impl Runner) -> Result<()> {
         return Err("TUI server version mismatch".into());
     }
     r.container_id = Some(container(r, &server)?);
-    create_workspace(r, runner)?;
+    place(r, runner)?;
     configure_opencode_entry(r, runner)?;
     request_agent(r, runner)
 }
@@ -52,10 +52,51 @@ fn container(r: &Record, server: &Value) -> Result<String> {
     }
     Ok(host.socket.display().to_string())
 }
-pub fn workspace_args(r: &Record) -> Vec<String> {
-    let mut args = strings(&["workspace", "create", "--cwd"]);
-    args.push(r.config.cwd.display().to_string());
-    args.extend(strings(&["--label", &r.owner, "--no-focus"]));
+/// One team workspace: the first role creates it, later roles open labeled tabs in it.
+/// A configured external workspace only receives tabs and is never owned.
+fn place(r: &mut Record, runner: &impl Runner) -> Result<()> {
+    open_target(r, runner)?;
+    let pane = r.handle.clone().ok_or("missing returned pane")?;
+    runner.call(
+        r,
+        &strings(&["pane", "rename", &pane, &r.config.role_label()]),
+    )?;
+    Ok(())
+}
+fn open_target(r: &mut Record, runner: &impl Runner) -> Result<()> {
+    let external = r.config.host.as_ref().and_then(|h| h.workspace_id.clone());
+    if let Some(id) = external {
+        existing_workspace(r, runner, &id)?;
+        r.workspace_owned = Some(false);
+        return create_tab(r, runner, &id);
+    }
+    r.workspace_owned = Some(true);
+    match r.config.team_workspace.clone() {
+        Some(id) => create_tab(r, runner, &id),
+        None => create_labeled_workspace(r, runner),
+    }
+}
+/// A new workspace's first tab has a default label; rename it to the role.
+fn create_labeled_workspace(r: &mut Record, runner: &impl Runner) -> Result<()> {
+    create_workspace(r, runner)?;
+    let tab = r.tab_id.clone().ok_or("missing returned tab")?;
+    runner.call(
+        r,
+        &strings(&["tab", "rename", &tab, &r.config.role_label()]),
+    )?;
+    Ok(())
+}
+/// Read-only check that the configured user workspace exists before adding a tab.
+fn existing_workspace(r: &Record, runner: &impl Runner, id: &str) -> Result<()> {
+    let value = runner.call(r, &strings(&["workspace", "get", id]))?;
+    if value["workspace"]["workspace_id"].as_str() != Some(id) {
+        return Err("configured workspace does not exist".into());
+    }
+    Ok(())
+}
+/// Role environment shared by workspace and tab creation.
+fn env_args(r: &Record) -> Vec<String> {
+    let mut args = Vec::new();
     if let Some(instance) = &r.config.feedback_instance {
         args.push("--env".into());
         args.push(format!("{}={instance}", crate::feedback::INSTANCE_ENV));
@@ -72,20 +113,52 @@ pub fn workspace_args(r: &Record) -> Vec<String> {
     }
     args
 }
+pub fn workspace_args(r: &Record) -> Vec<String> {
+    let mut args = strings(&["workspace", "create", "--cwd"]);
+    args.push(r.config.cwd.display().to_string());
+    args.extend(strings(&[
+        "--label",
+        &r.config.workspace_title(),
+        "--no-focus",
+    ]));
+    args.extend(env_args(r));
+    args
+}
+pub fn tab_args(r: &Record, workspace: &str) -> Vec<String> {
+    let mut args = strings(&["tab", "create", "--workspace", workspace, "--cwd"]);
+    args.push(r.config.cwd.display().to_string());
+    args.extend(strings(&["--label", &r.config.role_label(), "--no-focus"]));
+    args.extend(env_args(r));
+    args
+}
 fn create_workspace(r: &mut Record, runner: &impl Runner) -> Result<()> {
     let value = runner.call(r, &workspace_args(r))?;
     r.handle = Some(text(&value, "/root_pane/pane_id")?);
     r.terminal_id = Some(text(&value, "/root_pane/terminal_id")?);
     r.workspace_id = Some(text(&value, "/workspace/workspace_id")?);
+    r.tab_id = Some(text(&value, "/tab/tab_id")?);
     r.phase = "workspace-created".into();
     r.save()
+}
+fn create_tab(r: &mut Record, runner: &impl Runner, workspace: &str) -> Result<()> {
+    let value = runner.call(r, &tab_args(r, workspace))?;
+    r.handle = Some(text(&value, "/root_pane/pane_id")?);
+    r.terminal_id = Some(text(&value, "/root_pane/terminal_id")?);
+    r.tab_id = Some(text(&value, "/tab/tab_id")?);
+    r.workspace_id = Some(workspace.into());
+    r.phase = "tab-created".into();
+    r.save()?;
+    if text(&value, "/root_pane/workspace_id")? != workspace {
+        return Err("tab created outside the team workspace".into());
+    }
+    Ok(())
 }
 pub fn launch_args(r: &Record) -> Result<Vec<String>> {
     let pane = r.handle.as_deref().ok_or("missing returned pane")?;
     let mut args = strings(&[
         "agent",
         "start",
-        &r.config.role,
+        &r.config.scoped_name(),
         "--kind",
         r.config.agent.executable_name(),
         "--pane",
@@ -178,7 +251,8 @@ fn observed_agent(r: &Record, info: &Value) -> Result<Option<process::Identity>>
 }
 pub fn stop(r: &mut Record, runner: &impl Runner) -> Result<bool> {
     if let Some(pane) = r.handle.clone() {
-        let may_close = workspace_may_close(r, runner)?;
+        // Only CrewMoor-created workspaces may close; older records always created theirs.
+        let may_close = r.workspace_owned != Some(false) && workspace_may_close(r, runner)?;
         close_target(r, &pane, runner)?;
         close_empty_workspace(r, runner, may_close)?;
     }

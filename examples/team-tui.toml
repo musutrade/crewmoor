@@ -8,14 +8,20 @@ runtime_version = "herdr 0.9.5"
 feedback_registry = "/home/gem/.local/state/crewmoor/feedback"
 evidence = "native"
 dispatcher = "lead"
+# Optional: the one team workspace label; defaults to the team name.
+workspace_label = "sample team"
 
 [host]
 socket = "/home/gem/.config/herdr/herdr.sock"
 server_version = "0.9.5"
+# Optional: add role tabs to this existing workspace; CrewMoor never closes it.
+# workspace_id = "w3"
 
 [[roles]]
 # The user enters tasks directly in this returned pane; no outer Agent is needed.
 role = "lead"
+# Optional tab/pane label; defaults to "<role> · <agent>" (here "lead · claude").
+label = "调度 lead"
 cwd = "/absolute/project"
 agent = "claude"
 agent_executable = "/home/gem/.local/bin/claude"

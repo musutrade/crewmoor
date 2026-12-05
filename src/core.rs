@@ -63,7 +63,7 @@ pub fn launch_args(r: &Record) -> Result<Vec<String>> {
         "--no-parent",
         "--no-notify",
         "--name",
-        &r.config.role,
+        &r.config.scoped_name(),
         "--cwd",
     ]);
     args.push(r.config.cwd.display().to_string());
@@ -72,6 +72,8 @@ pub fn launch_args(r: &Record) -> Result<Vec<String>> {
         &format!("crewmoor-owner={}", r.owner),
         "--label",
         &format!("crewmoor-team={}", r.config.team),
+        "--label",
+        &format!("crewmoor-role={}", r.config.role),
     ]));
     if let Some(app) = &r.config.app {
         let (space, tab) = app.local_ids()?;
