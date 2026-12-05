@@ -63,30 +63,54 @@ fn capture_process(
         .agent_executable
         .as_deref()
         .ok_or("missing core Agent executable")?;
-    let actual_executable = launcher
-        .map(|p| p.executable.as_path())
-        .unwrap_or(executable);
     let identity = Identity {
         created_ms: value["created_ms"]
             .as_u64()
             .ok_or("missing terminal generation")?,
         argv: serde_json::from_value(value["argv"].clone())?,
-        process: process::agent_identity(
-            pid(value, "/pid")?,
-            actual_executable,
-            &context.registration.cwd,
-        )?,
+        process: located(context, peer, value, launcher, executable)?,
     };
-    if let Some(launcher) = launcher {
-        if &identity.process != launcher {
-            return Err("OpenCode terminal is not its API-recorded launch".into());
-        }
-    } else {
-        check_argv(&identity, executable)?;
+    if launcher.is_none() {
+        check_argv(&identity, peer, executable)?;
     }
     Ok(identity)
 }
-fn check_argv(identity: &Identity, executable: &std::path::Path) -> Result<()> {
+/// OpenCode: the API-recorded launcher. Others: the image launched by the team.
+fn located(
+    context: &Context,
+    peer: &Peer,
+    value: &Value,
+    launcher: Option<&process::Identity>,
+    executable: &std::path::Path,
+) -> Result<process::Identity> {
+    let pid = pid(value, "/pid")?;
+    let cwd = &context.registration.cwd;
+    let Some(expected) = launcher else {
+        return process::agent_identity(
+            pid,
+            process::Expected::pick(peer.image(), executable),
+            cwd,
+        );
+    };
+    if expected.pid != pid {
+        return Err("OpenCode terminal is not its API-recorded launch".into());
+    }
+    process::verify_cwd_as("opencode-launcher", expected, cwd)
+        .map_err(|e| format!("OpenCode terminal is not its API-recorded launch: {e}"))?;
+    Ok(expected.clone())
+}
+/// The terminal argv must be exactly what the team launched; never re-resolved on disk.
+fn check_argv(identity: &Identity, peer: &Peer, executable: &std::path::Path) -> Result<()> {
+    if let Some(launched) = peer.argv() {
+        if identity.argv != launched {
+            return Err("core terminal argv differs from the launched argv".into());
+        }
+        return Ok(());
+    }
+    legacy_argv(identity, executable)
+}
+/// Configurations saved before #78 carry no launch argv: keep the original disk check.
+fn legacy_argv(identity: &Identity, executable: &std::path::Path) -> Result<()> {
     let prefix = crate::app::child_prefix(true);
     let argv = match identity.argv.strip_prefix(prefix.as_slice()) {
         Some(argv) => crate::tool_policy::agent_arguments(argv)?,
@@ -107,7 +131,12 @@ pub fn verify(member: &Member, value: &Value) -> Result<()> {
     if value["argv"] != serde_json::to_value(&identity.argv)? {
         return Err("core terminal launch argv changed".into());
     }
-    process::verify_cwd(&identity.process, &member.context.registration.cwd)
+    let subject = format!("bound({}) Agent", member.context.registration.role);
+    process::verify_cwd_as(
+        &subject,
+        &identity.process,
+        &member.context.registration.cwd,
+    )
 }
 fn verify_location(member: &Member, identity: &Identity, value: &Value) -> Result<()> {
     if value["address"].as_str() != Some(&member.handle)

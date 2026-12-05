@@ -8,7 +8,7 @@ mod size;
 mod transport;
 mod tui;
 
-pub use binding::{Binding, Config, Member, Peer};
+pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
 pub use transport::{Bounded, Native, NotStarted, Transport};

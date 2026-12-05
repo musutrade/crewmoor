@@ -334,9 +334,13 @@ this helper against the actual default core's `server.status` and
 Bind requires the configured core id/version, canonical socket device/inode,
 two exact local native addresses and explicit feedback contexts. It records
 each terminal's `created_ms`, launch `argv`, canonical cwd and the kernel
-PID/start-time/executable identity using Issue #2's process helpers. The supplied
-Agent executable and context's cwd must match the actual process and terminal
-launch. Cross-machine addresses and aliases are rejected. Before each send,
+PID/start-time/executable-image `(st_dev, st_ino)` identity using Issue #2's
+process helpers. A team binding compares the terminal argv literally with the
+recorded launch argv and the process with the image recorded at launch, so a
+[disk upgrade](team-launch.md#disk-upgrades-of-running-agents-and-services-78)
+after start never blocks binding or sending; configurations without launch facts
+keep the original check that the supplied Agent executable and context's cwd match
+the actual process and terminal launch. Cross-machine addresses and aliases are rejected. Before each send,
 both fixed roles, core id/version and socket are checked again; successful
 submission is followed by another check. No ownership of existing resources is
 granted by bind, and the message entry never stops them.

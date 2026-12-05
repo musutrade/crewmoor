@@ -73,11 +73,13 @@ impl Fixture {
                 instance: dispatcher_instance.clone(),
                 handle: "w1:p1".into(),
                 agent_executable: Some(agents::EXECUTABLE.into()),
+                launch: None,
             },
             worker: Peer {
                 instance: worker_instance.clone(),
                 handle: "w1:p2".into(),
                 agent_executable: Some(agents::EXECUTABLE.into()),
+                launch: None,
             },
         };
         running_team::configure(&mut config, "hook-forward-test", "dispatcher", "worker");

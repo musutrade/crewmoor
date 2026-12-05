@@ -37,11 +37,13 @@ impl Fixture {
             team_config: None,
             dispatcher: Peer {
                 agent_executable: Some(agents::EXECUTABLE.into()),
+                launch: None,
                 instance: dispatcher,
                 handle: "w1:p1".into(),
             },
             worker: Peer {
                 agent_executable: Some(agents::EXECUTABLE.into()),
+                launch: None,
                 instance: worker,
                 handle: "w1:p2".into(),
             },

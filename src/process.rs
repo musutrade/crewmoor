@@ -1,14 +1,118 @@
+//! Live process identity. A running process is the same process while its PID,
+//! start time and loaded executable image `(st_dev, st_ino)` are unchanged; the
+//! `/proc/<pid>/exe` path text is only a diagnostic snapshot, because an on-disk
+//! upgrade (rename to `.old`, unlink as `(deleted)`, or a version symlink switch)
+//! changes it while the kernel keeps the same open image.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Identity {
     pub pid: u32,
     pub start_ticks: String,
+    /// Diagnostic snapshot of `/proc/<pid>/exe`; compared only for legacy records.
     pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_ino: Option<u64>,
+}
+/// The executable file selected at launch: canonical path plus its kernel file identity.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Executable {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+}
+impl Executable {
+    pub fn capture(path: &Path) -> Result<Self> {
+        let path = path.canonicalize()?;
+        let metadata = fs::metadata(&path)?;
+        Ok(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            path,
+        })
+    }
+}
+/// What a located Agent process must be running.
+pub enum Expected<'a> {
+    /// The executable image recorded at launch; immune to later on-disk upgrades.
+    Image(&'a Executable),
+    /// Legacy records without a launch image: the live canonical disk path.
+    Path(&'a Path),
+}
+impl Expected<'_> {
+    pub fn pick<'a>(image: Option<&'a Executable>, path: &'a Path) -> Expected<'a> {
+        match image {
+            Some(image) => Expected::Image(image),
+            None => Expected::Path(path),
+        }
+    }
+    fn check(&self, actual: &Identity) -> Result<()> {
+        let (matched, expected) = match self {
+            Self::Image(image) => (
+                actual.image() == Some((image.dev, image.ino)),
+                format!(
+                    "dev:ino={}:{}, exe={}",
+                    image.dev,
+                    image.ino,
+                    image.path.display()
+                ),
+            ),
+            Self::Path(path) => {
+                let path = path.canonicalize()?;
+                (actual.executable == path, format!("exe={}", path.display()))
+            }
+        };
+        if !matched {
+            return Err(format!(
+                "Agent executable changed: expected({expected}) actual({})",
+                actual.describe()
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+impl Identity {
+    /// Same live process and same loaded executable image. Legacy records without a
+    /// recorded image keep the original exact path comparison.
+    pub fn same_process(&self, actual: &Self) -> bool {
+        if self.pid != actual.pid || self.start_ticks != actual.start_ticks {
+            return false;
+        }
+        match (self.image(), actual.image()) {
+            (Some(expected), Some(current)) => expected == current,
+            _ => self.executable == actual.executable,
+        }
+    }
+    pub fn image(&self) -> Option<(u64, u64)> {
+        Some((self.exe_dev?, self.exe_ino?))
+    }
+    pub fn describe(&self) -> String {
+        let image = self
+            .image()
+            .map_or_else(|| "unknown".into(), |(dev, ino)| format!("{dev}:{ino}"));
+        format!(
+            "pid={}, start_ticks={}, dev:ino={image}, exe={}",
+            self.pid,
+            self.start_ticks,
+            self.executable.display()
+        )
+    }
+}
+pub fn mismatch(subject: &str, expected: &Identity, actual: &Identity) -> String {
+    format!(
+        "{subject} process changed; refusing operation: expected({}) actual({})",
+        expected.describe(),
+        actual.describe()
+    )
 }
 pub fn start_ticks(stat: &str) -> Result<String> {
     let (_, rest) = stat.rsplit_once(") ").ok_or("invalid /proc stat")?;
@@ -20,41 +124,74 @@ pub fn start_ticks(stat: &str) -> Result<String> {
 }
 pub fn identity(pid: u32) -> Result<Identity> {
     let base = PathBuf::from(format!("/proc/{pid}"));
+    let start = start_ticks(&fs::read_to_string(base.join("stat"))?)?;
+    let executable = fs::read_link(base.join("exe"))?;
+    // stat(2) through the magic link reaches the open image even after rename/unlink.
+    let image = fs::metadata(base.join("exe"))?;
+    if start_ticks(&fs::read_to_string(base.join("stat"))?)? != start {
+        return Err(format!("process {pid} was replaced while being identified").into());
+    }
     Ok(Identity {
         pid,
-        start_ticks: start_ticks(&fs::read_to_string(base.join("stat"))?)?,
-        executable: fs::read_link(base.join("exe"))?,
+        start_ticks: start,
+        executable,
+        exe_dev: Some(image.dev()),
+        exe_ino: Some(image.ino()),
     })
 }
 pub fn same(expected: &Identity) -> Result<()> {
-    if &identity(expected.pid)? != expected {
-        return Err("process changed; refusing operation".into());
+    same_as("recorded", expected)
+}
+/// Refuse unless `expected` is still the same live process and image; `subject` names it.
+pub fn same_as(subject: &str, expected: &Identity) -> Result<()> {
+    let actual = identity(expected.pid).map_err(|error| {
+        format!(
+            "{subject} process unavailable ({error}); refusing operation: expected({})",
+            expected.describe()
+        )
+    })?;
+    if !expected.same_process(&actual) {
+        return Err(mismatch(subject, expected, &actual).into());
     }
     Ok(())
 }
-pub fn agent_identity(pid: u32, executable: &Path, cwd: &Path) -> Result<Identity> {
+pub fn agent_identity(pid: u32, expected: Expected<'_>, cwd: &Path) -> Result<Identity> {
     let result = identity(pid)?;
-    if result.executable != executable.canonicalize()? {
-        return Err("Agent executable changed".into());
-    }
+    expected.check(&result)?;
     verify_cwd(&result, cwd)?;
     Ok(result)
 }
 pub fn verify_cwd(expected: &Identity, cwd: &Path) -> Result<()> {
-    same(expected)?;
-    if fs::read_link(format!("/proc/{}/cwd", expected.pid))? != cwd.canonicalize()? {
-        return Err("Agent cwd changed".into());
+    verify_cwd_as("Agent", expected, cwd)
+}
+/// Same live process and image, still in the registered working directory.
+pub fn verify_cwd_as(subject: &str, expected: &Identity, cwd: &Path) -> Result<()> {
+    same_as(subject, expected)?;
+    let actual = fs::read_link(format!("/proc/{}/cwd", expected.pid))?;
+    let wanted = cwd.canonicalize()?;
+    if actual != wanted {
+        return Err(format!(
+            "{subject} cwd changed: expected({}) actual({})",
+            wanted.display(),
+            actual.display()
+        )
+        .into());
     }
-    same(expected)
+    same_as(subject, expected)
 }
 pub fn remember(expected: &mut Option<Identity>, current: Option<Identity>) -> Result<bool> {
     let Some(current) = current else {
         return Ok(false);
     };
     if let Some(previous) = expected.as_ref()
-        && previous != &current
+        && !previous.same_process(&current)
     {
-        return Err("Agent process replaced; refusing adoption".into());
+        return Err(format!(
+            "Agent process replaced; refusing adoption: expected({}) actual({})",
+            previous.describe(),
+            current.describe()
+        )
+        .into());
     }
     *expected = Some(current);
     Ok(true)

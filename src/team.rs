@@ -349,10 +349,16 @@ fn message_config(team: &Team, dir: &Path, worker: &str) -> Result<message::Conf
 fn peer(dir: &Path, role: &str) -> Result<Peer> {
     let context = context(dir, role)?;
     let record = Record::load(&launch_root(dir, role))?;
+    let argv = (record.config.runtime == Runtime::Core).then(|| crate::core::launch_argv(&record));
+    let launch = message::Launch {
+        image: record.agent_image.clone(),
+        argv,
+    };
     Ok(Peer {
         instance: context.instance,
         handle: record.handle.ok_or("role has no returned pane")?,
         agent_executable: Some(record.config.agent_executable),
+        launch: Some(launch),
     })
 }
 /// The bound pane/process must be exactly what this team directory launched.
@@ -371,11 +377,22 @@ fn same_resource(record: &Record, member: &message::Member) -> bool {
             && record
                 .agent_process
                 .as_ref()
-                .is_none_or(|p| p == &core.process);
+                .is_none_or(|p| p.same_process(&core.process));
     }
     record.terminal_id == member.terminal_id
         && record.workspace_id == member.workspace_id
-        && (record.agent_process.is_none() || record.agent_process == member.process)
+        && same_agent(record.agent_process.as_ref(), member.process.as_ref())
+}
+/// The recorded launch process, when known, must still be the bound live process.
+fn same_agent(
+    recorded: Option<&crate::process::Identity>,
+    bound: Option<&crate::process::Identity>,
+) -> bool {
+    match (recorded, bound) {
+        (None, _) => true,
+        (Some(recorded), Some(bound)) => recorded.same_process(bound),
+        (Some(_), None) => false,
+    }
 }
 /// Call the existing stop once for each launched role that is not already ended.
 pub fn stop(dir: &Path, operate: &mut impl FnMut(&Path) -> Result<Record>) -> Result<Value> {
@@ -445,9 +462,40 @@ fn stop_cli(args: &[String]) -> Result<Value> {
     };
     stop(Path::new(dir), &mut stop_native)
 }
+/// Re-check every role's configured versions before any team directory or container
+/// resource exists, so a disk upgrade after `team generate` never half-starts a team.
+pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>) -> Result<()> {
+    team.validate()?;
+    let runtime = version(&team.runtime_binary)?;
+    if runtime != team.runtime_version {
+        return Err(format!(
+            "runtime version changed since team generate: configured {}, actual {runtime}; nothing started",
+            team.runtime_version
+        )
+        .into());
+    }
+    for role in team.ordered() {
+        let actual = version(&role.agent_executable).map_err(|e| {
+            format!(
+                "role {} Agent version unavailable: {e}; nothing started",
+                role.role
+            )
+        })?;
+        if actual != role.agent_version {
+            return Err(format!(
+                "role {} Agent version changed since team generate: configured {}, actual {actual}; nothing started",
+                role.role, role.agent_version
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
 fn start_native(config: &str, state: &str) -> Result<Value> {
+    let team = read(Path::new(config))?;
+    preflight(&team, &mut crate::native::version)?;
     start(
-        read(Path::new(config))?,
+        team,
         Path::new(state),
         &mut crate::app::layout,
         &mut crate::engine::launch_native,

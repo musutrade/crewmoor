@@ -334,7 +334,8 @@ exactly the ones recorded by this team directory's launch records.
   explicit registration session) is authoritative.
 - **Location uses process identity.** TUI uses `pane process-info` to find the
   single foreground process of the Agent kind, then checks PID, start time,
-  executable and cwd. Core checks terminal generation, argv, PID and cwd. A new
+  the launched executable image `(st_dev, st_ino)` and cwd (see
+  [disk upgrades](#disk-upgrades-of-running-agents-and-services-78)). Core checks terminal generation, argv, PID and cwd. A new
   TUI binding must supply each peer's `agent_executable` and always locates the
   process; only bindings saved before #15 may lack a process identity.
 - **Herdr `agent_session` is an extra check.** When present it must equal the
@@ -357,6 +358,43 @@ before the fixed binding can release a message. Install the updated Antigravity
 Hook before starting team roles. Antigravity uses its own native tool-permission
 settings. A role can also select an independent checker through
 [`tool_policy`](tool-policy.md#antigravity-cli-workspace-hook).
+
+### Disk upgrades of running Agents and services (#78)
+
+A running process is identified by PID, `/proc/<pid>/stat` start time and the
+kernel identity `(st_dev, st_ino)` of its loaded image, read with `stat` through
+`/proc/<pid>/exe`. The `readlink` text of that link is kept only as a diagnostic
+snapshot. An on-disk upgrade therefore never blocks a live team:
+
+| Upgrade form | Example | `/proc/<pid>/exe` text | Identity |
+|---|---|---|---|
+| Rename running file to `.old`, install a new inode | Antigravity `agy` self-upgrade | `agy.<ns>.old`, later `(deleted)` | unchanged |
+| Delete and reinstall at the same path | OpenCode package replace, #62 | `<path> (deleted)` | unchanged |
+| Switch a version symlink and remove the old target | Claude `versions/<ver>`, Codex `current -> releases/<ver>` | old target, later `(deleted)` | unchanged |
+| Replace a service/launcher binary in place | `herdr`, `hc`, `crewmoor` (OpenCode launcher) | old path or `(deleted)` | unchanged |
+
+The launch record stores `agent_image` (canonical path, device and inode of the
+configured executable, or the OpenCode alias target) right after the official start
+request. Inspect, `team bind` and message checks compare the located process with
+that image or with the recorded process; they never re-resolve the disk path. Core
+binding compares the terminal argv literally with the recorded launch argv. A
+binding therefore succeeds even when the disk was upgraded between `team start` and
+`team bind`; `message send`, Stop Hook forwarding, `inspect` and `team stop` keep
+working.
+
+Refusals stay strict: a new PID or start time, the same PID after `execve` into a
+file with different `(st_dev, st_ino)`, a changed cwd, or a changed native session
+(`/clear`, another conversation) are still rejected. Errors name the object
+(`bound(<role>) Agent`, `host-server`, `host-holder`, `core-server`,
+`opencode-launcher`, `opencode-server`, `opencode-tui`) and print
+`expected(pid, start_ticks, dev:ino, exe)` next to `actual(...)`. Records and
+bindings saved before #78 have no image; they keep the exact path comparison and are
+never silently relaxed or rebound.
+
+`team start` re-checks the runtime version and every role's Agent version before it
+creates `<state>/teams/<team>` or any container resource. When a binary upgraded after
+`team generate`, the start stops atomically and names the role with its configured
+and actual version; regenerate the configuration, then start again.
 
 ## Session change halts the team
 

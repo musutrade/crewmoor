@@ -169,14 +169,10 @@ fn observed_agent(r: &Record, info: &Value) -> Result<Option<process::Identity>>
     if matches.next().is_some() {
         return Err("multiple matching Agent processes; location unknown".into());
     }
-    let executable = if r.config.agent == crate::config::AgentKind::OpenCode {
-        crate::opencode::prepare::alias(r)
-    } else {
-        r.config.agent_executable.clone()
-    };
+    let executable = crate::engine::launched_executable(r);
     Ok(Some(process::agent_identity(
         pid(value, "/pid")?,
-        &executable,
+        process::Expected::pick(r.agent_image.as_ref(), &executable),
         &r.config.cwd,
     )?))
 }

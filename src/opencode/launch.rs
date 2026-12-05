@@ -184,7 +184,8 @@ fn check_server(config: &Config, server: &Child, info: &Value) -> Result<()> {
     if info["version"] != expected || info["pid"].as_u64() != Some(u64::from(server.id())) {
         return Err("private native server returned a different version/PID".into());
     }
-    process::agent_identity(server.id(), &config.agent_executable, &config.cwd)?;
+    let image = process::Executable::capture(&config.agent_executable)?;
+    process::agent_identity(server.id(), process::Expected::Image(&image), &config.cwd)?;
     Ok(())
 }
 

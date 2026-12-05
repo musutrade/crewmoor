@@ -21,7 +21,21 @@ fn start(record: &mut Record, runner: &impl Runner) -> Result<()> {
     crate::opencode::prepare::prepare(record)?;
     connect_instance(record, runner)?;
     create(record, runner)?;
+    capture_image(record)?;
     inspect(record, runner)
+}
+/// The launched file's kernel identity, read right after the start request, so later
+/// disk upgrades (rename, unlink or version symlink switch) never fail identity checks.
+fn capture_image(record: &mut Record) -> Result<()> {
+    record.agent_image = Some(process::Executable::capture(&launched_executable(record))?);
+    record.save()
+}
+/// OpenCode starts through its private alias to this launcher; others start the Agent itself.
+pub fn launched_executable(record: &Record) -> std::path::PathBuf {
+    if record.config.agent == crate::config::AgentKind::OpenCode {
+        return crate::opencode::prepare::alias(record);
+    }
+    record.config.agent_executable.clone()
 }
 fn connect_instance(record: &mut Record, runner: &impl Runner) -> Result<()> {
     record.phase = if record.server_owned {
@@ -213,7 +227,8 @@ fn print(record: &Record) -> Result<()> {
     Ok(())
 }
 pub fn verified_process(record: &Record) -> Result<()> {
-    process::same(
+    process::same_as(
+        "Agent",
         record
             .agent_process
             .as_ref()

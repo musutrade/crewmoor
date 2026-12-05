@@ -240,11 +240,11 @@ pub fn check_host(r: &Record, status: &Value) -> Result<()> {
 }
 /// Reuse the launch host guard for read-only generation before emitting a configuration.
 pub(crate) fn check_host_processes(server: &process::Identity, status: &Value) -> Result<()> {
-    process::same(server)?;
+    process::same_as("host-server", server)?;
     for holder in crate::holders::read(status)? {
-        process::same(&holder.process)?;
+        process::same_as("host-holder", &holder.process)?;
     }
-    process::same(server)
+    process::same_as("host-server", server)
 }
 pub fn check_layout(r: &mut Record, runner: &impl crate::native::Runner) -> Result<()> {
     let Some(app) = r.config.app.clone() else {

@@ -131,6 +131,7 @@ fn peer(cwd: &std::path::Path, role: &str, handle: &str, agent: AgentKind) -> Pe
         instance: context.instance,
         handle: handle.into(),
         agent_executable: Some(env!("CARGO_BIN_EXE_transport-fixture").into()),
+        launch: None,
     }
 }
 fn terminal(cwd: &std::path::Path, address: &str, pid: u32) -> Value {

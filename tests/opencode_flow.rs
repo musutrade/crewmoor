@@ -118,6 +118,7 @@ fn peer(context: &Context, pane: &str) -> Peer {
         instance: context.instance.clone(),
         handle: pane.into(),
         agent_executable: Some(std::env::current_exe().unwrap()),
+        launch: None,
     }
 }
 fn posts(root: &Path) -> Vec<Value> {
