@@ -622,3 +622,52 @@ fn core_guard_prefix_rejects_malformed_values_and_still_checks_the_agent_executa
 }
 #[path = "support/agy_hook.rs"]
 mod agy_hook;
+
+struct ShortWindow;
+impl Transport for ShortWindow {
+    fn call(
+        &self,
+        config: &message::Config,
+        args: &[String],
+    ) -> crewmoor::Result<serde_json::Value> {
+        Native.call(config, args)
+    }
+    fn claim_window(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(30)
+    }
+}
+
+#[test]
+fn core_working_receiver_queues_behind_the_native_working_gate() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state["t1"]["reported"] = serde_json::json!(true);
+        state["t1"]["status"] = serde_json::json!({"app":"agy","state":"working"});
+    }
+    let message = Message {
+        id: "core-queued-1".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "synthetic business body core".into(),
+    };
+    let receipt = message::send(&binding, &message, &ShortWindow).unwrap();
+    assert_eq!(receipt.transport, "ticket-queued");
+    let sends = fixture.sends();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0]["if"], "working");
+    let ticket = sends[0]["text"].as_str().unwrap();
+    let output = agy_hook::callback(
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        "native-worker",
+        ticket,
+    );
+    let text = output["injectSteps"][0]["userMessage"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(text).unwrap(),
+        json!(receipt.envelope)
+    );
+}

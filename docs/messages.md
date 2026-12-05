@@ -141,24 +141,70 @@ entry and semantics.
 ## Antigravity CLI
 
 The binding pins the conversation registered by Antigravity's `SessionStart`
-Hook. `crewmoor message send` keeps the envelope in memory and sends a
-one-time ticket to the native `agy` pane or terminal. Before the model call,
-the [Antigravity `PreInvocation` Hook](https://antigravity.google/docs/hooks#preinvocation)
-claims the ticket over a private local socket using the role's instance marker
-and the actual `conversationId`. Only a matching claim receives the envelope.
-The Hook returns it as a native injected user message. A different conversation
-receives a rejection, and the binding is retained. Each ticket expires with the
-send and can release its envelope once. If the user runs a normal prompt in
-a resumed conversation, the Hook records the mismatch to prevent that
-conversation from sending as the bound role.
+Hook. `crewmoor message send` never types the envelope: it writes a one-shot
+ticket file and sends only the line `CM-<32 hex>` to the native `agy` pane or
+terminal. Before the model call, the
+[Antigravity `PreInvocation` Hook](https://antigravity.google/docs/hooks#preinvocation)
+claims the ticket and returns the envelope as a native injected user message.
 
-`transport: hook-injected` means the matching Hook wrote its injection response.
-Actual processing and task completion still come from an authored reply or
-report. For App/core the CLI requires a native OSC 7501 `idle`, `working`, or
-`done` report and uses `terminal.send` with `force: false`. For `idle` or
-`working` it also passes the exact native `if` condition. The core refuses a permission dialog it reports as
-`blocked`. A missing Hook receipt after release is unconfirmed. CrewMoor never
-resends automatically.
+**Ticket files.** Tickets live in `<feedback_registry>/agy-tickets/` (mode
+`0700`), the registry both the sender and the Hook already receive explicitly,
+so a sender in a command sandbox with a private `/tmp` still shares them with
+the host `agy`. Each send creates `<token>.pending` (mode `0600`) with
+`recipient_instance`, `expected_conversation_id`, `message_id`, `envelope`,
+`created_ms` and `expires_ms` (10 minutes), plus a short-lived `<token>.sock`
+the Hook connects to only to wake the sender. When the registry path is too
+long for a Unix socket address, the socket is reached through the open
+directory descriptor under `/proc/self/fd`.
+
+**Claim.** The Hook checks the role's instance marker, the actual
+`conversationId` against `expected_conversation_id`, the expiry, and that the
+role's Hook never reported a changed session (`session-rejected`). Only then
+does it atomically rename `<token>.pending` to `<token>.claimed`; a ticket is
+released at most once. Antigravity may coalesce queued inputs into one
+`last_user_input` such as `CM-a\nCM-b`: when every non-empty line is a ticket,
+the input is a ticket batch. Live tickets are claimed in order and injected
+together as `injectSteps:[{userMessage:env1},{userMessage:env2}]`. A different
+instance or conversation, or a rejected session, refuses the whole batch
+(`<token>.refused`) with `terminationBehavior: "terminate"`. A batch whose
+tickets are all expired, revoked or unknown also terminates. A ticket batch
+never falls through to the model as text. Ordinary prompts still record a
+resumed conversation so it cannot send as the bound role.
+
+**Outcome.** Before submission the sender asks whether a native report shows
+the receiver `working`; only that may keep an unclaimed ticket, and it is
+never a delivery result. App/core uses `terminal.get` `reported: true` with
+`status.state` (native OSC 7501). In the TUI, Herdr's `agent_status` counts
+only when the same `agent get` reports `screen_detection_skipped: true`; Herdr's
+Antigravity integration reports no state, so otherwise it is screen detection
+and is ignored. CrewMoor then uses the receiver's own Hooks: every
+`PreInvocation` that lets a turn run (an ordinary prompt or an injection)
+atomically writes `instances/<instance>/agy-invocation.json`
+(`conversation_id`, `received_ms`). The receiver is `working` when that
+invocation belongs to the bound conversation and is newer than the latest
+`Stop` its Hook recorded for it. A terminated invocation runs no turn and
+writes nothing. Missing facts mean unknown, which revokes. After submission
+the sender waits for the claim in a window that starts at submission, so route
+checks never shorten it (10 s for `message send`, 6 s for the Stop Hook
+forward):
+
+| Result | Meaning |
+| --- | --- |
+| `transport: hook-injected` | The matching Hook claimed the ticket (`.claimed`) and wrote its injection response. |
+| `transport: ticket-queued` | A native report showed the receiver `working`; Antigravity queues the line until its turn ends. The ticket stays claimable until `expires_ms`, then can never be released. |
+| error `... task not released` | No native report showed the receiver `working` and nothing claimed the ticket in the window, or the submission itself failed. The sender atomically removed `<token>.pending` first, so a later Hook can only terminate. |
+| error `... different instance or conversation` | The Hook refused the ticket; the binding is retained. |
+
+If the Hook claims during revocation, the claim wins and the result is
+`hook-injected`. A Stop Hook forward accepts `ticket-queued` like any other
+delivery. `team stop` withdraws the role's unclaimed tickets through
+`antigravity::revoke_instance`. Settled ticket files are removed
+opportunistically after one day. Actual processing and task completion still
+come from an authored reply or report. For App/core the CLI requires a native
+OSC 7501 `idle`, `working`, or `done` report and uses `terminal.send` with
+`force: false`. For `idle` or `working` it also passes the exact native `if`
+condition. The core refuses a permission dialog it reports as `blocked`.
+CrewMoor never resends automatically.
 
 ## Recipient constraints in the same submission
 

@@ -58,6 +58,10 @@ GitHub queries does not resolve it or guarantee time to record a failure and ans
 The callback checks its context before reading stdin, and reads
 at most 1 MiB. On the core runtime the deadline sets the socket read and write timeouts, so
 a peer that keeps sending small chunks can extend one call beyond it.
+For an Antigravity dispatcher the forward waits up to 6 s after the ticket submission for
+the Hook claim, independent of the route checks before it. A dispatcher in a `working`
+turn yields `ticket-queued`, a successful forward; see
+[Antigravity CLI](messages.md#antigravity-cli).
 
 **Halt path.** When a worker's session changes (e.g. `/clear`), the journal appends a
 `session-rejected` record and the normal `message::send` route would refuse it (the worker's
