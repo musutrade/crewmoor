@@ -40,8 +40,9 @@ const SOCKET: &str = "sock";
 const SUN_PATH_LIMIT: usize = 100;
 /// Settled ticket records stay inspectable for this long before opportunistic removal.
 const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
-const UNCLAIMED: &str =
-    "Antigravity Hook did not claim the ticket; ticket revoked; task not released";
+/// Written by the native PreInvocation Hook when a model turn starts.
+const INVOCATION_FILE: &str = "agy-invocation.json";
+const UNCLAIMED: &str = "Antigravity Hook did not claim the ticket and no native report showed the receiver working; ticket revoked; task not released";
 const REFUSED_ERROR: &str =
     "Antigravity Hook reported a different instance or conversation; task not released";
 
@@ -76,6 +77,14 @@ impl Pending {
     fn matches(&self, instance: &str, conversation: &str) -> bool {
         self.recipient_instance == instance && self.expected_conversation_id == conversation
     }
+}
+
+/// Latest turn start reported by this instance's own PreInvocation Hook.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invocation {
+    conversation_id: String,
+    received_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -293,7 +302,7 @@ fn submit(
     ticket.settle(working)
 }
 
-/// Receiver state reported to the container before submission. Only `working` may queue.
+/// Only a native report of `working` may keep an unclaimed ticket; anything else is unknown.
 fn receiver_working(
     binding: &Binding,
     recipient: &Member,
@@ -301,17 +310,58 @@ fn receiver_working(
 ) -> Result<bool> {
     let value = super::binding::get(&binding.config, &recipient.handle, transport)?;
     binding.verify(recipient, &value)?;
-    Ok(reported_state(&binding.config.runtime, &value) == Some("working"))
+    Ok(match binding.config.runtime {
+        Runtime::Tui => tui_working(&binding.config.feedback_registry, recipient, &value),
+        // hc 0.1.17 `terminal.get`: a native OSC 7501 report in status.state.
+        Runtime::Core => value["reported"] == true && value["status"]["state"] == "working",
+    })
 }
 
-fn reported_state<'a>(runtime: &Runtime, value: &'a Value) -> Option<&'a str> {
-    match runtime {
-        // Herdr 0.9.5 `agent get`: AgentInfo.agent_status.
-        Runtime::Tui => value["agent_status"].as_str(),
-        // hc 0.1.17 `terminal.get`: a native OSC 7501 report in status.state.
-        Runtime::Core => (value["reported"] == true)
-            .then(|| value["status"]["state"].as_str())
-            .flatten(),
+fn tui_working(registry: &Path, recipient: &Member, agent: &Value) -> bool {
+    // Herdr 0.9.5 AgentInfo: agent_status is a native report only with full hook authority.
+    // Its Antigravity integration reports no state, so this is otherwise screen detection.
+    if agent["screen_detection_skipped"] == true {
+        return agent["agent_status"] == "working";
+    }
+    recipient
+        .native_session
+        .as_deref()
+        .is_some_and(|session| hook_working(registry, &recipient.context.instance, session))
+}
+
+/// CrewMoor's own Antigravity Hooks: a PreInvocation newer than the last Stop of the bound
+/// conversation means a turn is running. Missing or unreadable facts are unknown.
+fn hook_working(registry: &Path, instance: &str, session: &str) -> bool {
+    let Ok(invocation) = last_invocation(registry, instance) else {
+        return false;
+    };
+    let stopped = feedback::journal::latest_native(registry, instance, "Stop", session);
+    invocation.conversation_id == session
+        && stopped.is_ok_and(|stop| stop.is_none_or(|stop| invocation.received_ms > stop))
+}
+
+fn last_invocation(registry: &Path, instance: &str) -> Result<Invocation> {
+    let path = feedback::model::instance_dir(registry, instance)?.join(INVOCATION_FILE);
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// Atomically replace the instance's turn-start fact.
+fn note_invocation(registry: &Path, instance: &str, conversation: &str) -> Result<()> {
+    let root = feedback::model::instance_dir(registry, instance)?;
+    let mut file = tempfile::NamedTempFile::new_in(&root)?;
+    let invocation = Invocation {
+        conversation_id: conversation.into(),
+        received_ms: now_ms()?,
+    };
+    serde_json::to_writer(&mut file, &invocation)?;
+    file.persist(root.join(INVOCATION_FILE))?;
+    Ok(())
+}
+
+/// The model turn proceeds: record its start before answering the Hook.
+fn turn_starts(registry: &Path, context: &feedback::Context, conversation: &str) {
+    if note_invocation(registry, &context.instance, conversation).is_err() {
+        eprintln!("CrewMoor could not record the Antigravity turn start");
     }
 }
 
@@ -440,6 +490,7 @@ fn handle_hook(
         {
             eprintln!("CrewMoor could not record the Antigravity session observation");
         }
+        turn_starts(registry, context, &input.conversation_id);
         return reply(output, &json!({}));
     };
     // A pure ticket batch never reaches the model as text.
@@ -459,6 +510,10 @@ fn handle_hook(
         .into_iter()
         .filter(|(ticket, _)| ticket.finish(CLAIMED))
         .collect();
+    // A terminated invocation runs no turn, so only an injection is a turn start.
+    if !claimed.is_empty() {
+        turn_starts(registry, context, &input.conversation_id);
+    }
     inject(output, &claimed)
 }
 

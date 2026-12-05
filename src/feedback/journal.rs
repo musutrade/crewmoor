@@ -143,6 +143,20 @@ fn enroll_session(path: &Path, context: &Context, session: &str, enroll: bool) -
     }
     model::write_new(path, &serde_json::to_vec(session)?)
 }
+/// Time of the latest completed native Hook `event` the Agent reported for `session`.
+pub(crate) fn latest_native(
+    registry: &Path,
+    instance: &str,
+    event: &str,
+    session: &str,
+) -> Result<Option<u64>> {
+    let root = model::instance_dir(registry, instance)?;
+    Ok(completed_events(&root)?
+        .iter()
+        .rev()
+        .find(|e| e.source == "native-hook" && e.event == event && e.native_session_id == session)
+        .map(|e| e.received_ms))
+}
 pub fn now() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)?

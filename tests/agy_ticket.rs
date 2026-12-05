@@ -61,7 +61,15 @@ struct Fixture {
     worker: String,
 }
 impl Fixture {
+    /// Herdr reports `status` with full hook authority, i.e. a native report.
     fn new(status: &str) -> Self {
+        Self::reporting(status, true)
+    }
+    /// Herdr's `status` comes from screen detection only.
+    fn screen(status: &str) -> Self {
+        Self::reporting(status, false)
+    }
+    fn reporting(status: &str, native: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("herdr.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -96,7 +104,7 @@ impl Fixture {
         let spawned = agents::Agents::spawn(dir.path(), &[("w1:p1", "agy"), ("w1:p2", "codex")]);
         let state = json!({
             "w1:p1": {"agent":"agy","pane_id":"w1:p1","terminal_id":"one","workspace_id":"w1",
-                "agent_status":status},
+                "agent_status":status,"screen_detection_skipped":native},
             "w1:p2": {"agent":"codex","pane_id":"w1:p2","terminal_id":"two","workspace_id":"w1",
                 "agent_session":{"kind":"id","value":"worker-session"},"agent_status":"working"},
             "processes": spawned.processes(),
@@ -374,4 +382,53 @@ fn team_stop_revocation_withdraws_only_unclaimed_tickets_of_that_instance() {
     let revoked = antigravity::revoke_instance(fixture.registry(), fixture.instance()).unwrap();
     assert_eq!(revoked, 1);
     terminated(&fixture.claim(CONVERSATION, &ticket));
+}
+
+#[test]
+fn screen_detected_working_without_native_facts_is_unknown_and_revoked() {
+    let fixture = Fixture::screen("working");
+    let error = fixture
+        .send("screen-1", &Clock::new(30, 600_000))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no native report"), "{error}");
+    assert!(error.contains("task not released"));
+    let ticket = fixture.last_ticket();
+    assert!(!fixture.files(&ticket, "pending").exists());
+}
+
+#[test]
+fn native_pre_invocation_newer_than_stop_queues_and_a_later_stop_revokes() {
+    let fixture = Fixture::screen("idle");
+    // The receiver's own PreInvocation Hook reports a turn start for the bound conversation.
+    assert_eq!(
+        fixture.claim(CONVERSATION, "ordinary human prompt"),
+        json!({})
+    );
+    let queued = fixture.send("native-1", &Clock::new(30, 600_000)).unwrap();
+    assert_eq!(queued.transport, "ticket-queued");
+    let ticket = fixture.last_ticket();
+    assert!(fixture.files(&ticket, "pending").exists());
+    // Its Stop Hook then reports the turn ended: the receiver is no longer working.
+    std::thread::sleep(Duration::from_millis(5));
+    let stop = json!({"conversationId":CONVERSATION,"cwd":fixture.registry().canonicalize().unwrap(),
+        "hookEventName":"Stop","fullyIdle":true});
+    let outcome = feedback::process_hook_event(
+        "antigravity",
+        fixture.registry(),
+        fixture.instance(),
+        &serde_json::to_vec(&stop).unwrap(),
+        &Native,
+    );
+    assert!(outcome.recorded);
+    let error = fixture
+        .send("native-2", &Clock::new(30, 600_000))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("task not released"), "{error}");
+    // A claim of the earlier queued ticket is itself a turn start.
+    let output = fixture.claim(CONVERSATION, &ticket);
+    assert_eq!(envelopes(&output), [queued.envelope]);
+    let next = fixture.send("native-3", &Clock::new(30, 600_000)).unwrap();
+    assert_eq!(next.transport, "ticket-queued");
 }

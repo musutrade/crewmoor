@@ -171,19 +171,28 @@ tickets are all expired, revoked or unknown also terminates. A ticket batch
 never falls through to the model as text. Ordinary prompts still record a
 resumed conversation so it cannot send as the bound role.
 
-**Outcome.** Before submission the sender reads the receiver state the
-container reports (Herdr `agent get` `agent_status`; App/core `terminal.get`
-`reported` + `status.state` from native OSC 7501). It is used only to decide
-whether an unclaimed ticket may stay queued, never as a delivery result. After
-submission the sender waits for the claim in a window that starts at
-submission, so route checks never shorten it (10 s for `message send`, 6 s for
-the Stop Hook forward):
+**Outcome.** Before submission the sender asks whether a native report shows
+the receiver `working`; only that may keep an unclaimed ticket, and it is
+never a delivery result. App/core uses `terminal.get` `reported: true` with
+`status.state` (native OSC 7501). In the TUI, Herdr's `agent_status` counts
+only when the same `agent get` reports `screen_detection_skipped: true`; Herdr's
+Antigravity integration reports no state, so otherwise it is screen detection
+and is ignored. CrewMoor then uses the receiver's own Hooks: every
+`PreInvocation` that lets a turn run (an ordinary prompt or an injection)
+atomically writes `instances/<instance>/agy-invocation.json`
+(`conversation_id`, `received_ms`). The receiver is `working` when that
+invocation belongs to the bound conversation and is newer than the latest
+`Stop` its Hook recorded for it. A terminated invocation runs no turn and
+writes nothing. Missing facts mean unknown, which revokes. After submission
+the sender waits for the claim in a window that starts at submission, so route
+checks never shorten it (10 s for `message send`, 6 s for the Stop Hook
+forward):
 
 | Result | Meaning |
 | --- | --- |
 | `transport: hook-injected` | The matching Hook claimed the ticket (`.claimed`) and wrote its injection response. |
-| `transport: ticket-queued` | The receiver was `working`; Antigravity queues the line until its turn ends. The ticket stays claimable until `expires_ms`, then can never be released. |
-| error `... task not released` | The receiver was not `working` and nothing claimed the ticket in the window, or the submission itself failed. The sender atomically removed `<token>.pending` first, so a later Hook can only terminate. |
+| `transport: ticket-queued` | A native report showed the receiver `working`; Antigravity queues the line until its turn ends. The ticket stays claimable until `expires_ms`, then can never be released. |
+| error `... task not released` | No native report showed the receiver `working` and nothing claimed the ticket in the window, or the submission itself failed. The sender atomically removed `<token>.pending` first, so a later Hook can only terminate. |
 | error `... different instance or conversation` | The Hook refused the ticket; the binding is retained. |
 
 If the Hook claims during revocation, the claim wins and the result is
