@@ -483,6 +483,7 @@ fn stop_role(
     role: &str,
     operate: &mut impl FnMut(&Path) -> Result<Record>,
 ) -> Result<Value> {
+    revoke_role_tickets(dir, role)?;
     let root = launch_root(dir, role);
     if !root.join("record.json").exists() {
         return Ok(json!("not-launched"));
@@ -493,6 +494,18 @@ fn stop_role(
     }
     let stopped = operate(&root)?;
     Ok(json!(stopped.phase))
+}
+fn revoke_role_tickets(dir: &Path, role: &str) -> Result<()> {
+    let context_path = role_dir(dir, role).join("context.json");
+    if !context_path.exists() {
+        return Ok(());
+    }
+    let team = load(dir)?;
+    let context = context(dir, role)?;
+    if context.registration.agent == AgentKind::Antigravity {
+        crate::message::antigravity::revoke_instance(&team.feedback_registry, &context.instance)?;
+    }
+    Ok(())
 }
 const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | bind TEAM_DIR WORKER | stop TEAM_DIR | constraint TEAM_DIR ROLE TEXT_FILE";
 pub fn cli(args: &[String]) -> Result<()> {

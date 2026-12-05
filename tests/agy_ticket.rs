@@ -93,11 +93,13 @@ impl Fixture {
                 instance: dispatcher,
                 handle: "w1:p1".into(),
                 agent_executable: Some(agents::EXECUTABLE.into()),
+                launch: None,
             },
             worker: Peer {
                 instance: worker.clone(),
                 handle: "w1:p2".into(),
                 agent_executable: Some(agents::EXECUTABLE.into()),
+                launch: None,
             },
         };
         running_team::configure(&mut config, "agy-ticket-test", "dispatcher", "worker");
