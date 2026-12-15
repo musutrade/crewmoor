@@ -93,6 +93,21 @@ struct PreInvocation {
     hook_event_name: String,
     conversation_id: String,
     last_user_input: Option<String>,
+    parent_conversation_id: Option<String>,
+    root_conversation_id: Option<String>,
+}
+impl PreInvocation {
+    fn is_subagent(&self) -> bool {
+        let has_parent = self
+            .parent_conversation_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+        let differs_from_root = self
+            .root_conversation_id
+            .as_deref()
+            .is_some_and(|root| !root.is_empty() && root != self.conversation_id);
+        has_parent || differs_from_root
+    }
 }
 
 struct Ticket {
@@ -486,11 +501,7 @@ fn handle_hook(
     output: &mut impl Write,
 ) -> Result<()> {
     let Some(tokens) = input.last_user_input.as_deref().and_then(ticket_batch) else {
-        if feedback::note_antigravity_invocation(registry, context, &input.conversation_id).is_err()
-        {
-            eprintln!("CrewMoor could not record the Antigravity session observation");
-        }
-        turn_starts(registry, context, &input.conversation_id);
+        observe_root_invocation(registry, context, &input);
         return reply(output, &json!({}));
     };
     // A pure ticket batch never reaches the model as text.
@@ -515,6 +526,16 @@ fn handle_hook(
         turn_starts(registry, context, &input.conversation_id);
     }
     inject(output, &claimed)
+}
+
+fn observe_root_invocation(registry: &Path, context: &feedback::Context, input: &PreInvocation) {
+    if input.is_subagent() {
+        return;
+    }
+    if feedback::note_antigravity_invocation(registry, context, &input.conversation_id).is_err() {
+        eprintln!("CrewMoor could not record the Antigravity session observation");
+    }
+    turn_starts(registry, context, &input.conversation_id);
 }
 
 fn open_batch(registry: &Path, tokens: Vec<String>) -> Vec<(Ticket, Pending)> {

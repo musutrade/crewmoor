@@ -39,6 +39,8 @@ struct AntigravityInput {
     hook_event_name: String,
     fully_idle: Option<bool>,
     continuation_active: Option<bool>,
+    parent_conversation_id: Option<String>,
+    root_conversation_id: Option<String>,
 }
 pub fn events(agent: &AgentKind) -> &'static [&'static str] {
     match agent {
@@ -115,12 +117,24 @@ fn antigravity_hook(
             native["continuation_active"] = json!(active);
         }
     }
+    let subagent = is_antigravity_subagent(&input);
     let identity = Identity {
         session_id: input.conversation_id,
         cwd: input.cwd,
         hook_event_name: input.hook_event_name,
     };
-    record_hook(registry, context, identity, false, Ok(native))
+    record_hook(registry, context, identity, subagent, Ok(native))
+}
+fn is_antigravity_subagent(input: &AntigravityInput) -> bool {
+    let has_parent = input
+        .parent_conversation_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty());
+    let differs_from_root = input
+        .root_conversation_id
+        .as_deref()
+        .is_some_and(|root| !root.is_empty() && root != input.conversation_id);
+    has_parent || differs_from_root
 }
 fn record_hook(
     registry: &Path,
@@ -163,11 +177,25 @@ fn checked_input(
         return Err("uncollected-event");
     }
     let enroll = input.hook_event_name == "SessionStart";
-    if enroll && subagent {
-        return Err("subagent-enrollment");
-    }
+    subagent_refusal(agent, enroll, subagent)?;
     model::identifier(&input.session_id).map_err(|_| "invalid-session")?;
     initial_association(registry, context, input, enroll)
+}
+fn subagent_refusal(
+    agent: &AgentKind,
+    enroll: bool,
+    subagent: bool,
+) -> std::result::Result<(), &'static str> {
+    if !subagent {
+        return Ok(());
+    }
+    if enroll {
+        return Err("subagent-enrollment");
+    }
+    if *agent == AgentKind::Antigravity {
+        return Err("subagent-event");
+    }
+    Ok(())
 }
 fn initial_association(
     registry: &Path,
