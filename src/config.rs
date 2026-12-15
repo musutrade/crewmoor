@@ -72,6 +72,12 @@ pub struct Config {
     /// Core project placement shared by the team; the role keeps its own tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_project: Option<crate::project::Project>,
+    /// Explicitly pass native session-only folder trust for `cwd` (Antigravity/Codex).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trust_cwd: bool,
+}
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
 }
 /// An existing TUI server that CrewMoor connects to but never owns or stops.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -166,12 +172,18 @@ impl Config {
         self.validate_host()?;
         self.validate_marker()?;
         self.validate_opencode()?;
+        self.validate_agent_options()
+    }
+    fn validate_agent_options(&self) -> Result<()> {
         if let Some(guard) = &self.tool_guard {
             guard.validate(self)?;
         }
         validate_args(&self.agent, &self.agent_args)?;
         if self.tool_guard.is_some() && self.agent == AgentKind::Codex {
             crate::tool_policy::codex::validate(&self.agent_args)?;
+        }
+        if self.trust_cwd {
+            validate_trust_cwd(&self.agent, &self.agent_args, &self.cwd)?;
         }
         initial_prompt(&self.agent, self.initial_prompt.as_deref())
     }
@@ -292,7 +304,29 @@ impl Config {
         if let Some(guard) = &self.tool_guard {
             guard.apply(&self.agent, &mut args);
         }
+        if self.trust_cwd {
+            self.push_trust_cwd(&mut args);
+        }
         args
+    }
+    fn push_trust_cwd(&self, args: &mut Vec<String>) {
+        let Some(cwd) = self.cwd.to_str() else {
+            return;
+        };
+        match self.agent {
+            AgentKind::Antigravity => {
+                let value = serde_json::json!({"trustedWorkspaces": [cwd]}).to_string();
+                args.extend(["--settings".into(), value]);
+            }
+            AgentKind::Codex => {
+                let key = serde_json::Value::String(cwd.into()).to_string();
+                args.extend([
+                    "-c".into(),
+                    format!("projects={{{key}={{trust_level=\"trusted\"}}}}"),
+                ]);
+            }
+            AgentKind::Claude | AgentKind::OpenCode => {}
+        }
     }
     pub(crate) fn interactive_args(&self) -> Vec<String> {
         let mut args = self.native_args();
@@ -356,17 +390,41 @@ fn antigravity_arg<'a>(arg: &str, values: &mut impl Iterator<Item = &'a String>)
     match arg {
         "--model" => model(values.next()),
         "--add-dir" => dir(values.next()),
+        "--settings" => settings(values.next()),
         "--sandbox" | "--dangerously-skip-permissions" => Ok(()),
-        "--mode" => match values.next().map(String::as_str) {
-            Some("accept-edits" | "auto" | "plan") => Ok(()),
-            _ => Err("Antigravity --mode requires accept-edits, auto or plan".into()),
-        },
-        "--effort" => match values.next().map(String::as_str) {
-            Some("low" | "medium" | "high" | "xhigh" | "max") => Ok(()),
-            _ => Err("Antigravity --effort requires low, medium, high, xhigh or max".into()),
-        },
+        "--mode" => antigravity_mode(values.next()),
+        "--effort" => antigravity_effort(values.next()),
         _ => unsupported(),
     }
+}
+fn antigravity_mode(value: Option<&String>) -> Result<()> {
+    match value.map(String::as_str) {
+        Some("accept-edits" | "auto" | "plan") => Ok(()),
+        _ => Err("Antigravity --mode requires accept-edits, auto or plan".into()),
+    }
+}
+fn antigravity_effort(value: Option<&String>) -> Result<()> {
+    match value.map(String::as_str) {
+        Some("low" | "medium" | "high" | "xhigh" | "max") => Ok(()),
+        _ => Err("Antigravity --effort requires low, medium, high, xhigh or max".into()),
+    }
+}
+pub(crate) fn validate_trust_cwd(
+    agent: &AgentKind,
+    args: &[String],
+    cwd: &std::path::Path,
+) -> Result<()> {
+    if !matches!(agent, AgentKind::Antigravity | AgentKind::Codex) {
+        return Err("trust_cwd is supported for antigravity and codex only".into());
+    }
+    if *agent == AgentKind::Antigravity && args.iter().any(|arg| arg == "--settings") {
+        return Err("trust_cwd conflicts with explicit Antigravity --settings".into());
+    }
+    let text = cwd.to_str().ok_or("trust_cwd requires a valid UTF-8 cwd")?;
+    if text.chars().any(char::is_control) {
+        return Err("trust_cwd forbids control characters in cwd".into());
+    }
+    Ok(())
 }
 fn codex_arg<'a>(arg: &str, values: &mut impl Iterator<Item = &'a String>) -> Result<()> {
     match arg {

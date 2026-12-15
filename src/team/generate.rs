@@ -62,6 +62,8 @@ struct RoleInput {
     opencode: Option<crate::opencode::Options>,
     #[serde(default)]
     label: Option<String>,
+    #[serde(default)]
+    trust_cwd: bool,
 }
 
 struct Discovered {
@@ -228,6 +230,9 @@ fn role(input: RoleInput) -> Result<Role> {
         return Err("role cwd is not an existing directory".into());
     }
     config::validate_args(&input.agent, &input.agent_args)?;
+    if input.trust_cwd {
+        config::validate_trust_cwd(&input.agent, &input.agent_args, &input.cwd)?;
+    }
     config::initial_prompt(&input.agent, input.initial_prompt.as_deref())?;
     let agent_executable = executable(
         input.agent_executable.as_deref(),
@@ -247,6 +252,7 @@ fn role(input: RoleInput) -> Result<Role> {
         tab_id: input.tab_id,
         opencode: input.opencode,
         label: input.label,
+        trust_cwd: input.trust_cwd,
     })
 }
 fn version(binary: &Path) -> Result<String> {
