@@ -447,3 +447,90 @@ fn bounded_claim_window_never_exceeds_remaining_budget_or_cap() {
     let expired = Bounded::new(Duration::ZERO);
     assert_eq!(expired.claim_window(), Duration::ZERO);
 }
+
+fn subagent_callback(registry: &Path, instance: &str, input: &Value) -> Value {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut process = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["feedback", "hook", "antigravity"])
+        .arg(registry)
+        .arg("--deliver")
+        .env(feedback::INSTANCE_ENV, instance)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    process
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(input).unwrap())
+        .unwrap();
+    let output = process.wait_with_output().unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn antigravity_subagent_pre_invocation_never_halts_or_claims_root_tickets() {
+    let fixture = Fixture::screen("idle");
+    // Root turn starts normally.
+    assert_eq!(fixture.claim(CONVERSATION, "root prompt"), json!({}));
+    // Subagent non-ticket PreInvocation via parentConversationId is ignored cleanly.
+    let subagent_by_parent = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "subagent-conv-1",
+        "parentConversationId": CONVERSATION,
+        "lastUserInput": "research issue 697"
+    });
+    assert_eq!(
+        subagent_callback(fixture.registry(), fixture.instance(), &subagent_by_parent),
+        json!({})
+    );
+    // Subagent non-ticket PreInvocation via rootConversationId != conversationId is also ignored.
+    let subagent_by_root = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "subagent-conv-2",
+        "rootConversationId": CONVERSATION,
+        "lastUserInput": "research issue 698"
+    });
+    assert_eq!(
+        subagent_callback(fixture.registry(), fixture.instance(), &subagent_by_root),
+        json!({})
+    );
+    // Neither subagent invocation halted the root role or overwrote agy-invocation.json.
+    feedback::require_unchanged(fixture.registry(), &fixture.binding.dispatcher.context).unwrap();
+    let queued = fixture
+        .send("subagent-safe-1", &Clock::new(30, 600_000))
+        .unwrap();
+    assert_eq!(queued.transport, "ticket-queued");
+    let ticket = fixture.last_ticket();
+    // Subagent must still never claim a root ticket.
+    let subagent_ticket = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "subagent-conv-1",
+        "parentConversationId": CONVERSATION,
+        "rootConversationId": CONVERSATION,
+        "lastUserInput": ticket
+    });
+    let refused = subagent_callback(fixture.registry(), fixture.instance(), &subagent_ticket);
+    terminated(&refused);
+    assert!(fixture.files(&ticket, "refused").exists());
+    // A genuine root conversation switch (no parentConversationId, root == conversationId) still halts.
+    let switched_root = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "new-root-conv",
+        "rootConversationId": "new-root-conv",
+        "lastUserInput": "after /new"
+    });
+    assert_eq!(
+        subagent_callback(fixture.registry(), fixture.instance(), &switched_root),
+        json!({})
+    );
+    assert!(
+        feedback::require_unchanged(fixture.registry(), &fixture.binding.dispatcher.context)
+            .is_err()
+    );
+}

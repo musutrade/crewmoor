@@ -1107,3 +1107,88 @@ fn the_hook_halt_is_reported_before_a_changed_container_session() {
     assert!(!error.contains("native session changed"), "{error}");
     assert!(!setup.socket.with_extension("submitted").exists());
 }
+
+#[test]
+fn start_with_stagger_paces_only_subsequent_antigravity_roles() {
+    let dir = common::directory();
+    let socket = dir.path().join("herdr.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let text = format!(
+        r#"team = "stagger"
+task = "issue-83"
+runtime = "tui"
+runtime_binary = "{FIXTURE}"
+runtime_version = "herdr 0.9.5"
+feedback_registry = "{base}/registry"
+evidence = "synthetic"
+dispatcher = "dispatcher"
+[host]
+socket = "{socket}"
+server_version = "0.9.4"
+[[roles]]
+role = "dispatcher"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+[[roles]]
+role = "dev"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+[[roles]]
+role = "audit"
+cwd = "{base}"
+agent = "codex"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+agent_args = ["--no-alt-screen"]
+[[roles]]
+role = "release"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+"#,
+        base = base.display(),
+        socket = socket.display(),
+    );
+    let team: team::Team = toml::from_str(&text).unwrap();
+    let events = std::cell::RefCell::new(Vec::new());
+    let mut fakes: Vec<_> = (0..4)
+        .map(|index| {
+            let mut fake = common::Fake::default();
+            fake.index = index;
+            fake
+        })
+        .collect();
+    let mut next = 0;
+    let gap = std::time::Duration::from_millis(2000);
+    team::start_with_stagger(
+        team,
+        &base.join("state"),
+        gap,
+        &mut |d| events.borrow_mut().push(format!("pause:{}", d.as_millis())),
+        &mut |_| unreachable!(),
+        &mut |config, root| {
+            events.borrow_mut().push(format!("launch:{}", config.role));
+            let fake = &mut fakes[next];
+            next += 1;
+            engine::launch(config, root, fake)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        *events.borrow(),
+        [
+            "launch:dispatcher",
+            "pause:2000",
+            "launch:dev",
+            "launch:audit",
+            "pause:2000",
+            "launch:release",
+        ]
+    );
+}

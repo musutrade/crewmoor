@@ -16,7 +16,12 @@ use std::{
     fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+/// Launch stagger between consecutive Antigravity roles in ms (`0` disables).
+pub const ANTIGRAVITY_START_STAGGER_ENV: &str = "CREWMOOR_ANTIGRAVITY_START_STAGGER_MS";
+const DEFAULT_ANTIGRAVITY_START_STAGGER_MS: u64 = 2_000;
 
 /// Team configuration; `runtime` is declared once and roles cannot override it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -290,12 +295,30 @@ pub fn start(
     layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
     launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
 ) -> Result<Value> {
+    start_with_stagger(team, state, Duration::ZERO, &mut |_| {}, layout, launch)
+}
+/// Start every role once, pacing consecutive Antigravity launches by `antigravity_gap`.
+pub fn start_with_stagger(
+    team: Team,
+    state: &Path,
+    antigravity_gap: Duration,
+    pause: &mut impl FnMut(Duration),
+    layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
+    launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
+) -> Result<Value> {
     team.validate()?;
     team.check_placement(layout)?;
     let dir = create(&team, state)?;
     let mut roles = Vec::new();
     let mut shared = Shared::default();
+    let mut antigravity_started = false;
     for role in team.ordered() {
+        stagger_antigravity(
+            &role.agent,
+            &mut antigravity_started,
+            antigravity_gap,
+            pause,
+        );
         roles.push(
             start_member(&team, role, &dir, &mut shared, launch).map_err(|e| {
                 format!(
@@ -307,6 +330,29 @@ pub fn start(
         );
     }
     Ok(json!({"team_dir":dir,"roles":roles}))
+}
+fn stagger_antigravity(
+    agent: &AgentKind,
+    started: &mut bool,
+    gap: Duration,
+    pause: &mut impl FnMut(Duration),
+) {
+    if *agent != AgentKind::Antigravity {
+        return;
+    }
+    if *started && !gap.is_zero() {
+        pause(gap);
+    }
+    *started = true;
+}
+fn antigravity_stagger() -> Duration {
+    parse_stagger(std::env::var(ANTIGRAVITY_START_STAGGER_ENV).ok().as_deref())
+}
+fn parse_stagger(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ANTIGRAVITY_START_STAGGER_MS);
+    Duration::from_millis(ms)
 }
 /// Start one role; the dispatcher's returned placement is shared with later roles.
 fn start_member(
@@ -582,13 +628,73 @@ pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>)
 fn start_native(config: &str, state: &str) -> Result<Value> {
     let team = read(Path::new(config))?;
     preflight(&team, &mut crate::native::version)?;
-    start(
+    start_with_stagger(
         team,
         Path::new(state),
+        antigravity_stagger(),
+        &mut std::thread::sleep,
         &mut crate::app::layout,
         &mut crate::engine::launch_native,
     )
 }
 fn stop_native(root: &Path) -> Result<Record> {
     crate::engine::operate("stop", root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_stagger_uses_default_valid_override_and_zero_disable() {
+        assert_eq!(
+            parse_stagger(None),
+            Duration::from_millis(DEFAULT_ANTIGRAVITY_START_STAGGER_MS)
+        );
+        assert_eq!(
+            parse_stagger(Some("not-a-number")),
+            Duration::from_millis(DEFAULT_ANTIGRAVITY_START_STAGGER_MS)
+        );
+        assert_eq!(parse_stagger(Some("0")), Duration::ZERO);
+        assert_eq!(parse_stagger(Some("750")), Duration::from_millis(750));
+        let _ = antigravity_stagger();
+    }
+
+    #[test]
+    fn stagger_pauses_only_before_later_antigravity_roles() {
+        let mut pauses = Vec::new();
+        let mut started = false;
+        let gap = Duration::from_millis(1500);
+        stagger_antigravity(&AgentKind::Codex, &mut started, gap, &mut |d| {
+            pauses.push(d)
+        });
+        stagger_antigravity(&AgentKind::Antigravity, &mut started, gap, &mut |d| {
+            pauses.push(d)
+        });
+        stagger_antigravity(&AgentKind::Claude, &mut started, gap, &mut |d| {
+            pauses.push(d)
+        });
+        stagger_antigravity(&AgentKind::Antigravity, &mut started, gap, &mut |d| {
+            pauses.push(d)
+        });
+        stagger_antigravity(&AgentKind::Antigravity, &mut started, gap, &mut |d| {
+            pauses.push(d)
+        });
+        assert_eq!(pauses, vec![gap, gap]);
+        let mut zero_pauses = Vec::new();
+        let mut zero_started = false;
+        stagger_antigravity(
+            &AgentKind::Antigravity,
+            &mut zero_started,
+            Duration::ZERO,
+            &mut |d| zero_pauses.push(d),
+        );
+        stagger_antigravity(
+            &AgentKind::Antigravity,
+            &mut zero_started,
+            Duration::ZERO,
+            &mut |d| zero_pauses.push(d),
+        );
+        assert!(zero_pauses.is_empty());
+    }
 }

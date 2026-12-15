@@ -542,3 +542,103 @@ fn stop_failure_error_accepts_only_documented_kinds_and_other_events_ignore_erro
     assert!(!disk.contains("PRIVATE_"));
     assert!(!view.to_string().contains("PRIVATE_"));
 }
+
+#[test]
+fn antigravity_subagent_hooks_never_enroll_or_halt_bound_root_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let mut config = registration(dir.path());
+    config.agent = AgentKind::Antigravity;
+    let context = feedback::register(dir.path(), config).unwrap();
+    // Subagent SessionStart before root enrollment is refused as subagent-enrollment.
+    let pre_sub_start = json!({
+        "conversationId": "agy-sub-0",
+        "parentConversationId": "agy-root-1",
+        "rootConversationId": "agy-root-1",
+        "cwd": cwd,
+        "hookEventName": "SessionStart"
+    });
+    assert!(
+        feedback::ingest(
+            dir.path(),
+            &context.instance,
+            &AgentKind::Antigravity,
+            &serde_json::to_vec(&pre_sub_start).unwrap()
+        )
+        .is_err()
+    );
+    // Root SessionStart enrolls normally (rootConversationId == conversationId is root, not subagent).
+    let root_start = json!({
+        "conversationId": "agy-root-1",
+        "rootConversationId": "agy-root-1",
+        "cwd": cwd,
+        "hookEventName": "SessionStart"
+    });
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Antigravity,
+        &serde_json::to_vec(&root_start).unwrap(),
+    )
+    .unwrap();
+    // Subagent SessionStart and Stop after root enrollment are refused without session-rejected halt.
+    let sub_start = json!({
+        "conversationId": "agy-sub-1",
+        "parentConversationId": "agy-root-1",
+        "cwd": cwd,
+        "hookEventName": "SessionStart"
+    });
+    assert!(
+        feedback::ingest(
+            dir.path(),
+            &context.instance,
+            &AgentKind::Antigravity,
+            &serde_json::to_vec(&sub_start).unwrap()
+        )
+        .is_err()
+    );
+    let sub_stop = json!({
+        "conversationId": "agy-sub-2",
+        "rootConversationId": "agy-root-1",
+        "cwd": cwd,
+        "hookEventName": "Stop",
+        "fullyIdle": true
+    });
+    assert!(
+        feedback::ingest(
+            dir.path(),
+            &context.instance,
+            &AgentKind::Antigravity,
+            &serde_json::to_vec(&sub_stop).unwrap()
+        )
+        .is_err()
+    );
+    feedback::require_unchanged(dir.path(), &context).unwrap();
+    let view = feedback::show(dir.path(), &context.instance).unwrap();
+    assert!(view["latest_session_rejection"].is_null());
+    assert_eq!(
+        view["latest_hook_rejection"]["native"]["reason"],
+        "subagent-event"
+    );
+    // Genuine root conversation change still records session-rejected and halts.
+    let changed_root = json!({
+        "conversationId": "agy-root-2",
+        "cwd": cwd,
+        "hookEventName": "SessionStart"
+    });
+    assert!(
+        feedback::ingest(
+            dir.path(),
+            &context.instance,
+            &AgentKind::Antigravity,
+            &serde_json::to_vec(&changed_root).unwrap()
+        )
+        .is_err()
+    );
+    assert!(feedback::require_unchanged(dir.path(), &context).is_err());
+    let view = feedback::show(dir.path(), &context.instance).unwrap();
+    assert_eq!(
+        view["latest_session_rejection"]["source"],
+        feedback::REJECTED
+    );
+}
