@@ -566,6 +566,8 @@ fn labels_and_workspace_ids_are_validated_before_any_write() {
     assert!(config.validate().is_err());
     config.workspace_label = None;
     config.roles[0].label = Some("x".into());
+    config.validate().unwrap();
+    config.roles[0].label = Some("--bad".into());
     assert!(config.validate().is_err());
     assert!(!setup.team_dir("bad").exists());
 }
