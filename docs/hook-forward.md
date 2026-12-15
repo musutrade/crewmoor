@@ -49,18 +49,17 @@ unknown; it may already have been delivered. It is `not-submitted` when the send
 before the prompt call. Free-form error text is only written to stderr, never to disk. This
 record is not a session fact: `require_unchanged` and the session association ignore it.
 
-**Time bound.** The generated Codex and Claude Hook entries specify a 2 s timeout.
-The callback's worker-forward deadline defaults to 8 s, configurable through
-`CREWMOOR_FORWARD_BUDGET_MS`. A call past that shared deadline is not started, and the
-forward is recorded as unconfirmed if the callback can finish. The outer/inner budget
-mismatch remains [#45](https://github.com/musutrade/crewmoor/issues/45) work; removing
-GitHub queries does not resolve it or guarantee time to record a failure and answer `{}`.
-The callback checks its context before reading stdin, and reads
-at most 1 MiB. On the core runtime the deadline sets the socket read and write timeouts, so
-a peer that keeps sending small chunks can extend one call beyond it.
-For an Antigravity dispatcher the forward waits up to 6 s after the ticket submission for
-the Hook claim, independent of the route checks before it. A dispatcher in a `working`
-turn yields `ticket-queued`, a successful forward; see
+**Time bound.** The generated Codex and Claude Hook entries (and Antigravity `Stop`)
+specify a 10 s timeout. The callback's worker-forward deadline defaults to 8 s,
+configurable through `CREWMOOR_FORWARD_BUDGET_MS`, leaving margin inside the 10 s outer
+Hook timeout to record `native-hook-unconfirmed`, revoke any unclaimed Antigravity
+ticket, and return a neutral response. A call past that shared deadline is not started.
+The callback checks its context before reading stdin, and reads at most 1 MiB. On the
+core runtime `exchange_within` enforces a single wall-clock deadline across write and
+chunked reads, so a slow-drip peer cannot extend one call beyond it.
+For an Antigravity dispatcher the forward waits up to 6 s after the ticket submission
+for the Hook claim, capped by the remaining shared forwarding deadline. A dispatcher in
+a `working` turn yields `ticket-queued`, a successful forward; see
 [Antigravity CLI](messages.md#antigravity-cli).
 
 **Halt path.** When a worker's session changes (e.g. `/clear`), the journal appends a

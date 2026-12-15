@@ -82,6 +82,8 @@ fn both_user_installers_preserve_herdr_orca_and_are_idempotent_and_target_scoped
             doc["hooks"]["SessionStart"][0],
             existing()["hooks"]["SessionStart"][0]
         );
+        assert_eq!(doc["hooks"]["Stop"][1]["hooks"][0]["timeout"], 10);
+        assert_eq!(doc["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"], 10);
         assert!(
             plan(home.path(), kind, "install", "repeat")
                 .status

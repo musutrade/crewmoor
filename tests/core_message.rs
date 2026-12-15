@@ -671,3 +671,58 @@ fn core_working_receiver_queues_behind_the_native_working_gate() {
         json!(receipt.envelope)
     );
 }
+
+#[test]
+fn core_exchange_enforces_single_wall_clock_deadline_against_slow_drip_and_eof() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("slow.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        // First connection: slow-drip 1 byte every 30ms without newline for ~600ms.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut req);
+        for _ in 0..20 {
+            if stream.write_all(b"{").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // Second connection: immediate EOF without newline.
+        if let Ok((stream, _)) = listener.accept() {
+            drop(stream);
+        }
+    });
+    assert!(
+        crewmoor::app::exchange_within(&socket, "server.status", json!({}), Duration::ZERO)
+            .is_err()
+    );
+    let started = Instant::now();
+    let err = crewmoor::app::exchange_within(
+        &socket,
+        "server.status",
+        json!({}),
+        Duration::from_millis(120),
+    )
+    .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "slow drip exceeded single wall deadline: {:?} ({err})",
+        started.elapsed()
+    );
+    assert!(
+        crewmoor::app::exchange_within(
+            &socket,
+            "server.status",
+            json!({}),
+            Duration::from_secs(1),
+        )
+        .is_err()
+    );
+    server.join().unwrap();
+}

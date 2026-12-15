@@ -787,6 +787,22 @@ fn all_agents_accept_the_same_initial_prompt_limits_and_keep_argument_whitelists
         )
         .is_err()
     );
+    for ok_args in [
+        &["-a", "on-request", "--sandbox", "danger-full-access"][..],
+        &["--ask-for-approval", "never", "-s", "workspace-write"],
+        &["-s", "read-only"],
+    ] {
+        assert!(config::validate_args(&AgentKind::Codex, &strings(ok_args)).is_ok());
+    }
+    for bad_args in [
+        &["-a"][..],
+        &["-a", "unknown"],
+        &["--ask-for-approval", "always"],
+        &["-s"],
+        &["--sandbox", "full"],
+    ] {
+        assert!(config::validate_args(&AgentKind::Codex, &strings(bad_args)).is_err());
+    }
 }
 
 #[test]

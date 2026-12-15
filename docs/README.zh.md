@@ -186,8 +186,7 @@ Stop Hook 已移除需求完成状态查询、下一项选择及交付。通过�
 讨论确定；本步没有替代触发机制或后台实现。
 
 业务 Agent 仍可显式使用 `issue assign/current/done/next`。Stop 只表示本轮停止，
-不代表业务完成。[#45](https://github.com/musutrade/crewmoor/issues/45) 剩余的
-worker 转发超时预算问题单独处理，本次移除不代表该问题已全部修复。
+不代表业务完成。
 
 ## 质量门禁
 

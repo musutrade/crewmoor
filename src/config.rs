@@ -356,7 +356,7 @@ fn antigravity_arg<'a>(arg: &str, values: &mut impl Iterator<Item = &'a String>)
     match arg {
         "--model" => model(values.next()),
         "--add-dir" => dir(values.next()),
-        "--sandbox" => Ok(()),
+        "--sandbox" | "--dangerously-skip-permissions" => Ok(()),
         "--mode" => match values.next().map(String::as_str) {
             Some("accept-edits" | "auto" | "plan") => Ok(()),
             _ => Err("Antigravity --mode requires accept-edits, auto or plan".into()),
@@ -373,7 +373,23 @@ fn codex_arg<'a>(arg: &str, values: &mut impl Iterator<Item = &'a String>) -> Re
         "--no-alt-screen" | "--no-daemon" => Ok(()),
         "--model" | "-m" => model(values.next()),
         "-c" | "--config" => settings(values.next()),
+        "-a" | "--ask-for-approval" => codex_approval(values.next()),
+        "-s" | "--sandbox" => codex_sandbox(values.next()),
         _ => unsupported(),
+    }
+}
+fn codex_approval(value: Option<&String>) -> Result<()> {
+    match value.map(String::as_str) {
+        Some("on-request" | "never") => Ok(()),
+        _ => Err("Codex -a/--ask-for-approval requires on-request or never".into()),
+    }
+}
+fn codex_sandbox(value: Option<&String>) -> Result<()> {
+    match value.map(String::as_str) {
+        Some("read-only" | "workspace-write" | "danger-full-access") => Ok(()),
+        _ => Err(
+            "Codex -s/--sandbox requires read-only, workspace-write or danger-full-access".into(),
+        ),
     }
 }
 fn claude_arg<'a>(arg: &str, values: &mut impl Iterator<Item = &'a String>) -> Result<()> {

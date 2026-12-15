@@ -243,9 +243,7 @@ a replacement is agreed in [#51](https://github.com/musutrade/crewmoor/issues/51
 No replacement trigger or background mechanism is implemented.
 
 Manual `issue assign/current/done/next` commands remain available to the business
-Agent. Stop is a turn notice, not business completion. The remaining worker-forward
-timeout budget work in [#45](https://github.com/musutrade/crewmoor/issues/45) is
-separate; this removal does not resolve that budget mismatch.
+Agent. Stop is a turn notice, not business completion.
 
 ## Quality gates
 

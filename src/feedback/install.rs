@@ -13,6 +13,8 @@ const MARKER: &str = ": crewmoor-feedback-v1; exec ";
 const LABEL: &str = "CrewMoor feedback (v1)";
 const ANTIGRAVITY_BLOCK: &str = "crewmoor-feedback-v1";
 const ANTIGRAVITY_EVENTS: [&str; 3] = ["SessionStart", "Stop", "PreInvocation"];
+/// Outer Hook timeout (seconds) for callbacks that may forward within the 8s internal budget.
+const FORWARD_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Plan {
@@ -50,7 +52,12 @@ pub fn handler(agent: &AgentKind, registry: &Path, binary: &Path) -> Value {
         agent.name(),
         quote(registry)
     );
-    let mut entry = json!({"type":"command","command":command,"timeout":2});
+    let timeout = if *agent == AgentKind::Antigravity {
+        2
+    } else {
+        FORWARD_TIMEOUT_SECS
+    };
+    let mut entry = json!({"type":"command","command":command,"timeout":timeout});
     if *agent != AgentKind::Antigravity {
         entry["statusMessage"] = json!(LABEL);
     }
@@ -134,7 +141,7 @@ fn antigravity_block(entry: &Value) -> Result<Value> {
         .ok_or("missing Antigravity hook command")?;
     let mut stop = entry.clone();
     stop["command"] = json!(format!("{command} --stop"));
-    stop["timeout"] = json!(10);
+    stop["timeout"] = json!(FORWARD_TIMEOUT_SECS);
     let mut delivery = entry.clone();
     delivery["command"] = json!(format!("{command} --deliver"));
     delivery["timeout"] = json!(6);
