@@ -184,9 +184,9 @@ atomically writes `instances/<instance>/agy-invocation.json`
 invocation belongs to the bound conversation and is newer than the latest
 `Stop` its Hook recorded for it. A terminated invocation runs no turn and
 writes nothing. Missing facts mean unknown, which revokes. After submission
-the sender waits for the claim in a window that starts at submission, so route
-checks never shorten it (10 s for `message send`, 6 s for the Stop Hook
-forward):
+the sender waits for the claim (up to 10 s for `message send`; up to 6 s for a Stop Hook
+forward, capped by the remaining shared forwarding deadline so revocation and failure notes
+still finish inside the 10 s outer Hook timeout):
 
 | Result | Meaning |
 | --- | --- |

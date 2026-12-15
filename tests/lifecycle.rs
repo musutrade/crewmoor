@@ -141,7 +141,11 @@ fn antigravity_config_alias_preserves_interactive_launch() {
     let agent: AgentKind = serde_json::from_value(json!("agy")).unwrap();
     assert_eq!(agent, AgentKind::Antigravity);
     assert_eq!(serde_json::to_value(&agent).unwrap(), "antigravity");
-    config::validate_args(&agent, &strings(&["--add-dir", "/tmp/other"])).unwrap();
+    config::validate_args(
+        &agent,
+        &strings(&["--add-dir", "/tmp/other", "--dangerously-skip-permissions"]),
+    )
+    .unwrap();
     for args in [
         &["--print", "text"][..],
         &["--prompt-interactive", "text"],

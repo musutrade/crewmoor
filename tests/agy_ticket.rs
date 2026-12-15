@@ -340,9 +340,11 @@ fn stop_hook_forward_accepts_a_queued_ticket() {
     let output = fixture.claim(CONVERSATION, &ticket);
     let envelope = &envelopes(&output)[0];
     assert_eq!(envelope["feedback_view"]["fact"]["record"]["event"], "Stop");
-    // The production Stop window is fixed after submission, even with the budget spent.
+    // The Stop claim wait is capped at 6 s and never outruns the remaining forwarding budget.
+    let generous = Bounded::new(Duration::from_secs(8));
+    assert_eq!(generous.claim_window(), Duration::from_secs(6));
     let spent = Bounded::new(Duration::ZERO);
-    assert_eq!(spent.claim_window(), Duration::from_secs(6));
+    assert_eq!(spent.claim_window(), Duration::ZERO);
 }
 
 #[test]
@@ -433,4 +435,15 @@ fn native_pre_invocation_newer_than_stop_queues_and_a_later_stop_revokes() {
     assert_eq!(envelopes(&output), [queued.envelope]);
     let next = fixture.send("native-3", &Clock::new(30, 600_000)).unwrap();
     assert_eq!(next.transport, "ticket-queued");
+}
+
+#[test]
+fn bounded_claim_window_never_exceeds_remaining_budget_or_cap() {
+    let short = Bounded::new(Duration::from_millis(200));
+    assert!(short.claim_window() <= Duration::from_millis(200));
+    assert!(!short.claim_window().is_zero());
+    let long = Bounded::new(Duration::from_secs(12));
+    assert_eq!(long.claim_window(), Duration::from_secs(6));
+    let expired = Bounded::new(Duration::ZERO);
+    assert_eq!(expired.claim_window(), Duration::ZERO);
 }

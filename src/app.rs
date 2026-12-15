@@ -3,11 +3,11 @@ use crate::{Result, config::Runtime, native::strings, process, record::Record};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     os::unix::fs::PermissionsExt,
     os::unix::net::UnixStream,
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -136,16 +136,44 @@ pub fn exchange_within(
     params: Value,
     limit: Duration,
 ) -> Result<Value> {
+    let deadline = Instant::now() + limit;
+    let first = remaining_budget(deadline)?;
     let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(limit))?;
-    stream.set_write_timeout(Some(limit))?;
+    stream.set_write_timeout(Some(first))?;
     let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
     stream.write_all(format!("{request}\n").as_bytes())?;
-    let mut line = String::new();
-    BufReader::new(stream)
-        .take(1_048_576)
-        .read_line(&mut line)?;
-    decode(serde_json::from_str(&line)?)
+    let line = read_line_until(&mut stream, deadline)?;
+    decode(serde_json::from_slice(&line)?)
+}
+fn remaining_budget(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "core RPC deadline exceeded").into())
+}
+fn read_line_until(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while line.len() < 1_048_576 {
+        stream.set_read_timeout(Some(remaining_budget(deadline)?))?;
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        let take = read.min(1_048_576 - line.len());
+        if append_chunk(&mut line, &chunk[..take]) {
+            break;
+        }
+    }
+    Ok(line)
+}
+fn append_chunk(line: &mut Vec<u8>, bytes: &[u8]) -> bool {
+    if let Some(end) = bytes.iter().position(|&byte| byte == b'\n') {
+        line.extend_from_slice(&bytes[..=end]);
+        return true;
+    }
+    line.extend_from_slice(bytes);
+    false
 }
 pub fn decode(reply: Value) -> Result<Value> {
     if reply["jsonrpc"] != "2.0" || reply["id"] != 1 {
@@ -178,7 +206,18 @@ pub const CHILD_MARKERS: &[&str] = &[
     "HERDR_TAB_ID",
     "HERDR_WORKSPACE_ID",
     "HERDR_ENV",
+    "OSC7577_TOKEN",
     crate::feedback::INSTANCE_ENV,
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_LS_VERSION",
+    "ANTIGRAVITY_PROJECT_ID",
+    "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+    "ANTIGRAVITY_SOURCE_METADATA",
+    "ANTIGRAVITY_TRAJECTORY_ID",
     "CODEX_THREAD_ID",
     "CODEX_SESSION_ID",
     "CODEX_TOOL_CALL_ID",

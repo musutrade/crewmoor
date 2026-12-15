@@ -120,6 +120,10 @@ fn read_only_receipt_probe_reports_only_whitelisted_marker_names() {
 #[test]
 fn app_direct_exec_strips_inherited_metadata_preserves_native_scope_and_execs_exact_agent_argv() {
     use crewmoor::{app, config::AgentKind, feedback::INSTANCE_ENV, native::strings};
+    assert!(app::CHILD_MARKERS.contains(&"OSC7577_TOKEN"));
+    assert!(app::CHILD_MARKERS.contains(&"ANTIGRAVITY_CONVERSATION_ID"));
+    assert!(!app::CHILD_MARKERS.contains(&"ANTIGRAVITY_CLI_CONFIG_DIR"));
+    assert!(!app::CHILD_MARKERS.contains(&"ANTIGRAVITY_APP_DATA_DIR"));
     for agent in [AgentKind::Claude, AgentKind::Codex] {
         for instance in [None, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")] {
             let (dir, mut config, _) = common::setup(Runtime::Core);

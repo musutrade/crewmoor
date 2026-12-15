@@ -35,7 +35,7 @@ CARGO_TARGET_DIR="$PWD/target" cargo +stable run --locked --manifest-path tools/
 
 Every invocation uses its own absolute target directory, inherited by all Cargo/LLVM children. Root `Cargo.toml` is a business crate, not N/A. Fmt, zero-suppression policy, Clippy `-D warnings`, actual tests/LLVM coverage and per-function CRAP ≤10 all remain required. No shared target is cleaned.
 
-Choose an example from `examples/` and pin the installed versions. The 2026-11-05 #59 inspection found TUI 0.9.5, hc 0.1.17, Codex 0.166.0, Claude 2.1.318 and OpenCode 2.2.5. Codex/Claude accept `--model`; only Codex accepts `-m`, `--no-alt-screen` and `--no-daemon`. OpenCode uses [native session model options](opencode.md#configuration), not a root `--model` flag. These installed CLI facts do not establish an arbitrary running server's version; check the selected endpoint separately.
+Choose an example from `examples/` and pin the installed versions. The 2026-11-05 #59 inspection found TUI 0.9.5, hc 0.1.17, Codex 0.166.0, Claude 2.1.318 and OpenCode 2.2.5. Codex/Claude accept `--model`; only Codex accepts `-m`, `--no-alt-screen`, `--no-daemon`, `-a`/`--ask-for-approval` (`on-request`, `never`) and `-s`/`--sandbox` (`read-only`, `workspace-write`, `danger-full-access`). OpenCode uses [native session model options](opencode.md#configuration), not a root `--model` flag. These installed CLI facts do not establish an arbitrary running server's version; check the selected endpoint separately.
 
 ```text
 crewmoor launch /absolute/config.toml /tmp/fresh-state
@@ -58,7 +58,8 @@ To place it in Herdr App, also set `app_target` as shown in the
 `crewmoor inspect` and `crewmoor stop`.
 
 Set `agent_version` to the exact output of `agy --version`. CrewMoor accepts
-`--model`, `--effort`, `--mode`, `--add-dir`, and `--sandbox`. An optional
+`--model`, `--effort`, `--mode`, `--add-dir`, `--sandbox`, and
+`--dangerously-skip-permissions`. An optional
 `initial_prompt` uses `agy --prompt-interactive` once and leaves the session open.
 CLI contracts were checked with Antigravity `1.5.22`, Herdr `0.9.5`, and hc `0.1.17`.
 [Google CLI reference](https://antigravity.google/docs/cli/reference),
