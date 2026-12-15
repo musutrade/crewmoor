@@ -61,6 +61,9 @@ pub struct Role {
     /// TUI tab/pane label; defaults to `<role> · <agent>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Explicitly pass native session-only folder trust for `cwd` (Antigravity/Codex).
+    #[serde(default, skip_serializing_if = "crate::config::is_false")]
+    pub trust_cwd: bool,
 }
 /// Placement the dispatcher's launch returns for the later roles of the same team.
 #[derive(Default)]
@@ -103,6 +106,9 @@ impl Team {
             message::validate_constraint(role.message_constraint.as_deref())?;
             if let Some(policy) = &role.tool_policy {
                 policy.validate_role(&role.agent, &role.agent_args, &role.cwd)?;
+            }
+            if role.trust_cwd {
+                crate::config::validate_trust_cwd(&role.agent, &role.agent_args, &role.cwd)?;
             }
         }
         crate::config::name(&self.dispatcher)
@@ -220,6 +226,7 @@ impl Team {
             label: role.label.clone(),
             team_workspace: shared.workspace.clone(),
             team_project: shared.project.clone(),
+            trust_cwd: role.trust_cwd,
         })
     }
     /// After the dispatcher starts: its new TUI workspace, or its auto-placed core

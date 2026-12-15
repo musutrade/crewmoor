@@ -774,3 +774,29 @@ fn invalid_cli_template_and_unknown_fields_do_not_print_partial_toml() {
     f.input["invented_field"] = json!(true);
     failed(&f.run(&[]));
 }
+#[test]
+fn generation_preserves_trust_cwd_and_rejects_unsupported_agents() {
+    let mut f = Fixture::new();
+    let server = f.core("0.1.17", "actual-core", layout());
+    f.input["roles"][0]["agent"] = json!("antigravity");
+    f.input["roles"][0]["trust_cwd"] = json!(true);
+    f.input["roles"][1]["trust_cwd"] = json!(true);
+    let out = f.run(&[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+    let generated: crewmoor::team::Team =
+        toml::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    assert!(generated.roles[0].trust_cwd);
+    assert!(generated.roles[1].trust_cwd);
+
+    let mut bad = Fixture::new();
+    let server = bad.core("0.1.17", "actual-core", layout());
+    bad.input["roles"][0]["agent"] = json!("claude");
+    bad.input["roles"][0]["trust_cwd"] = json!(true);
+    failed(&bad.run(&[]));
+    server.join().unwrap();
+}

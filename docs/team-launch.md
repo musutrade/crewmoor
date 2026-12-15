@@ -192,6 +192,8 @@ agent = "codex"
 agent_executable = "/home/gem/.local/bin/codex"
 agent_version = "codex-cli 0.166.0"
 agent_args = ["--no-alt-screen"]
+# Optional session-only folder trust for new worktree cwds (Antigravity/Codex only; default false).
+# trust_cwd = true
 initial_prompt = "You are the worker. Wait for a team message before acting."
 # Optional receiving-role constraint in each envelope; <=16384 UTF-8 bytes.
 # Newlines are allowed; omit or use blank text to disable. Persisted, so no secrets.

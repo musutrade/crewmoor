@@ -40,6 +40,7 @@ pub fn config(base: &Path, runtime: Runtime) -> Config {
         label: None,
         team_workspace: None,
         team_project: None,
+        trust_cwd: false,
     }
 }
 #[derive(Default)]

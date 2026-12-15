@@ -143,7 +143,13 @@ fn antigravity_config_alias_preserves_interactive_launch() {
     assert_eq!(serde_json::to_value(&agent).unwrap(), "antigravity");
     config::validate_args(
         &agent,
-        &strings(&["--add-dir", "/tmp/other", "--dangerously-skip-permissions"]),
+        &strings(&[
+            "--add-dir",
+            "/tmp/other",
+            "--dangerously-skip-permissions",
+            "--settings",
+            "{\"trustedWorkspaces\":[\"/tmp/other\"]}",
+        ]),
     )
     .unwrap();
     for args in [
@@ -153,8 +159,65 @@ fn antigravity_config_alias_preserves_interactive_launch() {
         &["--conversation", "old"],
         &["--mode", "unknown"],
         &["--effort", "unknown"],
+        &["--settings"],
     ] {
         assert!(config::validate_args(&agent, &strings(args)).is_err());
+    }
+}
+
+#[test]
+fn trust_cwd_emits_session_only_native_flags_for_antigravity_and_codex_only() {
+    let (dir, mut agy_cfg, _) = common::setup(Runtime::Core);
+    agy_cfg.agent = AgentKind::Antigravity;
+    agy_cfg.trust_cwd = true;
+    agy_cfg.initial_prompt = Some("start".into());
+    agy_cfg.validate().unwrap();
+    let expected_json = json!({"trustedWorkspaces": [dir.path()]}).to_string();
+    let agy_args = agy_cfg.argv();
+    assert_eq!(
+        &agy_args[1..],
+        strings(&[
+            "--settings",
+            &expected_json,
+            "--prompt-interactive",
+            "start",
+        ])
+    );
+
+    // Explicit Antigravity --settings conflicts with trust_cwd.
+    agy_cfg.agent_args = strings(&["--settings", "{}"]);
+    assert!(agy_cfg.validate().is_err());
+    agy_cfg.agent_args.clear();
+
+    // Control characters in cwd are rejected when trust_cwd is enabled.
+    let bad_cwd = dir.path().join("bad\ndir");
+    std::fs::create_dir(&bad_cwd).unwrap();
+    agy_cfg.cwd = bad_cwd;
+    assert!(agy_cfg.validate().is_err());
+
+    let (dir2, mut codex_cfg, _) = common::setup(Runtime::Core);
+    codex_cfg.agent = AgentKind::Codex;
+    codex_cfg.agent_args = strings(&["--no-alt-screen"]);
+    codex_cfg.trust_cwd = true;
+    codex_cfg.validate().unwrap();
+    let quoted = serde_json::Value::String(dir2.path().to_str().unwrap().into()).to_string();
+    let codex_args = codex_cfg.native_args();
+    assert_eq!(
+        codex_args,
+        strings(&[
+            "--no-alt-screen",
+            "-c",
+            &format!("projects={{{quoted}={{trust_level=\"trusted\"}}}}"),
+        ])
+    );
+
+    // Unsupported agents reject trust_cwd cleanly.
+    for unsupported in [AgentKind::Claude, AgentKind::OpenCode] {
+        let (_dir, mut cfg, _) = common::setup(Runtime::Tui);
+        cfg.agent = unsupported;
+        cfg.trust_cwd = true;
+        assert!(cfg.validate().is_err());
+        assert!(cfg.native_args().is_empty());
     }
 }
 #[test]

@@ -58,8 +58,12 @@ To place it in Herdr App, also set `app_target` as shown in the
 `crewmoor inspect` and `crewmoor stop`.
 
 Set `agent_version` to the exact output of `agy --version`. CrewMoor accepts
-`--model`, `--effort`, `--mode`, `--add-dir`, `--sandbox`, and
-`--dangerously-skip-permissions`. An optional
+`--model`, `--effort`, `--mode`, `--add-dir`, `--sandbox`, `--settings`, and
+`--dangerously-skip-permissions`. Setting `trust_cwd = true` on an Antigravity or
+Codex role explicitly passes session-only folder trust for that role's `cwd`
+(`--settings '{"trustedWorkspaces":["<cwd>"]}'` for Antigravity;
+`-c 'projects={"<cwd>"={trust_level="trusted"}}'` for Codex) without editing global
+user configuration. An optional
 `initial_prompt` uses `agy --prompt-interactive` once and leaves the session open.
 CLI contracts were checked with Antigravity `1.5.22`, Herdr `0.9.5`, and hc `0.1.17`.
 [Google CLI reference](https://antigravity.google/docs/cli/reference),
