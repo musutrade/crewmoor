@@ -75,6 +75,10 @@ pub struct Config {
     /// Explicitly pass native session-only folder trust for `cwd` (Antigravity/Codex).
     #[serde(default, skip_serializing_if = "is_false")]
     pub trust_cwd: bool,
+    /// Omit Antigravity `--prompt-interactive` from launch argv so `team start` can submit
+    /// `initial_prompt` once after startup settles.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub defer_initial_prompt: bool,
 }
 pub(crate) fn is_false(value: &bool) -> bool {
     !*value
@@ -335,6 +339,9 @@ impl Config {
         let mut args = self.native_args();
         if let Some(prompt) = &self.initial_prompt {
             if self.agent == AgentKind::Antigravity {
+                if self.defer_initial_prompt {
+                    return args;
+                }
                 args.push("--prompt-interactive".into());
             }
             args.push(prompt.clone());

@@ -63,8 +63,13 @@ Set `agent_version` to the exact output of `agy --version`. CrewMoor accepts
 Codex role explicitly passes session-only folder trust for that role's `cwd`
 (`--settings '{"trustedWorkspaces":["<cwd>"]}'` for Antigravity;
 `-c 'projects={"<cwd>"={trust_level="trusted"}}'` for Codex) without editing global
-user configuration. An optional
-`initial_prompt` uses `agy --prompt-interactive` once and leaves the session open.
+user configuration. An optional `initial_prompt` uses `agy --prompt-interactive` on single-role
+`launch` (or when `CREWMOOR_ANTIGRAVITY_PROMPT_DELAY_MS=0` in `team start`);
+by default `team start` omits `--prompt-interactive` from launch argv
+(`defer_initial_prompt: true`) and submits `initial_prompt` once after the
+configured settle delay (`CREWMOOR_ANTIGRAVITY_PROMPT_DELAY_MS`, default
+`10000` ms) so `agy` does not race cold experiment refresh and skip
+`SessionStart`.
 CLI contracts were checked with Antigravity `1.5.22`, Herdr `0.9.5`, and hc `0.1.17`.
 [Google CLI reference](https://antigravity.google/docs/cli/reference),
 [Herdr automation](https://herdr.dev/tui/docs/agent-automation/).
