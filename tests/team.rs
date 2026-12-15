@@ -1192,3 +1192,223 @@ agent_version = "fixture 1"
         ]
     );
 }
+
+#[test]
+fn start_with_pacing_defers_antigravity_initial_prompt_and_delivers_once() {
+    let dir = common::directory();
+    let socket = dir.path().join("herdr.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let text = format!(
+        r#"team = "deferred"
+task = "issue-87"
+runtime = "tui"
+runtime_binary = "{FIXTURE}"
+runtime_version = "herdr 0.9.5"
+feedback_registry = "{base}/registry"
+evidence = "synthetic"
+dispatcher = "dispatcher"
+[host]
+socket = "{socket}"
+server_version = "0.9.4"
+[[roles]]
+role = "dispatcher"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+initial_prompt = "init-dispatcher"
+[[roles]]
+role = "dev"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+initial_prompt = "init-dev"
+[[roles]]
+role = "audit"
+cwd = "{base}"
+agent = "codex"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+agent_args = ["--no-alt-screen"]
+initial_prompt = "init-audit"
+[[roles]]
+role = "release"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+initial_prompt = "init-release"
+"#,
+        base = base.display(),
+        socket = socket.display(),
+    );
+    let team: team::Team = toml::from_str(&text).unwrap();
+    let events = std::cell::RefCell::new(Vec::new());
+    let now_base = std::time::Instant::now();
+    let elapsed_ms = std::cell::Cell::new(0u64);
+    let mut fakes: Vec<_> = (0..4)
+        .map(|index| {
+            let mut fake = common::Fake::default();
+            fake.index = index;
+            fake
+        })
+        .collect();
+    let mut next = 0;
+    let mut clock = team::Clock {
+        now: || now_base + std::time::Duration::from_millis(elapsed_ms.get()),
+        pause: |d: std::time::Duration| {
+            let ms = d.as_millis() as u64;
+            elapsed_ms.set(elapsed_ms.get() + ms);
+            events.borrow_mut().push(format!("pause:{ms}"));
+        },
+    };
+    let result = team::start_with_pacing(
+        team,
+        &base.join("state"),
+        team::AntigravityPacing {
+            start_stagger: std::time::Duration::from_millis(2000),
+            prompt_delay: std::time::Duration::from_millis(10_000),
+        },
+        &mut clock,
+        &mut |_| unreachable!(),
+        &mut |config, root| {
+            events.borrow_mut().push(format!(
+                "launch:{}:defer={}",
+                config.role, config.defer_initial_prompt
+            ));
+            let fake = &mut fakes[next];
+            next += 1;
+            engine::launch(config, root, fake)
+        },
+        &mut |record, prompt| {
+            events
+                .borrow_mut()
+                .push(format!("send:{}:{prompt}", record.config.role));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        *events.borrow(),
+        [
+            "launch:dispatcher:defer=true",
+            "pause:2000",
+            "launch:dev:defer=true",
+            "launch:audit:defer=false",
+            "pause:2000",
+            "launch:release:defer=true",
+            "pause:6000",
+            "send:dispatcher:init-dispatcher",
+            "pause:2000",
+            "send:dev:init-dev",
+            "pause:2000",
+            "send:release:init-release",
+        ]
+    );
+    // Antigravity roles omitted --prompt-interactive from launch argv; Codex kept its prompt.
+    for idx in [0usize, 1, 3] {
+        let calls = fakes[idx].calls.borrow();
+        let start_call = calls
+            .iter()
+            .find(|c| c.starts_with(&["agent".into(), "start".into()]))
+            .unwrap();
+        assert!(
+            !start_call.iter().any(|a| a == "--prompt-interactive"),
+            "{start_call:?}"
+        );
+    }
+    let audit_calls = fakes[2].calls.borrow();
+    let audit_start = audit_calls
+        .iter()
+        .find(|c| c.starts_with(&["agent".into(), "start".into()]))
+        .unwrap();
+    assert_eq!(audit_start.last().map(String::as_str), Some("init-audit"));
+
+    let roles = result["roles"].as_array().unwrap();
+    assert_eq!(roles[0]["initial_prompt_delivery"], "deferred-accepted");
+    assert_eq!(roles[1]["initial_prompt_delivery"], "deferred-accepted");
+    assert!(roles[2].get("initial_prompt_delivery").is_none());
+    assert_eq!(roles[3]["initial_prompt_delivery"], "deferred-accepted");
+}
+
+#[test]
+fn start_with_pacing_surfaces_deferred_delivery_error_without_retry() {
+    let dir = common::directory();
+    let socket = dir.path().join("herdr.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let text = format!(
+        r#"team = "defer-fail"
+task = "issue-87"
+runtime = "tui"
+runtime_binary = "{FIXTURE}"
+runtime_version = "herdr 0.9.5"
+feedback_registry = "{base}/registry"
+evidence = "synthetic"
+dispatcher = "dispatcher"
+[host]
+socket = "{socket}"
+server_version = "0.9.4"
+[[roles]]
+role = "dispatcher"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+initial_prompt = "init-dispatcher"
+[[roles]]
+role = "dev"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+initial_prompt = "init-dev"
+"#,
+        base = base.display(),
+        socket = socket.display(),
+    );
+    let team: team::Team = toml::from_str(&text).unwrap();
+    let now_base = std::time::Instant::now();
+    let sends = std::cell::Cell::new(0usize);
+    let mut fakes: Vec<_> = (0..2)
+        .map(|index| {
+            let mut fake = common::Fake::default();
+            fake.index = index;
+            fake
+        })
+        .collect();
+    let mut next = 0;
+    let mut clock = team::Clock {
+        now: || now_base + std::time::Duration::from_secs(20),
+        pause: |_: std::time::Duration| {},
+    };
+    let err = team::start_with_pacing(
+        team,
+        &base.join("state"),
+        team::AntigravityPacing {
+            start_stagger: std::time::Duration::ZERO,
+            prompt_delay: std::time::Duration::from_millis(10_000),
+        },
+        &mut clock,
+        &mut |_| unreachable!(),
+        &mut |config, root| {
+            let fake = &mut fakes[next];
+            next += 1;
+            engine::launch(config, root, fake)
+        },
+        &mut |_, _| {
+            sends.set(sends.get() + 1);
+            Err("simulated send failure".into())
+        },
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("role dispatcher deferred initial_prompt delivery failed"),
+        "{msg}"
+    );
+    assert!(msg.contains("simulated send failure"), "{msg}");
+    assert_eq!(sends.get(), 1);
+}

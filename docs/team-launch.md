@@ -320,6 +320,16 @@ uses the native interactive `claude "query"` entry, without `-p`/`--print`.
 OpenCode creates and fixes main session A first, then passes `--prompt` to the
 actual interactive child attached to A. Its outer TUI launch selector carries
 no copy of the prompt. Browsing session B afterward never changes the binding.
+For Antigravity in `team start`, `CREWMOOR_ANTIGRAVITY_PROMPT_DELAY_MS`
+(default `10000` ms; `0` restores argv `--prompt-interactive`) defers
+`initial_prompt` out of startup argv (`defer_initial_prompt: true` in
+`record.json`) so `agy` can finish cold login and experiment refresh before
+creating its first conversation; after all roles launch (with
+`CREWMOOR_ANTIGRAVITY_START_STAGGER_MS`, default `2000` ms between consecutive
+Antigravity roles), CrewMoor waits each role's remaining settle window, checks
+the launched terminal/pane identity, submits `initial_prompt` once via native
+`terminal.send` (core) or `agent prompt` (TUI), and records
+`"initial_prompt_delivery": "deferred-accepted"` without auto-retry.
 
 | Agent / runtime | Shortest startup path and returned identity |
 |---|---|

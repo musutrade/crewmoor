@@ -2,6 +2,7 @@
 //! message binding (#9). One team directory per start; never reused or overwritten.
 mod constraint;
 mod generate;
+mod prompt;
 mod tabs;
 use crate::{
     Result,
@@ -11,19 +12,32 @@ use crate::{
     record::Record,
 };
 pub use constraint::update_constraint;
+pub use prompt::ANTIGRAVITY_PROMPT_DELAY_ENV;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub use tabs::rename_tabs;
 
 /// Launch stagger between consecutive Antigravity roles in ms (`0` disables).
 pub const ANTIGRAVITY_START_STAGGER_ENV: &str = "CREWMOOR_ANTIGRAVITY_START_STAGGER_MS";
 const DEFAULT_ANTIGRAVITY_START_STAGGER_MS: u64 = 2_000;
+
+/// Timing controls for Antigravity launches in `team start`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AntigravityPacing {
+    pub start_stagger: Duration,
+    pub prompt_delay: Duration,
+}
+/// Clock and pause hooks for `start_with_pacing` so tests run with zero wall-clock sleep.
+pub struct Clock<N, P> {
+    pub now: N,
+    pub pause: P,
+}
 
 /// Team configuration; `runtime` is declared once and roles cannot override it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -233,6 +247,7 @@ impl Team {
             team_workspace: shared.workspace.clone(),
             team_project: shared.project.clone(),
             trust_cwd: role.trust_cwd,
+            defer_initial_prompt: false,
         })
     }
     /// After the dispatcher starts: its new TUI workspace, or its auto-placed core
@@ -307,29 +322,85 @@ pub fn start_with_stagger(
     layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
     launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
 ) -> Result<Value> {
+    let mut clock = Clock {
+        now: Instant::now,
+        pause,
+    };
+    start_with_pacing(
+        team,
+        state,
+        AntigravityPacing {
+            start_stagger: antigravity_gap,
+            prompt_delay: Duration::ZERO,
+        },
+        &mut clock,
+        layout,
+        launch,
+        &mut |_, _| Ok(()),
+    )
+}
+/// Start every role once with Antigravity launch stagger and optional deferred `initial_prompt`.
+pub fn start_with_pacing<N, P>(
+    team: Team,
+    state: &Path,
+    pacing: AntigravityPacing,
+    clock: &mut Clock<N, P>,
+    layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
+    launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
+    send_prompt: &mut impl FnMut(&Record, &str) -> Result<()>,
+) -> Result<Value>
+where
+    N: FnMut() -> Instant,
+    P: FnMut(Duration),
+{
     team.validate()?;
     team.check_placement(layout)?;
     let dir = create(&team, state)?;
     let mut roles = Vec::new();
+    let mut deferred = Vec::new();
     let mut shared = Shared::default();
     let mut antigravity_started = false;
     for role in team.ordered() {
         stagger_antigravity(
             &role.agent,
             &mut antigravity_started,
-            antigravity_gap,
-            pause,
+            pacing.start_stagger,
+            &mut clock.pause,
         );
-        roles.push(
-            start_member(&team, role, &dir, &mut shared, launch).map_err(|e| {
+        let defer = prompt::should_defer(
+            &role.agent,
+            role.initial_prompt.as_deref(),
+            pacing.prompt_delay,
+        );
+        let (summary, record) = start_member(&team, role, &dir, &mut shared, defer, launch)
+            .map_err(|e| {
                 format!(
                     "team {} role {} start failed: {e}",
                     dir.display(),
                     role.role
                 )
-            })?,
-        );
+            })?;
+        let index = roles.len();
+        roles.push(summary);
+        if let (true, Some(text)) = (defer, role.initial_prompt.as_ref()) {
+            deferred.push(prompt::Deferred {
+                index,
+                role: role.role.clone(),
+                record,
+                prompt: text.clone(),
+                launched_at: (clock.now)(),
+            });
+        }
     }
+    prompt::deliver_all(
+        &dir,
+        deferred,
+        &mut roles,
+        pacing.prompt_delay,
+        &mut clock.now,
+        &mut clock.pause,
+        send_prompt,
+    )?;
     Ok(json!({"team_dir":dir,"roles":roles}))
 }
 fn stagger_antigravity(
@@ -361,17 +432,17 @@ fn start_member(
     role: &Role,
     dir: &Path,
     shared: &mut Shared,
+    defer_initial_prompt: bool,
     launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
-) -> Result<Value> {
-    let record = start_role(team, role, dir, shared, launch)?;
+) -> Result<(Value, Record)> {
+    let record = start_role(team, role, dir, shared, defer_initial_prompt, launch)?;
     if role.role == team.dispatcher {
         *shared = team.shared(&record)?;
     }
-    Ok(
-        json!({"role":role.role,"feedback_instance":record.config.feedback_instance,
+    let summary = json!({"role":role.role,"feedback_instance":record.config.feedback_instance,
         "handle":record.handle,"accepted":record.accepted,
-        "process_verified":record.process_verified,"phase":record.phase}),
-    )
+        "process_verified":record.process_verified,"phase":record.phase});
+    Ok((summary, record))
 }
 fn create(team: &Team, state: &Path) -> Result<PathBuf> {
     team.validate()?;
@@ -389,6 +460,7 @@ fn start_role(
     role: &Role,
     dir: &Path,
     shared: &Shared,
+    defer_initial_prompt: bool,
     launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
 ) -> Result<Record> {
     let root = role_dir(dir, &role.role);
@@ -399,6 +471,7 @@ fn start_role(
         &serde_json::to_vec_pretty(&context)?,
     )?;
     let mut config = team.launch_config(role, dir, Some(&context.instance), shared)?;
+    config.defer_initial_prompt = defer_initial_prompt;
     if let Some(policy) = &role.tool_policy {
         config.tool_guard = Some(crate::tool_policy::prepare(
             &config, policy, &root, &context,
@@ -635,13 +708,21 @@ pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>)
 fn start_native(config: &str, state: &str) -> Result<Value> {
     let team = read(Path::new(config))?;
     preflight(&team, &mut crate::native::version)?;
-    start_with_stagger(
+    let mut clock = Clock {
+        now: Instant::now,
+        pause: std::thread::sleep,
+    };
+    start_with_pacing(
         team,
         Path::new(state),
-        antigravity_stagger(),
-        &mut std::thread::sleep,
+        AntigravityPacing {
+            start_stagger: antigravity_stagger(),
+            prompt_delay: prompt::delay(),
+        },
+        &mut clock,
         &mut crate::app::layout,
         &mut crate::engine::launch_native,
+        &mut prompt::deliver_native,
     )
 }
 fn stop_native(root: &Path) -> Result<Record> {
