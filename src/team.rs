@@ -2,6 +2,7 @@
 //! message binding (#9). One team directory per start; never reused or overwritten.
 mod constraint;
 mod generate;
+mod tabs;
 use crate::{
     Result,
     config::{AgentKind, Config, Host, Runtime},
@@ -18,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+pub use tabs::rename_tabs;
 
 /// Launch stagger between consecutive Antigravity roles in ms (`0` disables).
 pub const ANTIGRAVITY_START_STAGGER_ENV: &str = "CREWMOOR_ANTIGRAVITY_START_STAGGER_MS";
@@ -63,7 +65,7 @@ pub struct Role {
     pub tab_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode: Option<crate::opencode::Options>,
-    /// TUI tab/pane label; defaults to `<role> · <agent>`.
+    /// Role tab label (`<role> · <agent>` by default) for TUI tabs/panes and core App tabs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// Explicitly pass native session-only folder trust for `cwd` (Antigravity/Codex).
@@ -118,14 +120,13 @@ impl Team {
         }
         crate::config::name(&self.dispatcher)
     }
-    /// Per-role tabs place core terminals in the existing App only; labels are TUI tabs.
+    /// Per-role tabs place core terminals in the existing App only; workspace_label is TUI-only.
     fn validate_tabs(&self) -> Result<()> {
         if self.runtime != Runtime::Core && self.roles.iter().any(|r| r.tab_id.is_some()) {
             return Err("role tab_id needs runtime=core".into());
         }
-        let labeled = self.roles.iter().any(|r| r.label.is_some());
-        if self.runtime != Runtime::Tui && (labeled || self.workspace_label.is_some()) {
-            return Err("workspace_label and role label need runtime=tui".into());
+        if self.runtime != Runtime::Tui && self.workspace_label.is_some() {
+            return Err("workspace_label needs runtime=tui".into());
         }
         let labels = self.roles.iter().filter_map(|r| r.label.as_ref());
         for label in labels.chain(&self.workspace_label) {
@@ -561,7 +562,7 @@ fn revoke_role_tickets(dir: &Path, role: &str) -> Result<()> {
     }
     Ok(())
 }
-const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | bind TEAM_DIR WORKER | stop TEAM_DIR | constraint TEAM_DIR ROLE TEXT_FILE";
+const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | bind TEAM_DIR WORKER | stop TEAM_DIR | constraint TEAM_DIR ROLE TEXT_FILE | rename-tabs TEAM_DIR";
 pub fn cli(args: &[String]) -> Result<()> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     if cmd == "generate" {
@@ -572,6 +573,7 @@ pub fn cli(args: &[String]) -> Result<()> {
         "bind" => bind_cli(rest),
         "stop" => stop_cli(rest),
         "constraint" => constraint::cli(rest),
+        "rename-tabs" => tabs::cli(rest),
         _ => Err(USAGE.into()),
     }?;
     let encoded = serde_json::to_string_pretty(&value)?;
@@ -588,7 +590,12 @@ fn bind_cli(args: &[String]) -> Result<Value> {
     let [dir, worker] = args else {
         return Err(USAGE.into());
     };
-    bind(Path::new(dir), worker, &message::Native)
+    let dir = Path::new(dir);
+    let result = bind(dir, worker, &message::Native)?;
+    if let Ok(team) = load(dir) {
+        tabs::best_effort_for_roles(dir, &[&team.dispatcher, worker]);
+    }
+    Ok(result)
 }
 fn stop_cli(args: &[String]) -> Result<Value> {
     let [dir] = args else {

@@ -218,8 +218,11 @@ impl Config {
     }
     /// Labels and shared placement belong to one runtime; a role joins one workspace only.
     fn validate_placement(&self) -> Result<()> {
+        if let Some(value) = &self.label {
+            label(value)?;
+        }
         let mut tui = false;
-        for value in [&self.workspace_label, &self.label, &self.team_workspace]
+        for value in [&self.workspace_label, &self.team_workspace]
             .into_iter()
             .flatten()
         {
