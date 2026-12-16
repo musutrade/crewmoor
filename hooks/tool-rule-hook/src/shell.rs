@@ -1,7 +1,7 @@
 use super::{Scanner, bounded_source};
 use crate::Result;
 use std::{fs::File, io::Read, path::Path};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 impl Scanner<'_> {
     pub(super) fn shell(&mut self, source: &str) -> Result<()> {
@@ -9,9 +9,8 @@ impl Scanner<'_> {
         if self.depth >= 16 {
             return Err("tool policy wrapper nesting exceeds 16".into());
         }
-        let mut parser = Parser::new();
-        parser.set_language(&tree_sitter_bash::LANGUAGE.into())?;
-        let tree = parser
+        let tree = self
+            .parser
             .parse(source, None)
             .ok_or("shell parsing did not complete")?;
         if tree.root_node().has_error() {
@@ -22,15 +21,23 @@ impl Scanner<'_> {
         self.depth -= 1;
         result
     }
-    fn walk(&mut self, root: Node<'_>, source: &str) -> Result<()> {
-        let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
-            if node.kind() == "command" {
-                self.command(node, source)?;
-            }
-            let mut cursor = node.walk();
-            let children: Vec<_> = node.named_children(&mut cursor).collect();
-            pending.extend(children.into_iter().rev());
+    fn walk(&mut self, node: Node<'_>, source: &str) -> Result<()> {
+        if node.kind() == "subshell" {
+            let saved = (self.cwd.clone(), self.cwd_known);
+            let result = self.walk_children(node, source);
+            self.cwd = saved.0;
+            self.cwd_known = saved.1;
+            return result;
+        }
+        if node.kind() == "command" {
+            self.command(node, source)?;
+        }
+        self.walk_children(node, source)
+    }
+    fn walk_children(&mut self, node: Node<'_>, source: &str) -> Result<()> {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.walk(child, source)?;
         }
         Ok(())
     }
@@ -40,8 +47,12 @@ impl Scanner<'_> {
             .child_by_field_name("name")
             .ok_or("shell command has no name")?;
         argv.push(self.word(name, source)?);
+        let redirect_start = redirected_start(node);
         let mut cursor = node.walk();
         for argument in node.children_by_field_name("argument", &mut cursor) {
+            if argument.kind() == "number" && redirect_start == Some(argument.end_byte()) {
+                continue;
+            }
             argv.push(self.word(argument, source)?);
         }
         let stdin = if needs_stdin(&argv) {
@@ -68,7 +79,7 @@ fn needs_stdin(mut argv: &[String]) -> bool {
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or("");
-        if matches!(name, "env" | "command" | "exec" | "nohup") {
+        if super::is_wrapper(name) {
             let Some(next) = super::wrapper_args(name, &argv[1..]) else {
                 return false;
             };
@@ -140,8 +151,8 @@ fn stdin_source(node: Node<'_>, source: &str, cwd: Option<&Path>) -> Result<Opti
         .unwrap_or(node);
     let mut cursor = scope.walk();
     let mut content = None;
-    for redirect in scope.children_by_field_name("redirect", &mut cursor) {
-        if let Some(value) = redirect_source(redirect, source, cwd)? {
+    for child in scope.named_children(&mut cursor) {
+        if let Some(value) = redirect_source(child, source, cwd)? {
             if content.is_some() {
                 return Err("multiple stdin redirects are unsupported".into());
             }
@@ -172,9 +183,19 @@ fn redirect_source(node: Node<'_>, source: &str, cwd: Option<&Path>) -> Result<O
         _ => Ok(None),
     }
 }
+fn redirected_start(node: Node<'_>) -> Option<usize> {
+    let parent = node
+        .parent()
+        .filter(|p| p.kind() == "redirected_statement")?;
+    let mut cursor = parent.walk();
+    parent
+        .children_by_field_name("redirect", &mut cursor)
+        .map(|child| child.start_byte())
+        .next()
+}
 fn file_stdin(node: Node<'_>, source: &str, cwd: Option<&Path>) -> Result<Option<String>> {
     let text = node.utf8_text(source.as_bytes())?.trim_start();
-    if !text.starts_with('<') {
+    if !is_stdin_redirect(node, source, text) {
         return Ok(None);
     }
     let destination = node
@@ -182,6 +203,24 @@ fn file_stdin(node: Node<'_>, source: &str, cwd: Option<&Path>) -> Result<Option
         .ok_or("stdin file missing")?;
     let path = literal(destination, source)?.ok_or("dynamic stdin file unavailable")?;
     Ok(Some(read_source(&source_path(cwd, &path)?)?))
+}
+fn is_stdin_redirect(node: Node<'_>, source: &str, text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('<').or_else(|| text.strip_prefix("0<")) else {
+        return false;
+    };
+    !rest.starts_with('&') && is_stdin_fd(node, source, text)
+}
+fn is_stdin_fd(node: Node<'_>, source: &str, text: &str) -> bool {
+    if text.starts_with("0<") {
+        return true;
+    }
+    let prefix = &source.as_bytes()[..node.start_byte()];
+    let digits = prefix
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    digits == 0 || &prefix[prefix.len() - digits..] == b"0"
 }
 pub(super) fn source_path(cwd: Option<&Path>, path: &str) -> Result<std::path::PathBuf> {
     let path = Path::new(path);

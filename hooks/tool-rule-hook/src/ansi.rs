@@ -8,21 +8,32 @@ pub(super) fn decode(source: &str) -> Result<String> {
         .and_then(|s| s.strip_suffix('\''))
         .ok_or("invalid ANSI-C quoted word")?;
     let mut chars = source.chars().peekable();
-    let mut value = String::new();
+    let mut bytes = Vec::new();
     while let Some(character) = chars.next() {
-        let character = if character == '\\' {
-            escape(&mut chars)?
+        if character == '\\' {
+            escape(&mut chars, &mut bytes)?;
         } else {
-            character
-        };
-        if character == '\0' {
-            return Err("ANSI-C NUL truncation is unsupported".into());
+            push_char(&mut bytes, character)?;
         }
-        value.push(character);
     }
-    Ok(value)
+    String::from_utf8(bytes).map_err(|_| "non-UTF8 ANSI-C byte escape is unsupported".into())
 }
-fn escape(chars: &mut Peekable<Chars<'_>>) -> Result<char> {
+fn push_char(bytes: &mut Vec<u8>, character: char) -> Result<()> {
+    if character == '\0' {
+        return Err("ANSI-C NUL truncation is unsupported".into());
+    }
+    let mut buf = [0u8; 4];
+    bytes.extend_from_slice(character.encode_utf8(&mut buf).as_bytes());
+    Ok(())
+}
+fn push_byte(bytes: &mut Vec<u8>, byte: u8) -> Result<()> {
+    if byte == 0 {
+        return Err("ANSI-C NUL truncation is unsupported".into());
+    }
+    bytes.push(byte);
+    Ok(())
+}
+fn escape(chars: &mut Peekable<Chars<'_>>, bytes: &mut Vec<u8>) -> Result<()> {
     let escape = chars.next().ok_or("incomplete ANSI-C escape")?;
     const SIMPLE: [(char, char); 13] = [
         ('a', '\u{7}'),
@@ -40,12 +51,12 @@ fn escape(chars: &mut Peekable<Chars<'_>>) -> Result<char> {
         ('?', '?'),
     ];
     if let Some((_, value)) = SIMPLE.iter().find(|(key, _)| *key == escape) {
-        return Ok(*value);
+        return push_char(bytes, *value);
     }
     if escape == 'c' {
-        return control(chars);
+        return push_char(bytes, control(chars)?);
     }
-    numeric(escape, chars)
+    numeric(escape, chars, bytes)
 }
 fn control(chars: &mut Peekable<Chars<'_>>) -> Result<char> {
     let character = chars.next().ok_or("ANSI-C control escape is incomplete")?;
@@ -59,7 +70,7 @@ fn control(chars: &mut Peekable<Chars<'_>>) -> Result<char> {
     };
     Ok(char::from(byte))
 }
-fn numeric(escape: char, chars: &mut Peekable<Chars<'_>>) -> Result<char> {
+fn numeric(escape: char, chars: &mut Peekable<Chars<'_>>, bytes: &mut Vec<u8>) -> Result<()> {
     let (radix, width, initial, unicode) = match escape {
         '0'..='7' => (8, 3, escape.to_digit(8), false),
         'x' => (16, 2, None, false),
@@ -70,13 +81,11 @@ fn numeric(escape: char, chars: &mut Peekable<Chars<'_>>) -> Result<char> {
     let value =
         digits(chars, radix, width, initial).ok_or("ANSI-C numeric escape has no digits")?;
     if unicode {
-        return char::from_u32(value).ok_or_else(|| "invalid ANSI-C Unicode escape".into());
+        let character =
+            char::from_u32(value).ok_or_else(|| "invalid ANSI-C Unicode escape".to_owned())?;
+        return push_char(bytes, character);
     }
-    let byte = (value & 255) as u8;
-    if !byte.is_ascii() {
-        return Err("non-UTF8 ANSI-C byte escape is unsupported".into());
-    }
-    Ok(char::from(byte))
+    push_byte(bytes, (value & 255) as u8)
 }
 fn digits(
     chars: &mut Peekable<Chars<'_>>,

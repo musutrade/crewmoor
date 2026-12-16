@@ -159,7 +159,7 @@ fn unreadable_invalid_missing_and_dynamic_inputs_have_explicit_boundaries() {
     for command in [
         "python -c 'import subprocess; subprocess.run(command)'",
         "python -m indirect",
-        "env -S 'cargo test'",
+        "env --unknown-flag 'cargo test'",
         "bash indirect.sh",
         "$DYNAMIC command",
     ] {
@@ -184,4 +184,74 @@ fn unreadable_invalid_missing_and_dynamic_inputs_have_explicit_boundaries() {
             .entry
             .is_some()
     );
+}
+
+#[test]
+fn shell_clusters_stdin_cargo_aliases_wrappers_python_aliases_and_subshell_cd() {
+    for command in [
+        "bash -cl 'cargo test'",
+        "bash -euc 'cargo test'",
+        "bash -o pipefail -c 'cargo test'",
+        "bash <<'EOF'\ncargo test\nEOF",
+        "bash <<< 'cargo test'",
+        "cargo -vv test",
+        "cargo -qq t",
+        "cargo -C sub test",
+        "eval 'cargo test'",
+        "timeout 60 cargo test",
+        "timeout -s KILL 30 cargo test",
+        "nice -n 10 cargo test",
+        "nice -10 cargo test",
+        "stdbuf -oL cargo test",
+        "stdbuf -o L cargo test",
+        "setsid -w cargo test",
+        "env -S 'cargo test'",
+        "env --split-string='cargo test'",
+        "env -uFOO --unset=BAR -C /tmp cargo test",
+        "python3 -c 'from subprocess import run; run([\"cargo\", \"test\"])'",
+        "python3 -c 'import subprocess as sp; sp.run([\"cargo\", \"test\"])'",
+    ] {
+        assert_eq!(
+            scan(command).entry.as_deref(),
+            Some("full Cargo tests"),
+            "expected deny for: {command}"
+        );
+    }
+    // Multi-byte UTF-8 ANSI-C escape should decode cleanly without checker failure.
+    assert!(scan(r"printf $'\xc3\xa9'").entry.is_none());
+    // Subshell `cd` must not poison parent cwd for subsequent commands.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ok.py"), "print('safe')").unwrap();
+    let sub = tool_policy::inspect(
+        &policy(),
+        dir.path(),
+        "(cd /tmp && echo hi) && python3 ok.py",
+    )
+    .unwrap();
+    assert!(sub.entry.is_none());
+    // < and 0< file redirects into bash should be scanned; non-stdin fd fails closed.
+    fs::write(dir.path().join("run.sh"), "cargo test\n").unwrap();
+    for cmd in ["bash < run.sh", "bash 0< run.sh"] {
+        assert_eq!(
+            tool_policy::inspect(&policy(), dir.path(), cmd)
+                .unwrap()
+                .entry
+                .as_deref(),
+            Some("full Cargo tests"),
+            "{cmd}"
+        );
+    }
+    assert!(tool_policy::inspect(&policy(), dir.path(), "bash 3< run.sh").is_err());
+    // --lib / --doc / --examples rejected in cargo test allow entries.
+    for extra in ["--lib", "--doc", "--examples"] {
+        let mut p = policy();
+        p.allow = vec![vec![
+            "cargo".into(),
+            "test".into(),
+            "--test".into(),
+            "message".into(),
+            extra.into(),
+        ]];
+        assert!(p.validate().is_err(), "{extra}");
+    }
 }

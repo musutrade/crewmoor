@@ -49,7 +49,7 @@ fn cli_three(mode: &str, first: &Path, second: &str) -> Result<()> {
     match mode {
         "bridge-session" => emit_session(first, second),
         "rules-update" => update_rules(first, Path::new(second)),
-        _ => Err("unknown tool-rule-hook command".into()),
+        _ => Err(USAGE.into()),
     }
 }
 fn cli_path(mode: &str, path: &Path) -> Result<()> {
@@ -58,7 +58,7 @@ fn cli_path(mode: &str, path: &Path) -> Result<()> {
         "export-opencode" => export(path),
         "export-plugin" => crate::assets::export(path),
         "export-marketplace" => crate::assets::marketplace(path),
-        _ => Err("unknown tool-rule-hook command".into()),
+        _ => Err(USAGE.into()),
     }
 }
 fn update_rules(destination: &Path, source: &Path) -> Result<()> {
@@ -226,7 +226,9 @@ fn evaluate(bridge: bool, compatibility: bool) -> Decision {
 fn check(bridge: bool, compatibility: bool) -> Result<(Policy, Scan, String)> {
     let value = input()?;
     let (policy, value, context) = setup(value, bridge, compatibility)?;
-    policy.validate()?;
+    if compatibility {
+        policy.validate()?;
+    }
     let (command, cwd) = command(&value, bridge, &policy.base_dir)?;
     let scan = match command {
         Some(command) => bounded(policy.clone(), cwd, command)?,
@@ -309,21 +311,26 @@ pub fn execute(mut command: Command, input: &Value, timeout: u64) -> Result<Valu
     let mut stdin = child.stdin.take().ok_or("checker stdin missing")?;
     let mut stdout = child.stdout.take().ok_or("checker stdout missing")?;
     let text = input.to_string();
-    let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = stdin.write_all(text.as_bytes());
     });
-    std::thread::spawn(move || {
-        let mut result = String::new();
-        let read = stdout.by_ref().take(1_048_577).read_to_string(&mut result);
-        let _ = sender.send(read.map(|_| result));
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = stdout.by_ref().take(1_048_577).read_to_end(&mut bytes);
+        read.map(|_| bytes)
     });
     let budget = Duration::from_millis(timeout.clamp(1, 5_000));
     let start = Instant::now();
     wait(&mut child, start, budget)?;
-    let output = receiver.recv_timeout(budget.saturating_sub(start.elapsed()))??;
-    crate::bounded_source(&output)?;
-    Ok(serde_json::from_str(&output)?)
+    let bytes = reader
+        .join()
+        .map_err(|_| "checker stdout reader panicked")??;
+    parse_output(&bytes)
+}
+fn parse_output(bytes: &[u8]) -> Result<Value> {
+    let output = std::str::from_utf8(bytes)?;
+    crate::bounded_source(output)?;
+    Ok(serde_json::from_str(output)?)
 }
 fn wait(child: &mut std::process::Child, start: Instant, budget: Duration) -> Result<()> {
     loop {
