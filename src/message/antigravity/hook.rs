@@ -1,5 +1,5 @@
 use super::{
-    INPUT_LIMIT, now_ms,
+    INPUT_LIMIT, clear_terminated_batch, note_terminated_batch, now_ms, same_terminated_batch,
     ticket::{
         CLAIMED, PENDING, PROMPT_PREFIX, Pending, REFUSED, TICKET_DIRECTORY, TOKEN_LENGTH, Ticket,
         private,
@@ -23,6 +23,7 @@ struct PreInvocation {
     last_user_input: Option<String>,
     parent_conversation_id: Option<String>,
     root_conversation_id: Option<String>,
+    invocation_num: Option<u64>,
 }
 impl PreInvocation {
     fn is_subagent(&self) -> bool {
@@ -65,7 +66,7 @@ fn handle_hook(
         return reply(output, &json!({}));
     };
     // A pure ticket batch never reaches the model as text.
-    let tickets = open_batch(registry, tokens);
+    let tickets = open_batch(registry, &tokens);
     let refused = tickets
         .iter()
         .any(|(_, pending)| !pending.matches(&context.instance, &input.conversation_id))
@@ -81,17 +82,53 @@ fn handle_hook(
         .into_iter()
         .filter(|(ticket, _)| ticket.finish(CLAIMED))
         .collect();
-    // A terminated invocation runs no turn, so only an injection is a turn start.
-    if !claimed.is_empty() {
-        turn_starts(registry, context, &input.conversation_id);
+    if claimed.is_empty() {
+        return handle_unavailable(registry, context, &input, &tokens, output);
     }
+    // A terminated invocation runs no turn, so only an injection is a turn start.
+    clear_terminated_batch(registry, &context.instance);
+    turn_starts(registry, context, &input.conversation_id);
     inject(output, &claimed)
+}
+
+fn handle_unavailable(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    tokens: &[String],
+    output: &mut impl Write,
+) -> Result<()> {
+    if allow_stale_batch(registry, context, input, tokens) {
+        turn_starts(registry, context, &input.conversation_id);
+        return reply(output, &json!({}));
+    }
+    if !input.is_subagent() {
+        note_terminated_batch(registry, &context.instance, &input.conversation_id, tokens);
+    }
+    reject(
+        output,
+        "CrewMoor task unavailable. The delivery can no longer be claimed.",
+    )
+}
+
+fn allow_stale_batch(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    tokens: &[String],
+) -> bool {
+    if input.is_subagent() {
+        return false;
+    }
+    input.invocation_num.is_some_and(|n| n > 0)
+        || same_terminated_batch(registry, &context.instance, &input.conversation_id, tokens)
 }
 
 fn observe_root_invocation(registry: &Path, context: &feedback::Context, input: &PreInvocation) {
     if input.is_subagent() {
         return;
     }
+    clear_terminated_batch(registry, &context.instance);
     if let Err(error) =
         feedback::note_antigravity_invocation(registry, context, &input.conversation_id)
     {
@@ -100,18 +137,18 @@ fn observe_root_invocation(registry: &Path, context: &feedback::Context, input: 
     turn_starts(registry, context, &input.conversation_id);
 }
 
-fn open_batch(registry: &Path, tokens: Vec<String>) -> Vec<(Ticket, Pending)> {
+fn open_batch(registry: &Path, tokens: &[String]) -> Vec<(Ticket, Pending)> {
     let directory = registry.join(TICKET_DIRECTORY);
     if private(&directory).is_err() {
         return Vec::new();
     }
     let now = now_ms().unwrap_or(u64::MAX);
     tokens
-        .into_iter()
+        .iter()
         .filter_map(|token| {
             let ticket = Ticket {
                 directory: directory.clone(),
-                token,
+                token: token.clone(),
             };
             let pending = ticket.read().ok()?;
             live(ticket, pending, now)
@@ -162,12 +199,6 @@ fn invocation(bytes: &[u8]) -> Option<PreInvocation> {
 }
 
 fn inject(output: &mut impl Write, claimed: &[(Ticket, Pending)]) -> Result<()> {
-    if claimed.is_empty() {
-        return reject(
-            output,
-            "CrewMoor task unavailable. The delivery can no longer be claimed.",
-        );
-    }
     let steps: Vec<Value> = claimed
         .iter()
         .map(|(_, pending)| json!({"userMessage":pending.envelope}))

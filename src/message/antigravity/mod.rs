@@ -21,6 +21,8 @@ pub use ticket::{TICKET_DIRECTORY, revoke_instance};
 const INPUT_LIMIT: u64 = 1_048_576;
 /// Written by the native PreInvocation Hook when a model turn starts.
 const INVOCATION_FILE: &str = "agy-invocation.json";
+/// Written by the native PreInvocation Hook when an unavailable ticket batch terminates a turn.
+const TERMINATED_FILE: &str = "agy-terminated.json";
 
 /// Honest result of one Antigravity submission.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +47,14 @@ impl Outcome {
 struct Invocation {
     conversation_id: String,
     received_ms: u64,
+}
+
+/// Last unavailable ticket batch terminated by this instance's PreInvocation Hook.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminatedBatch {
+    conversation_id: String,
+    tokens: Vec<String>,
 }
 
 pub(super) fn send(
@@ -170,6 +180,53 @@ fn note_invocation(registry: &Path, instance: &str, conversation: &str) -> Resul
 pub(super) fn turn_starts(registry: &Path, context: &feedback::Context, conversation: &str) {
     if let Err(error) = note_invocation(registry, &context.instance, conversation) {
         eprintln!("CrewMoor could not record the Antigravity turn start: {error}");
+    }
+}
+
+fn last_terminated(registry: &Path, instance: &str) -> Result<TerminatedBatch> {
+    let path = feedback::model::instance_dir(registry, instance)?.join(TERMINATED_FILE);
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+pub(super) fn same_terminated_batch(
+    registry: &Path,
+    instance: &str,
+    conversation: &str,
+    tokens: &[String],
+) -> bool {
+    last_terminated(registry, instance)
+        .is_ok_and(|saved| saved.conversation_id == conversation && saved.tokens == tokens)
+}
+
+fn write_terminated(
+    registry: &Path,
+    instance: &str,
+    conversation: &str,
+    tokens: &[String],
+) -> Result<()> {
+    let root = feedback::model::instance_dir(registry, instance)?;
+    let mut file = tempfile::NamedTempFile::new_in(&root)?;
+    let batch = TerminatedBatch {
+        conversation_id: conversation.into(),
+        tokens: tokens.to_vec(),
+    };
+    serde_json::to_writer(&mut file, &batch)?;
+    file.persist(root.join(TERMINATED_FILE))?;
+    Ok(())
+}
+
+pub(super) fn note_terminated_batch(
+    registry: &Path,
+    instance: &str,
+    conversation: &str,
+    tokens: &[String],
+) {
+    let _ = write_terminated(registry, instance, conversation, tokens);
+}
+
+pub(super) fn clear_terminated_batch(registry: &Path, instance: &str) {
+    if let Ok(root) = feedback::model::instance_dir(registry, instance) {
+        let _ = fs::remove_file(root.join(TERMINATED_FILE));
     }
 }
 
