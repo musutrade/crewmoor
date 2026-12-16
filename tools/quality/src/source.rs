@@ -76,8 +76,20 @@ impl<'ast> Visit<'ast> for Complexity {
             self.unsupported = true;
         }
     }
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if local
+            .init
+            .as_ref()
+            .is_some_and(|init| init.diverge.is_some())
+        {
+            self.decisions += 1;
+        }
+        visit::visit_local(self, local);
+    }
     // Nested named functions have their own independent score.
     fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+    fn visit_impl_item_fn(&mut self, _: &'ast syn::ImplItemFn) {}
+    fn visit_trait_item_fn(&mut self, _: &'ast syn::TraitItemFn) {}
 }
 fn operators(tokens: proc_macro2::TokenStream) -> String {
     tokens

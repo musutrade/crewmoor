@@ -3,6 +3,7 @@ name = "crewmoor"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "crewmoor"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -13,11 +14,8 @@ uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json"] }
 
-[dev-dependencies]
-libc = "=0.2.191"
-
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "=0.2.191"
+libc = "0.2"
 
 [[bin]]
 name = "transport-fixture"

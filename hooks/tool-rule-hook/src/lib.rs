@@ -287,23 +287,20 @@ impl Scanner<'_> {
         self.wrapped(&argv, stdin)
     }
     fn wrapped(&mut self, argv: &[String], stdin: Option<&str>) -> Result<()> {
-        let Some(program) = argv.first().map(String::as_str) else {
-            return Ok(());
-        };
-        match program {
-            "npm" => {
+        match argv.first().map(String::as_str) {
+            Some("npm") => {
                 self.scan.unresolved = true;
                 Ok(())
             }
-            "cd" => {
+            Some("cd") => {
                 self.cwd_known = false;
                 self.scan.unresolved = true;
                 Ok(())
             }
-            "eval" => self.eval_wrapper(&argv[1..]),
-            p if is_wrapper(p) => self.wrapper(p, &argv[1..], stdin),
-            "sh" | "bash" | "dash" | "zsh" => self.shell_wrapper(&argv[1..], stdin),
-            name if normalize::python(name) => self.python_entry(&argv[1..], stdin),
+            Some("eval") => self.eval_wrapper(&argv[1..]),
+            Some(p) if is_wrapper(p) => self.wrapper(p, &argv[1..], stdin),
+            Some("sh" | "bash" | "dash" | "zsh") => self.shell_wrapper(&argv[1..], stdin),
+            Some(name) if normalize::python(name) => self.python_entry(&argv[1..], stdin),
             _ => Ok(()),
         }
     }

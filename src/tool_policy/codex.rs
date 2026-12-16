@@ -54,9 +54,17 @@ fn inspect(
         return Ok(());
     };
     features(key, &document, enabled)?;
-    let Some(hooks) = document.get("hooks") else {
-        return Ok(());
-    };
+    if let Some(hooks) = document.get("hooks") {
+        inspect_hooks(key, hooks, index, declaration)?;
+    }
+    Ok(())
+}
+fn inspect_hooks(
+    key: &str,
+    hooks: &Value,
+    index: usize,
+    declaration: &mut Declaration,
+) -> Result<()> {
     if key == "hooks" {
         return Err("role hook cannot merge hooks parent table overrides".into());
     }

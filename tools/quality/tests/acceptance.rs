@@ -51,6 +51,18 @@ fn complexity_models() {
     assert_eq!(rows[0].cc, 5);
     let rows = source::analyze("fn f() { fn g() { if true {} } }", false).unwrap();
     assert_eq!((rows[0].cc, rows[1].cc), (1, 2));
+    let rows = source::analyze(
+        "fn f(x: Option<u8>) -> u8 { let Some(v) = x else { return 0; }; v }",
+        false,
+    )
+    .unwrap();
+    assert_eq!(rows[0].cc, 2);
+    let rows = source::analyze(
+        "fn f() { struct S; impl S { fn m(x: bool) { if x {} } } trait T { fn t(x: bool) { if x {} } } }",
+        false,
+    )
+    .unwrap();
+    assert_eq!((rows[0].cc, rows[1].cc, rows[2].cc), (1, 2, 2));
     assert!(source::analyze("fn f() { custom!(); }", false).unwrap()[0].unsupported);
     assert!(
         source::analyze("fn f() { assert!(if x {true} else {false}); }", false).unwrap()[0]
@@ -90,6 +102,8 @@ fn configuration_negatives() {
     ] {
         assert!(config::workflow(text).is_err());
     }
+    assert!(config::workflow("group: quality-${{ github.head_ref || github.ref }}").is_ok());
+    assert!(config::workflow("unclosed ${{ github.ref || true").is_err());
 }
 #[test]
 fn coverage_validation() {
@@ -104,6 +118,29 @@ fn coverage_validation() {
     let functions = source::analyze("fn f() {}", false).unwrap();
     assert_eq!(coverage::check_file(&path, &functions, &report).unwrap(), 1);
     assert!(coverage::fraction(&Default::default(), &functions[0]).is_err());
+    // Multi-line uncovered segment sweeps across intermediate lines; nested fn lines are excluded.
+    let multi = temp.path().join("multi.rs");
+    let code = "fn outer(x: bool) {\n    if x {\n        let _a = 1;\n        let _b = 2;\n    }\n    fn inner() {\n        let _c = 3;\n    }\n    inner();\n}\n";
+    fs::write(&multi, code).unwrap();
+    let segs = serde_json::json!({"type":"llvm.coverage.json.export","data":[{"files":[{"filename":multi,"segments":[
+        [1,1,1,true,true,false],
+        [2,10,0,true,true,false],
+        [5,6,1,true,false,false],
+        [6,5,1,true,true,false],
+        [8,6,0,false,false,false],
+        [9,5,1,true,true,false],
+        [10,2,0,false,false,false]
+    ]}]}]});
+    let report = coverage::parse(&segs.to_string()).unwrap();
+    let fns = source::analyze(code, false).unwrap();
+    let outer_cov = coverage::fraction_excluding(
+        report.get(&multi.canonicalize().unwrap()).unwrap(),
+        &fns[0],
+        &[(fns[1].start, fns[1].end)],
+    )
+    .unwrap();
+    // Lines 1,2,5,9,10 covered; lines 3,4 uncovered; lines 6..=8 excluded (inner) -> 5/7.
+    assert!((outer_cov - 5.0 / 7.0).abs() < 1e-6, "got {outer_cov}");
 }
 #[test]
 fn orchestration_propagates_failure() {

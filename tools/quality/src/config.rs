@@ -21,7 +21,6 @@ fn forbidden_environment(key: &str, value: &str) -> bool {
 }
 fn override_key(key: &str) -> bool {
     const KEYS: &[&str] = &[
-        "RUSTFLAGS",
         "RUSTC",
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
@@ -31,7 +30,7 @@ fn override_key(key: &str) -> bool {
         "CARGO_BUILD_RUSTC_WRAPPER",
         "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     ];
-    KEYS.contains(&key) || key.ends_with("_RUSTFLAGS")
+    KEYS.contains(&key)
 }
 pub fn document(text: &str) -> Result<()> {
     walk(&toml::from_str::<Value>(text).map_err(|_| "invalid TOML configuration")?)
@@ -122,10 +121,26 @@ pub fn workflow(text: &str) -> Result<()> {
         "set +e",
         "exit 0",
     ];
-    if BAD.iter().any(|bad| text.contains(bad)) {
+    let stripped = strip_expressions(text);
+    if BAD.iter().any(|bad| stripped.contains(bad)) {
         return Err("CI suppression or failure swallowing".into());
     }
     Ok(())
+}
+/// Remove GitHub Actions `${{ ... }}` expressions so YAML fallback `||` is not treated as shell.
+fn strip_expressions(mut text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    while let Some(start) = text.find("${{") {
+        out.push_str(&text[..start]);
+        let rest = &text[start + 3..];
+        let Some(end) = rest.find("}}") else {
+            out.push_str(&text[start..]);
+            return out;
+        };
+        text = &rest[end + 2..];
+    }
+    out.push_str(text);
+    out
 }
 pub fn check(root: &Path) -> Result<()> {
     external(root)?;

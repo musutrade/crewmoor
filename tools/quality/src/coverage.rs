@@ -97,32 +97,77 @@ fn selected(path: &Path, wanted: &[PathBuf], excluded: &[PathBuf]) -> Result<boo
 fn merge_file(files: &mut BTreeMap<PathBuf, Lines>, file: File) -> Result<()> {
     let path = file.filename.canonicalize()?;
     let lines = files.entry(path).or_default();
+    let mut active = None;
     for segment in file.segments {
-        merge_segment(lines, segment)?;
+        active = merge_segment(lines, active, segment)?;
     }
     Ok(())
 }
-fn merge_segment(lines: &mut Lines, s: Segment) -> Result<()> {
-    if s.0 == 0 || s.1 == 0 {
-        return Err("invalid LLVM source coordinate".into());
+fn merge_segment(
+    lines: &mut Lines,
+    active: Option<(usize, bool)>,
+    s: Segment,
+) -> Result<Option<(usize, bool)>> {
+    let line = segment_line(&s)?;
+    if let Some((prev_line, prev_hit)) = active {
+        sweep_lines(lines, prev_line, line, s.1, prev_hit);
     }
     // Only has_count and non-gap segments contribute executable lines.
     let _region_entry = s.4;
     if s.3 && !s.5 {
-        let count = lines.entry(usize::try_from(s.0)?).or_default();
-        *count |= s.2 > 0;
+        let hit = s.2 > 0;
+        mark_line(lines, line, hit);
+        return Ok(Some((line, hit)));
     }
-    Ok(())
+    Ok(None)
+}
+fn segment_line(s: &Segment) -> Result<usize> {
+    if s.0 == 0 || s.1 == 0 {
+        return Err("invalid LLVM source coordinate".into());
+    }
+    Ok(usize::try_from(s.0)?)
+}
+fn sweep_lines(lines: &mut Lines, prev_line: usize, cur_line: usize, cur_col: u64, hit: bool) {
+    if cur_line <= prev_line {
+        return;
+    }
+    let end = if cur_col > 1 { cur_line } else { cur_line - 1 };
+    for line in (prev_line + 1)..=end {
+        mark_line(lines, line, hit);
+    }
+}
+fn mark_line(lines: &mut Lines, line: usize, hit: bool) {
+    let entry = lines.entry(line).or_default();
+    *entry |= hit;
 }
 pub fn fraction(lines: &Lines, function: &Function) -> Result<f64> {
+    fraction_excluding(lines, function, &[])
+}
+pub fn fraction_excluding(
+    lines: &Lines,
+    function: &Function,
+    nested: &[(usize, usize)],
+) -> Result<f64> {
     let values: Vec<_> = lines
         .range(function.start..=function.end)
+        .filter(|(line, _)| !nested.iter().any(|(s, e)| (*s..=*e).contains(*line)))
         .map(|(_, v)| *v)
         .collect();
     if values.is_empty() {
         return Err(format!("missing coverage for {}", function.name).into());
     }
     Ok(values.iter().filter(|v| **v).count() as f64 / values.len() as f64)
+}
+fn nested_ranges(function: &Function, functions: &[Function]) -> Vec<(usize, usize)> {
+    functions
+        .iter()
+        .filter(|other| {
+            other.start >= function.start
+                && other.end <= function.end
+                && (other.start > function.start || other.end < function.end)
+        })
+        .map(|other| (other.start, other.end))
+        .collect()
 }
 pub fn check_file(
     path: &Path,
@@ -134,15 +179,21 @@ pub fn check_file(
     }
     let lines = files.get(path).ok_or("source file has no coverage")?;
     for function in functions {
-        check_function(path, function, lines)?;
+        let nested = nested_ranges(function, functions);
+        check_function(path, function, lines, &nested)?;
     }
     Ok(functions.len())
 }
-fn check_function(path: &Path, f: &Function, lines: &Lines) -> Result<()> {
+fn check_function(
+    path: &Path,
+    f: &Function,
+    lines: &Lines,
+    nested: &[(usize, usize)],
+) -> Result<()> {
     if f.unsupported {
         return Err(format!("unsupported macro in {}:{}", path.display(), f.start).into());
     }
-    let cov = fraction(lines, f)?;
+    let cov = fraction_excluding(lines, f, nested)?;
     let value = score(f.cc, cov)?;
     println!(
         "{}:{} {} CC={} coverage={cov:.6} CRAP={value:.6}",

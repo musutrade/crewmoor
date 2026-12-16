@@ -53,7 +53,7 @@ dispatcher 使用固定 worker binding 派工并接收回报，只设这一层�
 ### 1. 安装
 
 ```bash
-cargo install --path .
+cargo install --path . --bin crewmoor
 ```
 
 ### 2. 注册 Hook 回调

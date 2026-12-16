@@ -197,7 +197,7 @@ fn compactions(session: &str) -> usize {
     let home = std::env::var("HOME").unwrap_or_default();
     let root = PathBuf::from(home).join(".codex/sessions");
     let out = std::process::Command::new("grep")
-        .args(["-rlF", session])
+        .args(["-rlF", "--", session])
         .arg(&root)
         .arg("--include=*.jsonl")
         .output();

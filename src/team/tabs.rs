@@ -266,10 +266,29 @@ fn collect_terminals(node: &Value, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::team::Team;
 
     #[test]
     fn best_effort_for_roles_returns_silently_when_team_missing() {
         let dir = tempfile::tempdir().unwrap();
         best_effort_for_roles(dir.path(), &["dispatcher", "dev"]);
+        let tui_example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/team-tui.toml");
+        let tui_team: Team =
+            toml::from_str(&std::fs::read_to_string(tui_example).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("team.json"),
+            serde_json::to_vec(&tui_team).unwrap(),
+        )
+        .unwrap();
+        best_effort_for_roles(dir.path(), &["lead", "worker"]);
+        let core_example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/team-core.toml");
+        let core_team: Team =
+            toml::from_str(&std::fs::read_to_string(core_example).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("team.json"),
+            serde_json::to_vec(&core_team).unwrap(),
+        )
+        .unwrap();
+        best_effort_for_roles(dir.path(), &["lead", "worker"]);
     }
 }

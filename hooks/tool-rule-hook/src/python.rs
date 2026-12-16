@@ -150,7 +150,9 @@ impl Scanner<'_> {
             self.scan.unresolved = true;
             return Ok(());
         };
-        let args = &args[index..];
+        self.python_target(&args[index..], stdin)
+    }
+    fn python_target(&mut self, args: &[String], stdin: Option<&str>) -> Result<()> {
         if let Some(source) = args
             .first()
             .and_then(|arg| arg.strip_prefix("-c"))

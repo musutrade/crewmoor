@@ -69,3 +69,14 @@ fn configs_without_one_decodable_team_name_are_refused_before_start() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn sha256_checks_exit_status_and_hashes_existing_file() {
+    let dir = scratch("sha256");
+    let file = dir.join("sample.txt");
+    fs::write(&file, b"crewmoor\n").unwrap();
+    let digest = crewmoor_smoke::run::sha256(&file).unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(crewmoor_smoke::run::sha256(&dir.join("missing.txt")).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
