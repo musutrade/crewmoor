@@ -81,9 +81,11 @@ impl TeamFixture {
         let mut record = Record::prepare(config, &launch_dir).unwrap();
         if phase == "no-app" {
             record.config.app = None;
+            record.phase = crewmoor::record::Phase::Observed;
+        } else {
+            record.phase = serde_json::from_value(json!(phase)).unwrap();
         }
         record.handle = handle.map(String::from);
-        record.phase = phase.into();
         record.save().unwrap();
     }
 }

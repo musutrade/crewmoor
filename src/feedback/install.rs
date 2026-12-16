@@ -49,9 +49,9 @@ pub fn user_path(agent: &AgentKind) -> Result<PathBuf> {
 pub fn handler(agent: &AgentKind, registry: &Path, binary: &Path) -> Value {
     let command = format!(
         "{MARKER}{} feedback hook {} {}",
-        quote(binary),
+        crate::fs_util::quote_path(binary),
         agent.name(),
-        quote(registry)
+        crate::fs_util::quote_path(registry)
     );
     let timeout = if *agent == AgentKind::Antigravity {
         2
@@ -63,9 +63,6 @@ pub fn handler(agent: &AgentKind, registry: &Path, binary: &Path) -> Value {
         entry["statusMessage"] = json!(LABEL);
     }
     entry
-}
-fn quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 fn owned(value: &Value) -> bool {
     value["statusMessage"] == LABEL && marked_command(value)

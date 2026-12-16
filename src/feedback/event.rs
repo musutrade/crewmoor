@@ -124,7 +124,11 @@ fn antigravity_hook(
             native["continuation_active"] = json!(active);
         }
     }
-    let subagent = is_antigravity_subagent(&input);
+    let subagent = is_antigravity_subagent(
+        input.parent_conversation_id.as_deref(),
+        input.root_conversation_id.as_deref(),
+        &input.conversation_id,
+    );
     let identity = Identity {
         session_id: input.conversation_id,
         cwd: input.cwd,
@@ -132,15 +136,13 @@ fn antigravity_hook(
     };
     record_hook(registry, context, identity, subagent, Ok(native))
 }
-fn is_antigravity_subagent(input: &AntigravityInput) -> bool {
-    let has_parent = input
-        .parent_conversation_id
-        .as_deref()
-        .is_some_and(|id| !id.is_empty());
-    let differs_from_root = input
-        .root_conversation_id
-        .as_deref()
-        .is_some_and(|root| !root.is_empty() && root != input.conversation_id);
+pub(crate) fn is_antigravity_subagent(
+    parent: Option<&str>,
+    root: Option<&str>,
+    conversation: &str,
+) -> bool {
+    let has_parent = parent.is_some_and(|id| !id.is_empty());
+    let differs_from_root = root.is_some_and(|id| !id.is_empty() && id != conversation);
     has_parent || differs_from_root
 }
 fn record_hook(

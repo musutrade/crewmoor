@@ -2,7 +2,12 @@ use super::{INSTANCE_ENV, event, model};
 use crate::{Result, config::AgentKind};
 use std::{fs, io::Read, path::Path, time::Duration};
 
+const USAGE: &str = "usage: crewmoor feedback register REGISTRY CONFIG | hook AGENT REGISTRY [--stop|--deliver] | show REGISTRY INSTANCE | report REGISTRY INSTANCE SESSION agent|skill TYPE SUMMARY | report-to BINDING SESSION agent|skill TYPE SUMMARY | hooks plan|apply|rollback ...";
+
 pub fn cli(args: &[String]) -> Result<()> {
+    if crate::engine::print_help(args, USAGE) {
+        return Ok(());
+    }
     match args.split_first() {
         Some((cmd, rest)) if cmd == "hooks" => hooks(rest),
         _ => records(args),

@@ -1,6 +1,6 @@
 //! User-level native hooks and explicitly authored business reports.
 mod cli;
-mod event;
+pub(crate) mod event;
 mod forward;
 pub mod install;
 pub(crate) mod journal;

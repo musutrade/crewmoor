@@ -137,7 +137,7 @@ fn create_workspace(r: &mut Record, runner: &impl Runner) -> Result<()> {
     r.terminal_id = Some(text(&value, "/root_pane/terminal_id")?);
     r.workspace_id = Some(text(&value, "/workspace/workspace_id")?);
     r.tab_id = Some(text(&value, "/tab/tab_id")?);
-    r.phase = "workspace-created".into();
+    r.phase = crate::record::Phase::WorkspaceCreated;
     r.save()
 }
 fn create_tab(r: &mut Record, runner: &impl Runner, workspace: &str) -> Result<()> {
@@ -147,7 +147,7 @@ fn create_tab(r: &mut Record, runner: &impl Runner, workspace: &str) -> Result<(
     r.terminal_id = Some(text(&value, "/root_pane/terminal_id")?);
     r.tab_id = Some(text(&value, "/tab/tab_id")?);
     r.workspace_id = Some(actual_workspace.clone());
-    r.phase = "tab-created".into();
+    r.phase = crate::record::Phase::TabCreated;
     r.save()?;
     if actual_workspace != workspace {
         return Err("tab created outside the team workspace".into());
@@ -179,7 +179,7 @@ fn request_agent(r: &mut Record, runner: &impl Runner) -> Result<()> {
     let args = launch_args(r)?;
     r.guard()?;
     r.request_issued = true;
-    r.phase = "agent-request-intent".into();
+    r.phase = crate::record::Phase::AgentRequestIntent;
     r.save()?;
     match runner.call(r, &args) {
         Ok(value) => {
@@ -323,6 +323,6 @@ fn close_target(r: &mut Record, pane: &str, runner: &impl Runner) -> Result<()> 
     runner.call(r, &strings(&["pane", "close", pane]))?;
     runner.absent(r, &strings(&["pane", "get", pane]))?;
     crate::engine::confirm_target_exit(r)?;
-    r.phase = "target-removed".into();
+    r.phase = crate::record::Phase::TargetRemoved;
     r.save()
 }

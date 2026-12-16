@@ -2,17 +2,17 @@
 team = "sample-team"
 task = "sample-task"
 runtime = "tui"
-runtime_binary = "/home/gem/.local/bin/herdr"
+runtime_binary = "/absolute/bin/herdr"
 runtime_version = "herdr 0.9.5"
 # Must be the registry the user-level Hook callback was installed with.
-feedback_registry = "/home/gem/.local/state/crewmoor/feedback"
+feedback_registry = "/absolute/state/crewmoor/feedback"
 evidence = "native"
 dispatcher = "lead"
 # Optional: the one team workspace label; defaults to the team name.
 workspace_label = "sample team"
 
 [host]
-socket = "/home/gem/.config/herdr/herdr.sock"
+socket = "/absolute/herdr/herdr.sock"
 server_version = "0.9.5"
 # Optional: add role tabs to this existing workspace; CrewMoor never closes it.
 # workspace_id = "w3"
@@ -24,7 +24,7 @@ role = "lead"
 label = "调度 lead"
 cwd = "/absolute/project"
 agent = "claude"
-agent_executable = "/home/gem/.local/bin/claude"
+agent_executable = "/absolute/bin/claude"
 agent_version = "2.1.318 (Claude Code)"
 # Optional: one user-authorized startup prompt before bind, for any supported Agent.
 # Single-line, <=4096 UTF-8 bytes; persisted in config/argv, so no secrets.
@@ -34,7 +34,7 @@ agent_version = "2.1.318 (Claude Code)"
 role = "worker"
 cwd = "/absolute/project"
 agent = "codex"
-agent_executable = "/home/gem/.local/bin/codex"
+agent_executable = "/absolute/bin/codex"
 agent_version = "codex-cli 0.166.0"
 agent_args = ["--no-alt-screen"]
 initial_prompt = "You are the worker. Wait for a team message before acting."

@@ -29,8 +29,9 @@ crewmoor team bind /returned/team_dir WORKER_ROLE
 缺项一次，不轮询、不盲目重复启动、不自动 rebind。启动受理、进程位置和退出事实
 只用于资源定位，不等于 Agent ready 或业务完成。
 
-Codex/Claude 的 `initial_prompt` 使用原生交互 positional prompt，Antigravity 使用
-`--prompt-interactive`，OpenCode 在原生 API
+Codex/Claude 的 `initial_prompt` 使用原生交互 positional prompt，Antigravity 单角色启动使用
+`--prompt-interactive`（`team start` 默认以 `CREWMOOR_ANTIGRAVITY_PROMPT_DELAY_MS` 延迟一次提交，
+设为 `0` 时恢复 `--prompt-interactive`），OpenCode 在原生 API
 建立固定主 session 后使用交互子进程的 `--prompt`；都在 `team bind` 前经同一启动路径
 传递一次说明，之后才进入团队消息
 协议；core 模式同样如此，不依赖 `HERDR_ENV`。TUI / App/core 使用同一角色与消息
@@ -130,8 +131,8 @@ dispatcher 没有 worker `binding-ref.json`，自己的事件保留在本地，�
 Stop Hook 不查询 GitHub、不选择或交付下一项需求；通过这条 Hook 路径自动接续
 的能力暂停，承接方案待 [#51](https://github.com/musutrade/crewmoor/issues/51)
 讨论确定。本步不提供 watcher、后台服务或替代触发机制。业务 Agent 仍可显式使用
-`issue assign/current/done/next`。保留的 worker 转发预算限制仍待 #45 处理，
-不把本次移除视为全部超时问题已解决。
+`issue assign/current/done/next`。worker 转发共享有限时间预算（默认 8s，可通过
+`CREWMOOR_FORWARD_BUDGET_MS` 调整），超时时写入 `native-hook-unconfirmed` 并返回中性响应。
 
 Stop/SessionEnd 是通知，没有业务动作时不回复。确需派下一项或确认一次收件时，
 每条通知至多回复一次，不建立通用 ACK 循环。worker 仍须主动发送业务交接。
@@ -148,7 +149,7 @@ A，是明确采用的规则，不记 session-rejected/halt、不换 binding。H
 OpenCode 使用调用者原生 OPENCODE_DB（含 unset）保留既有认证；私有 API/lease
 不等于独占 DB。只操作本次 session.create 返回的新 session/owned cwd，不枚举或
 读取用户既有 session/history/memory，不导入/复制凭据，不删除原生 DB 或改 provider。
-以下 Hook 会话变化约定继续用于 Codex/Claude。
+以下 Hook 会话变化约定继续用于 Codex、Claude 和 Antigravity。
 
 实例标记、Agent 类型和不可变原生 session 关联事件；cwd 只辅助首次未知 session
 的主 SessionStart，后续切换目录不等于换会话。无实例标记、不存在的实例或错误

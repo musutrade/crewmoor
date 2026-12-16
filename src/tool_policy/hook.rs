@@ -12,12 +12,17 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+const USAGE: &str = "usage: crewmoor tool-policy verify; legacy hook|bridge SNAPSHOT";
+
 pub fn cli(args: &[String]) -> Result<()> {
+    if crate::engine::print_help(args, USAGE) {
+        return Ok(());
+    }
     if args == ["verify"] {
         return verify();
     }
     let [mode, path] = args else {
-        return Err("usage: crewmoor tool-policy verify; legacy hook|bridge SNAPSHOT".into());
+        return Err(USAGE.into());
     };
     if !matches!(mode.as_str(), "hook" | "bridge") {
         return Err("unknown tool-policy mode".into());

@@ -1,13 +1,16 @@
 //! Role selection and trusted identity adapter for the independent hook.
+mod antigravity;
+mod claude;
 pub(crate) mod codex;
 mod hook;
 mod launch;
+mod opencode;
 use crate::Result;
 pub use hook::cli;
 pub(crate) use launch::agent_arguments;
 pub use launch::{Guard, prepare};
 use serde::{Deserialize, Serialize};
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+use std::path::PathBuf;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -38,10 +41,10 @@ impl Policy {
         crate::config::validate_args(kind, args)?;
         match kind {
             crate::config::AgentKind::Antigravity => {
-                launch::validate_antigravity(cwd, &self.resolve(cwd).checker)
+                antigravity::validate(cwd, &self.resolve(cwd).checker)
             }
             crate::config::AgentKind::Codex => codex::validate(args),
-            crate::config::AgentKind::Claude => launch::validate_claude(args, cwd),
+            crate::config::AgentKind::Claude => claude::validate(args, cwd),
             crate::config::AgentKind::OpenCode => {
                 if self.opencode_plugin.is_none()
                     || self.session_store.is_none()
@@ -79,8 +82,7 @@ impl Policy {
         Ok(())
     }
     fn validate_checker(&self) -> Result<()> {
-        let metadata = std::fs::metadata(&self.checker)?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        if !crate::fs_util::is_executable(&self.checker) {
             return Err("tool-rule-hook checker must be an executable file".into());
         }
         Ok(())

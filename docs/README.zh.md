@@ -42,6 +42,7 @@ dispatcher 使用固定 worker binding 派工并接收回报，只设这一层�
 | `crewmoor message` | 在调度与 worker 之间传递消息 |
 | `crewmoor feedback` | 记录 Hook 事件，转交调度 |
 | `crewmoor issue` | 分配 GitHub Issue，查询完成状态，取下一项 |
+| `crewmoor app-target` | 从运行中的 herdr-core 生成 `app-target.toml` |
 
 ## 快速上手
 
@@ -99,7 +100,7 @@ core 必须引用已有 app-target，不创建隐藏 sidecar。不传 `--output`
 从启动结果的 `roles[]` 中找到配置 `dispatcher` 指定的角色，打开它返回的 `handle`
 （TUI pane 或 core terminal），直接用自然语言输入任务。用户不需要另注册角色或
 建立自发自收 binding。启动方把 `team_dir`、CLI 路径和 worker binding 路径交给
-dispatcher。两端原生 SessionStart 建立 session 后，逐一绑定 worker；缺少 session
+dispatcher。两端原生关联建立后（Codex、Claude 和 Antigravity 通过 SessionStart，[OpenCode v2](opencode.md) 通过原生 API 创建的主 session），逐一绑定 worker。OpenCode 即使在 UI 浏览其他会话时，消息仍固定发往该绑定主 session。缺少 session
 或 binding 时只报告一次，不轮询、重复启动或收养会话。启动请求 `accepted` 不代表
 Agent ready 或业务完成。完整链路见 [团队启动与交接](team-launch.md)。
 
@@ -149,7 +150,22 @@ crewmoor team stop /absolute/state/teams/sample-team
 
 ## Herdr App / herdr-core
 
-`runtime = "core"` 的团队通过 **app-target 文件**连接已运行的 herdr-core 实例：
+`runtime = "core"` 的团队通过 **app-target 文件**连接已运行的 herdr-core 实例。
+
+### 生成 app-target.toml
+
+```bash
+# 打印到 stdout（审阅后再保存）
+crewmoor app-target generate
+
+# 直接写入新文件（拒绝覆盖已有文件）
+crewmoor app-target generate --output app-target.toml
+
+# 指定非默认 socket
+crewmoor app-target generate --socket /run/user/1000/herdr-core/other.sock --output app-target.toml
+```
+
+该命令从活跃 socket 只读查询 `server.status` 与 `doc.get`，自动填写 `session`、`socket`、`core_id` 和 `machine`，并将可用 space/tab 以注释列出（默认省略两者以使用 project placement 模式）：
 
 ```toml
 # app-target.toml
@@ -163,16 +179,19 @@ tab_id    = "<已有或新的 tab id>"         # 与 space_id 同时省略或同
 
 CrewMoor 读取该文件、核对运行中的 core 身份，并通过已有 socket 完成所有终端发送，不启动也不停止 core 进程。
 
-显式选择的 space 仍须已存在。`app-target.toml` 的 `tab_id` 和角色级 `tab_id`
-都可使用新 ID，由已连接的 App 按原生标签自动收养并创建未命名 tab，无需预建。
-ID 格式及配置中的精确 `<machine>/` 前缀仍受校验；合法但写错的 ID 会多出一个 tab。
-自有终端结束后，App 移除空的新 tab；CrewMoor 不写布局或删除用户的 tab/space。
-同时省略 space/tab 的 project placement 行为保持原有规则；角色级 tab 仍只适用于
-显式 space 的 core 团队。示例见 [team-core.toml](../examples/team-core.toml)。
+### 每角色独立 App tab
+
+使用 project placement（`app-target.toml` 同时省略 `space_id` 和 `tab_id`）时，全队共享 dispatcher 的项目 Space，每个角色自动获得独立 Tab（即使跨 worktree）。使用显式 ID 时，所有角色默认共享 `app-target.toml` 指定的 tab；可在 `team.toml` 中为单个角色设置 `tab_id` 覆写。
+
+- 仅 `runtime = "core"` 团队允许角色级 `tab_id`。
+- 显式选择的 space 须已存在，`app-target.toml` 须同时指定 `space_id` 和 `tab_id`。
+- `app-target.toml` 的 `tab_id` 和角色级 `tab_id` 都可使用新 ID，由已连接的 App 按原生标签自动收养并创建未命名 tab，无需预建。ID 格式及精确 `<machine>/` 前缀受校验；合法但写错的 ID 会多出一个 tab。自有终端结束后，App 移除空的新 tab；CrewMoor 不写布局或删除用户的 tab/space。示例见 [team-core.toml](../examples/team-core.toml)。
 
 ## 会话完整性
 
-CrewMoor 在绑定时记录每个 Agent 的 session ID（来自 Agent 自己的 Hook，不由进程状态推断）。不同原生 session 会留下可见的 `session-rejected` 事实；后续涉及该 dispatcher 或 worker 的普通发送均拒绝，保留原 binding 和关联。立即停止向该角色派工并报告用户，不自动 rebind、重启或恢复。worker 每条被拒的 Hook 事件都可能向未变更的 dispatcher 转发一条 halt 通知；多条拒收事件可产生多条通知，传输层不去重，由 dispatcher 向用户报告一次 halt；dispatcher 自己的事件保留在本地，因为用户已经直接面对它，不另设上游 Agent。两端事实均可用 `feedback show` 查看；轮次结束不等于业务完成。
+角色可配置可选 `initial_prompt` 传入用户明确授权的初始化文本：Codex 和 Claude 使用原生交互位置参数，Antigravity 单角色启动使用 `--prompt-interactive`（`team start` 默认延迟提交一次，可用 `CREWMOOR_ANTIGRAVITY_PROMPT_DELAY_MS=0` 恢复 argv），OpenCode 在原生 API 创建的主 session 上使用 `--prompt`。CrewMoor 限制其非空、不超过 4096 UTF-8 字节、无控制字符且不以 `-` 开头；配置快照和启动 argv 会保留正文，请勿放入密钥或 token。详见 [初始化与失败处理](team-launch.md#optional-initialization-with-initial_prompt)。
+
+CrewMoor 在绑定时记录每个 Agent 的原生会话身份：Codex、Claude 和 Antigravity 来自各自原生 Hook；OpenCode 固定绑定原生 API 创建的主 session 与私有端点，UI 切换页面不影响投递。对 Hook 角色，不同原生 session 会留下可见的 `session-rejected` 事实，后续涉及该 dispatcher 或 worker 的普通发送均拒绝，保留原 binding 和关联；Antigravity 每次投递前还会由 PreInvocation Hook 核对实时 `conversationId`。发现会话变化应立即停止向该角色派工并报告用户，不自动 rebind、重启或恢复。worker 每条被拒的 Hook 事件可向未变更的 dispatcher 转发一条 halt 通知；dispatcher 自己的事件保留在本地，由用户直接查看。两端事实均可用 `feedback show` 查看；轮次结束不等于业务完成。详见 [Antigravity 消息投递](messages.md#antigravity-cli) · [OpenCode 传输](opencode.md)。
 
 ## 无后台进程
 

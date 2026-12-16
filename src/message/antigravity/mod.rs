@@ -1,0 +1,338 @@
+//! The terminal receives a ticket. Only the native PreInvocation Hook can claim its body.
+//!
+//! A ticket is a one-shot `<token>.pending` file under `<feedback_registry>/agy-tickets/`.
+//! The Hook claims it at most once with an atomic `rename` to `<token>.claimed`; the sender
+//! revokes it with an atomic `remove_file`. Exactly one of the two can win.
+mod hook;
+mod ticket;
+mod wake;
+
+use super::{Binding, Member, NotStarted, Transport};
+use crate::{Result, config::Runtime, feedback, native::strings};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{fs, path::Path, time::Duration};
+use ticket::{Pending, Ticket, sweep, ticket_directory};
+use wake::Wake;
+
+pub(crate) use hook::hook;
+pub use ticket::{TICKET_DIRECTORY, revoke_instance};
+
+const INPUT_LIMIT: u64 = 1_048_576;
+/// Written by the native PreInvocation Hook when a model turn starts.
+const INVOCATION_FILE: &str = "agy-invocation.json";
+
+/// Honest result of one Antigravity submission.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    /// The matching Hook claimed the ticket and wrote its injection response.
+    Injected,
+    /// The receiver was working; the ticket stays claimable until it expires.
+    Queued,
+}
+impl Outcome {
+    pub(super) fn transport(&self) -> &'static str {
+        match self {
+            Self::Injected => "hook-injected",
+            Self::Queued => "ticket-queued",
+        }
+    }
+}
+
+/// Latest turn start reported by this instance's own PreInvocation Hook.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invocation {
+    conversation_id: String,
+    received_ms: u64,
+}
+
+pub(super) fn send(
+    binding: &Binding,
+    recipient: &Member,
+    message_id: &str,
+    envelope: &str,
+    transport: &impl Transport,
+) -> Result<Outcome> {
+    if transport.remaining().is_zero() {
+        return Err(NotStarted.into());
+    }
+    let session = recipient
+        .native_session
+        .as_deref()
+        .ok_or("missing bound Antigravity conversation")?;
+    let directory = ticket_directory(&binding.config.feedback_registry)?;
+    sweep(&directory);
+    let working = receiver_working(binding, recipient, transport)?;
+    // Keep the literal ticket free of agy's y/n tool-confirmation keys.
+    let ticket = Ticket {
+        directory,
+        token: uuid::Uuid::new_v4().simple().to_string(),
+    };
+    let wake = Wake::bind(&ticket)?;
+    let created_ms = now_ms()?;
+    ticket.publish(&Pending {
+        recipient_instance: recipient.context.instance.clone(),
+        expected_conversation_id: session.into(),
+        message_id: message_id.into(),
+        envelope: envelope.into(),
+        created_ms,
+        expires_ms: expiry(created_ms, transport.ticket_ttl()),
+    })?;
+    submit(binding, recipient, &ticket, &wake, working, transport)
+}
+
+fn expiry(created_ms: u64, lifetime: Duration) -> u64 {
+    let lifetime = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
+    created_ms.saturating_add(lifetime)
+}
+
+fn submit(
+    binding: &Binding,
+    recipient: &Member,
+    ticket: &Ticket,
+    wake: &Wake,
+    working: bool,
+    transport: &impl Transport,
+) -> Result<Outcome> {
+    if let Err(error) = trigger(binding, recipient, &ticket.prompt(), transport) {
+        return ticket.withdraw(error);
+    }
+    // The window starts after submission; route checks never shorten it.
+    if let Err(error) = wake.wait(ticket, transport.claim_window()) {
+        return ticket.withdraw(error);
+    }
+    let current = if ticket.is_settled() {
+        working
+    } else {
+        receiver_working(binding, recipient, transport).unwrap_or(working)
+    };
+    ticket.settle(current)
+}
+
+/// Only a native report of `working` may keep an unclaimed ticket; anything else is unknown.
+fn receiver_working(
+    binding: &Binding,
+    recipient: &Member,
+    transport: &impl Transport,
+) -> Result<bool> {
+    let value = super::binding::get(&binding.config, &recipient.handle, transport)?;
+    binding.verify(recipient, &value)?;
+    Ok(match binding.config.runtime {
+        Runtime::Tui => tui_working(&binding.config.feedback_registry, recipient, &value),
+        // hc 0.1.17 `terminal.get`: a native OSC 7501 report in status.state.
+        Runtime::Core => value["reported"] == true && value["status"]["state"] == "working",
+    })
+}
+
+fn tui_working(registry: &Path, recipient: &Member, agent: &Value) -> bool {
+    // Herdr 0.9.5 AgentInfo: agent_status is a native report only with full hook authority.
+    // Its Antigravity integration reports no state, so this is otherwise screen detection.
+    if agent["screen_detection_skipped"] == true {
+        return agent["agent_status"] == "working";
+    }
+    recipient
+        .native_session
+        .as_deref()
+        .is_some_and(|session| hook_working(registry, &recipient.context.instance, session))
+}
+
+/// CrewMoor's own Antigravity Hooks: a PreInvocation newer than the last Stop of the bound
+/// conversation means a turn is running. Missing or unreadable facts are unknown.
+fn hook_working(registry: &Path, instance: &str, session: &str) -> bool {
+    let Ok(invocation) = last_invocation(registry, instance) else {
+        return false;
+    };
+    let stopped = feedback::journal::latest_idle_stop(registry, instance, session);
+    invocation.conversation_id == session
+        && stopped.is_ok_and(|stop| stop.is_none_or(|stop| invocation.received_ms > stop))
+}
+
+fn last_invocation(registry: &Path, instance: &str) -> Result<Invocation> {
+    let path = feedback::model::instance_dir(registry, instance)?.join(INVOCATION_FILE);
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// Atomically replace the instance's turn-start fact.
+fn note_invocation(registry: &Path, instance: &str, conversation: &str) -> Result<()> {
+    let root = feedback::model::instance_dir(registry, instance)?;
+    let mut file = tempfile::NamedTempFile::new_in(&root)?;
+    let invocation = Invocation {
+        conversation_id: conversation.into(),
+        received_ms: now_ms()?,
+    };
+    serde_json::to_writer(&mut file, &invocation)?;
+    file.persist(root.join(INVOCATION_FILE))?;
+    Ok(())
+}
+
+/// The model turn proceeds: record its start before answering the Hook.
+pub(super) fn turn_starts(registry: &Path, context: &feedback::Context, conversation: &str) {
+    if let Err(error) = note_invocation(registry, &context.instance, conversation) {
+        eprintln!("CrewMoor could not record the Antigravity turn start: {error}");
+    }
+}
+
+fn trigger(
+    binding: &Binding,
+    recipient: &Member,
+    ticket: &str,
+    transport: &impl Transport,
+) -> Result<()> {
+    match binding.config.runtime {
+        Runtime::Tui => {
+            let reply = transport.call(
+                &binding.config,
+                &strings(&["agent", "prompt", &recipient.handle, ticket]),
+            )?;
+            if reply["type"] != "agent_prompted" {
+                return Err("Herdr did not acknowledge the Antigravity ticket".into());
+            }
+            binding.verify(recipient, &reply["agent"])
+        }
+        Runtime::Core => super::core::antigravity_trigger(binding, recipient, ticket, transport),
+    }
+}
+
+pub(super) fn now_ms() -> Result<u64> {
+    feedback::journal::now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hook::ticket_batch;
+    use std::{io, time::SystemTime};
+    use ticket::{
+        CLAIMED, PENDING, REFUSED, REFUSED_ERROR, RETENTION, SOCKET, TOKEN_LENGTH, UNCLAIMED,
+    };
+    use wake::interrupted;
+
+    fn pending(instance: &str, expires_ms: u64) -> Pending {
+        Pending {
+            recipient_instance: instance.into(),
+            expected_conversation_id: "conversation".into(),
+            message_id: "m1".into(),
+            envelope: "{}".into(),
+            created_ms: 1,
+            expires_ms,
+        }
+    }
+
+    fn ticket(directory: &Path, token: &str) -> Ticket {
+        Ticket {
+            directory: directory.into(),
+            token: token.into(),
+        }
+    }
+
+    #[test]
+    fn deep_registry_keeps_a_short_socket_address() {
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("d".repeat(120));
+        fs::create_dir(&deep).unwrap();
+        let directory = ticket_directory(&deep).unwrap();
+        let ticket = ticket(&directory, &"a".repeat(TOKEN_LENGTH));
+        let wake = Wake::bind(&ticket).unwrap();
+        assert!(ticket.path(SOCKET).exists());
+        ticket.wake();
+        wake.poll(Duration::from_secs(5)).unwrap();
+        drop(wake);
+        assert!(!ticket.path(SOCKET).exists());
+    }
+
+    #[test]
+    fn ticket_directory_refuses_a_shared_location() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join(TICKET_DIRECTORY);
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = ticket_directory(root.path()).unwrap_err().to_string();
+        assert!(error.contains("not private"));
+        let file = root.path().join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(ticket_directory(&file).is_err());
+    }
+
+    #[test]
+    fn revoke_instance_removes_only_that_instance_pending_tickets() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(revoke_instance(root.path(), "a").unwrap(), 0);
+        let directory = ticket_directory(root.path()).unwrap();
+        let first = ticket(&directory, &"1".repeat(TOKEN_LENGTH));
+        let other = ticket(&directory, &"2".repeat(TOKEN_LENGTH));
+        let claimed = ticket(&directory, &"3".repeat(TOKEN_LENGTH));
+        first.publish(&pending("a", u64::MAX)).unwrap();
+        other.publish(&pending("b", u64::MAX)).unwrap();
+        claimed.publish(&pending("a", u64::MAX)).unwrap();
+        assert!(claimed.finish(CLAIMED));
+        fs::write(directory.join("junk.pending"), b"not json").unwrap();
+        assert_eq!(revoke_instance(root.path(), "a").unwrap(), 1);
+        assert!(!first.path(PENDING).exists());
+        assert!(other.path(PENDING).exists());
+        assert!(claimed.path(CLAIMED).exists());
+        assert_eq!(first.settle(false).unwrap_err().to_string(), UNCLAIMED);
+    }
+
+    #[test]
+    fn settlement_prefers_the_hook_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = ticket_directory(root.path()).unwrap();
+        let claimed = ticket(&directory, &"4".repeat(TOKEN_LENGTH));
+        claimed.publish(&pending("a", u64::MAX)).unwrap();
+        assert!(claimed.finish(CLAIMED));
+        assert_eq!(claimed.settle(false).unwrap(), Outcome::Injected);
+        assert_eq!(
+            claimed.withdraw("synthetic".into()).unwrap(),
+            Outcome::Injected
+        );
+        let refused = ticket(&directory, &"5".repeat(TOKEN_LENGTH));
+        refused.publish(&pending("a", u64::MAX)).unwrap();
+        assert!(refused.finish(REFUSED));
+        assert_eq!(refused.settle(true).unwrap_err().to_string(), REFUSED_ERROR);
+        let queued = ticket(&directory, &"6".repeat(TOKEN_LENGTH));
+        queued.publish(&pending("a", u64::MAX)).unwrap();
+        assert_eq!(queued.settle(true).unwrap(), Outcome::Queued);
+        assert!(queued.path(PENDING).exists());
+        let error = queued.withdraw(NotStarted.into()).unwrap_err();
+        assert!(error.is::<NotStarted>());
+        assert!(!queued.path(PENDING).exists());
+    }
+
+    #[test]
+    fn sweep_removes_only_files_past_retention() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = ticket_directory(root.path()).unwrap();
+        let old = directory.join("old.claimed");
+        let fresh = directory.join("fresh.claimed");
+        fs::write(&old, b"").unwrap();
+        fs::write(&fresh, b"").unwrap();
+        let past = SystemTime::now() - RETENTION - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        sweep(&directory);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+    }
+
+    #[test]
+    fn batch_parsing_accepts_only_pure_ticket_lines() {
+        let a = format!("CM-{}", "a".repeat(TOKEN_LENGTH));
+        let b = format!("CM-{}", "b".repeat(TOKEN_LENGTH));
+        assert_eq!(
+            ticket_batch(&format!(" {a}\n\n{b} \n")).unwrap(),
+            ["a".repeat(TOKEN_LENGTH), "b".repeat(TOKEN_LENGTH)]
+        );
+        assert!(ticket_batch(&format!("{a}\nplease")).is_none());
+        assert!(ticket_batch("CM-ABCDEF").is_none());
+        assert!(ticket_batch(&format!("CM-{}", "A".repeat(TOKEN_LENGTH))).is_none());
+        assert!(ticket_batch(" \n ").is_none());
+        assert!(interrupted(io::Error::from(io::ErrorKind::Interrupted)).is_ok());
+        assert!(interrupted(io::Error::from(io::ErrorKind::Other)).is_err());
+    }
+}

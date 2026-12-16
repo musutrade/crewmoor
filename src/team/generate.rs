@@ -71,6 +71,10 @@ struct Discovered {
     layout: Option<Value>,
 }
 
+pub fn validate_template(path: &Path) -> Result<()> {
+    let _: Template = toml::from_str(&fs::read_to_string(path)?)?;
+    Ok(())
+}
 pub(super) fn cli(args: &[String]) -> Result<()> {
     let (template, output) = match args {
         [template] => (template, None),
@@ -206,10 +210,7 @@ fn core(target: &Path, client: &str) -> Result<(String, Value)> {
     Ok((server, doc))
 }
 fn core_target(target: &Path) -> Result<app::Binding> {
-    config::absolute(target)?;
-    let app: app::Binding = toml::from_str(&fs::read_to_string(target)?)?;
-    app.validate(&Runtime::Core)?;
-    Ok(app)
+    app::Binding::load(target, &Runtime::Core)
 }
 fn core_version(app: &app::Binding, status: &Value, client: &str) -> Result<String> {
     if native::text(status, "/core/id")? != app.core_id {

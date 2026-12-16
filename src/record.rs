@@ -8,6 +8,31 @@ use std::{
     },
     path::{Path, PathBuf},
 };
+/// Recorded lifecycle phase of a CrewMoor-managed launch.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Phase {
+    Prepared,
+    ServerRequestIntent,
+    HostConnectIntent,
+    ServerStarted,
+    HostConnected,
+    WorkspaceCreated,
+    TabCreated,
+    AgentRequestIntent,
+    Observed,
+    StopIntent,
+    TargetRemoved,
+    TargetStoppedHostRetained,
+    PartialStop,
+    Stopped,
+    UnknownOutcome,
+}
+impl Phase {
+    pub fn is_stopped(self) -> bool {
+        matches!(self, Self::Stopped | Self::TargetStoppedHostRetained)
+    }
+}
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Record {
     pub crewmoor_version: String,
@@ -15,7 +40,7 @@ pub struct Record {
     pub owner: String,
     pub session: String,
     pub root: PathBuf,
-    pub phase: String,
+    pub phase: Phase,
     pub container_id: Option<String>,
     pub server: Option<Identity>,
     pub socket_inode: Option<u64>,
@@ -70,7 +95,7 @@ impl Record {
             config,
             owner,
             root: root.canonicalize()?,
-            phase: "prepared".into(),
+            phase: Phase::Prepared,
             container_id: None,
             server: None,
             socket_inode: None,
