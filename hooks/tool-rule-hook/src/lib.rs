@@ -44,6 +44,16 @@ fn python_calls() -> Vec<String> {
         "subprocess.Popen",
         "os.system",
         "os.popen",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.execvpe",
+        "os.spawnv",
+        "os.spawnve",
+        "os.spawnvp",
+        "os.spawnvpe",
+        "os.posix_spawn",
+        "os.posix_spawnp",
     ]
     .map(String::from)
     .into()
@@ -118,7 +128,15 @@ fn cargo_target(argv: &[String]) -> Result<()> {
     if arguments[..end].iter().any(|arg| {
         matches!(
             arg.as_str(),
-            "--all" | "--workspace" | "--all-targets" | "--tests" | "--bins" | "--benches"
+            "--all"
+                | "--workspace"
+                | "--all-targets"
+                | "--tests"
+                | "--bins"
+                | "--benches"
+                | "--lib"
+                | "--doc"
+                | "--examples"
         )
     }) {
         return Err("cargo test exception cannot select a full test sweep".into());
@@ -180,8 +198,40 @@ pub struct Scan {
     pub entry: Option<String>,
     pub unresolved: bool,
 }
+struct Compiled {
+    entries: Vec<(Vec<String>, String)>,
+    allow: Vec<Vec<String>>,
+    skip_source: Vec<Vec<String>>,
+}
+impl Compiled {
+    fn from_policy(policy: &Policy) -> Result<Self> {
+        let base = Some(policy.base_dir.as_path());
+        let entries = policy
+            .entries
+            .iter()
+            .map(|e| Ok((normalize::argv(&e.argv, base)?, e.label.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let allow = policy
+            .allow
+            .iter()
+            .map(|a| normalize::argv(a, base))
+            .collect::<Result<Vec<_>>>()?;
+        let skip_source = policy
+            .skip_source
+            .iter()
+            .map(|s| normalize::argv(s, base))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            entries,
+            allow,
+            skip_source,
+        })
+    }
+}
 pub struct Scanner<'a> {
     policy: &'a Policy,
+    compiled: Compiled,
+    parser: tree_sitter::Parser,
     cwd: PathBuf,
     scan: Scan,
     depth: usize,
@@ -194,8 +244,13 @@ pub fn inspect(policy: &Policy, cwd: &Path, command: &str) -> Result<Scan> {
 }
 fn scan(policy: &Policy, cwd: &Path, command: &str) -> Result<Scan> {
     absolute(cwd)?;
+    let compiled = Compiled::from_policy(policy)?;
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_bash::LANGUAGE.into())?;
     let mut scanner = Scanner {
         policy,
+        compiled,
+        parser,
         cwd: cwd.into(),
         scan: Scan::default(),
         depth: 0,
@@ -217,28 +272,19 @@ impl Scanner<'_> {
     fn check_argv(&mut self, argv: &[String], stdin: Option<&str>) -> Result<()> {
         let argv = normalize::argv(argv, self.cwd_known.then_some(self.cwd.as_path()))?;
         self.scan.unresolved |= argv.iter().any(|arg| arg.contains('\0'));
-        if self.configured(&self.policy.allow, &argv)? {
-            if self.configured(&self.policy.skip_source, &argv)? {
+        if self.compiled.allow.iter().any(|a| a == &argv) {
+            if self.compiled.skip_source.iter().any(|s| s == &argv) {
                 return Ok(());
             }
             return self.wrapped(&argv, stdin);
         }
-        for entry in &self.policy.entries {
-            let prefix = normalize::argv(&entry.argv, Some(&self.policy.base_dir))?;
-            if argv.starts_with(&prefix) {
-                self.scan.entry.get_or_insert(entry.label.clone());
+        for (prefix, label) in &self.compiled.entries {
+            if argv.starts_with(prefix) {
+                self.scan.entry.get_or_insert(label.clone());
                 return Ok(());
             }
         }
         self.wrapped(&argv, stdin)
-    }
-    fn configured(&self, entries: &[Vec<String>], argv: &[String]) -> Result<bool> {
-        for entry in entries {
-            if normalize::argv(entry, Some(&self.policy.base_dir))? == argv {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
     fn wrapped(&mut self, argv: &[String], stdin: Option<&str>) -> Result<()> {
         let Some(program) = argv.first().map(String::as_str) else {
@@ -254,11 +300,20 @@ impl Scanner<'_> {
                 self.scan.unresolved = true;
                 Ok(())
             }
-            "env" | "command" | "exec" | "nohup" => self.wrapper(program, &argv[1..], stdin),
+            "eval" => self.eval_wrapper(&argv[1..]),
+            p if is_wrapper(p) => self.wrapper(p, &argv[1..], stdin),
             "sh" | "bash" | "dash" | "zsh" => self.shell_wrapper(&argv[1..], stdin),
             name if normalize::python(name) => self.python_entry(&argv[1..], stdin),
             _ => Ok(()),
         }
+    }
+    fn eval_wrapper(&mut self, args: &[String]) -> Result<()> {
+        let args = args.strip_prefix(&["--".to_owned()]).unwrap_or(args);
+        if args.is_empty() || args.iter().any(|a| a.contains('\0')) {
+            self.scan.unresolved = true;
+            return Ok(());
+        }
+        self.shell(&args.join(" "))
     }
     fn wrapper(&mut self, program: &str, args: &[String], stdin: Option<&str>) -> Result<()> {
         if program == "command"
@@ -267,6 +322,11 @@ impl Scanner<'_> {
                 .is_some_and(|arg| matches!(arg.as_str(), "-v" | "-V"))
         {
             return Ok(());
+        }
+        if program == "env"
+            && let Some(expanded) = env_split_string(args)
+        {
+            return self.argv(&expanded, stdin);
         }
         if let Some(args) = wrapper_args(program, args) {
             return self.argv(args, stdin);
@@ -299,36 +359,91 @@ fn shell_source(args: &[String]) -> Result<ShellSource<'_>> {
             args.get(index).ok_or("shell -c source missing")?,
         ));
     }
-    if stdin {
+    if stdin || index == args.len() {
         return Ok(ShellSource::Stdin);
     }
     Ok(ShellSource::Unresolved)
 }
 fn shell_options(args: &[String]) -> Option<(usize, bool, bool)> {
     let (mut command, mut stdin) = (false, false);
-    for (index, arg) in args.iter().enumerate() {
-        match arg.as_str() {
-            "--" | "-" => return Some((index + 1, command, stdin)),
-            "-c" | "-lc" | "-ec" => command = true,
-            "-s" => stdin = true,
-            "-l" | "-e" => {}
-            value if shell_script(value) => return Some((index, command, stdin)),
-            _ => return None,
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        if matches!(arg.as_str(), "--" | "-") {
+            return Some((index + 1, command, stdin));
         }
+        if matches!(arg.as_str(), "-o" | "+o") {
+            index += 2;
+            continue;
+        }
+        if shell_script(arg) {
+            return Some((index, command, stdin));
+        }
+        if !parse_shell_flags(arg, &mut command, &mut stdin) {
+            return None;
+        }
+        index += 1;
     }
     Some((args.len(), command, stdin))
+}
+fn parse_shell_flags(arg: &str, command: &mut bool, stdin: &mut bool) -> bool {
+    let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) else {
+        return false;
+    };
+    for ch in flags.chars() {
+        match ch {
+            'c' => *command = true,
+            's' => *stdin = true,
+            'l' | 'e' | 'x' | 'u' | 'v' | 'i' | 'r' | 'f' | 'h' | 'm' | 'n' | 'p' => {}
+            _ => return false,
+        }
+    }
+    true
 }
 fn shell_script(arg: &str) -> bool {
     !arg.starts_with('-')
 }
-fn wrapper_args<'a>(program: &str, args: &'a [String]) -> Option<&'a [String]> {
+pub(crate) fn is_wrapper(program: &str) -> bool {
+    matches!(
+        program,
+        "env" | "command" | "exec" | "nohup" | "timeout" | "nice" | "stdbuf" | "setsid"
+    )
+}
+fn env_split_string(args: &[String]) -> Option<Vec<String>> {
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if arg == "-S" {
+            let split = shlex::split(args.get(index + 1)?)?;
+            let mut out = split;
+            out.extend_from_slice(&args[index + 2..]);
+            return Some(out);
+        }
+        if let Some(rest) = arg.strip_prefix("--split-string=") {
+            let mut out = shlex::split(rest)?;
+            out.extend_from_slice(&args[index + 1..]);
+            return Some(out);
+        }
+        let width = wrapper_width("env", arg)?;
+        if width == 0 {
+            return None;
+        }
+        index += width;
+    }
+    None
+}
+fn wrapper_args<'a>(program: &str, args: &'a [String]) -> Option<&'a [String]> {
+    let mut index = 0;
+    let mut skip_positional = usize::from(program == "timeout");
+    while let Some(arg) = args.get(index) {
         if arg == "--" {
-            return Some(&args[index + 1..]);
+            return args.get(index + 1 + skip_positional..);
         }
         let width = wrapper_width(program, arg)?;
         if width == 0 {
+            if skip_positional > 0 {
+                skip_positional -= 1;
+                index += 1;
+                continue;
+            }
             return Some(&args[index..]);
         }
         index += width;
@@ -339,19 +454,69 @@ fn wrapper_args<'a>(program: &str, args: &'a [String]) -> Option<&'a [String]> {
     Some(&args[index..])
 }
 fn wrapper_width(program: &str, arg: &str) -> Option<usize> {
-    if program == "env" && arg.contains('=') && !arg.starts_with('-') {
-        return Some(1);
-    }
     if !arg.starts_with('-') {
-        return Some(0);
+        return Some(usize::from(program == "env" && arg.contains('=')));
     }
-    match (program, arg) {
-        ("env", "-i" | "--ignore-environment") | ("command", "-p") | ("exec", "-c" | "-l") => {
-            Some(1)
-        }
-        ("env", "-u" | "--unset") | ("exec", "-a") => Some(2),
+    wrapper_option_width(program, arg)
+}
+fn wrapper_option_width(program: &str, arg: &str) -> Option<usize> {
+    match program {
+        "env" => env_option_width(arg),
+        "command" => matches!(arg, "-p").then_some(1),
+        "exec" => exec_option_width(arg),
+        "timeout" => timeout_option_width(arg),
+        "nice" => nice_option_width(arg),
+        "stdbuf" => stdbuf_option_width(arg),
+        "setsid" => matches!(arg, "-c" | "-f" | "-w" | "--ctty" | "--fork" | "--wait").then_some(1),
         _ => None,
     }
+}
+fn exec_option_width(arg: &str) -> Option<usize> {
+    match arg {
+        "-c" | "-l" => Some(1),
+        "-a" => Some(2),
+        _ => None,
+    }
+}
+fn env_option_width(arg: &str) -> Option<usize> {
+    if matches!(arg, "-i" | "--ignore-environment")
+        || arg.starts_with("--unset=")
+        || arg.starts_with("--chdir=")
+        || (arg.starts_with("-u") && arg.len() > 2)
+    {
+        return Some(1);
+    }
+    matches!(arg, "-u" | "--unset" | "-C" | "--chdir").then_some(2)
+}
+fn timeout_option_width(arg: &str) -> Option<usize> {
+    if matches!(
+        arg,
+        "--preserve-status" | "--foreground" | "-v" | "--verbose"
+    ) || arg.starts_with("--kill-after=")
+        || arg.starts_with("--signal=")
+    {
+        return Some(1);
+    }
+    matches!(arg, "-k" | "--kill-after" | "-s" | "--signal").then_some(2)
+}
+fn nice_option_width(arg: &str) -> Option<usize> {
+    if arg == "-n" || arg == "--adjustment" {
+        return Some(2);
+    }
+    (arg.starts_with("--adjustment=")
+        || arg
+            .strip_prefix('-')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    .then_some(1)
+}
+fn stdbuf_option_width(arg: &str) -> Option<usize> {
+    if matches!(arg, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") {
+        return Some(2);
+    }
+    (["-i", "-o", "-e", "--input=", "--output=", "--error="]
+        .iter()
+        .any(|p| arg.starts_with(p) && arg.len() > p.len()))
+    .then_some(1)
 }
 pub(crate) fn cargo_global(argv: &mut Vec<String>) {
     while let Some(arg) = argv.get(1) {
@@ -361,29 +526,53 @@ pub(crate) fn cargo_global(argv: &mut Vec<String>) {
         }
         argv.drain(1..=width);
     }
+    if let Some(sub) = argv.get_mut(1) {
+        cargo_alias(sub);
+    }
+}
+fn cargo_alias(sub: &mut String) {
+    let canonical = match sub.as_str() {
+        "t" => "test",
+        "b" => "build",
+        "c" => "check",
+        "r" => "run",
+        _ => return,
+    };
+    *sub = canonical.into();
 }
 fn cargo_option(arg: &str) -> usize {
-    if arg.starts_with('+')
-        || matches!(
-            arg,
-            "--locked" | "--offline" | "--frozen" | "--quiet" | "-q" | "--verbose" | "-v"
-        )
-    {
+    if cargo_flag(arg) {
         return 1;
     }
     if matches!(
         arg,
-        "--color" | "--config" | "--manifest-path" | "--target-dir"
+        "--color" | "--config" | "--manifest-path" | "--target-dir" | "-C" | "-Z"
     ) {
         return 2;
     }
-    if ["--color=", "--config=", "--manifest-path=", "--target-dir="]
+    0
+}
+fn cargo_flag(arg: &str) -> bool {
+    arg.starts_with('+')
+        || matches!(
+            arg,
+            "--locked" | "--offline" | "--frozen" | "--quiet" | "--verbose"
+        )
+        || repeated_flag(arg, b'v')
+        || repeated_flag(arg, b'q')
+        || [
+            "--color=",
+            "--config=",
+            "--manifest-path=",
+            "--target-dir=",
+            "-C=",
+            "-Z=",
+        ]
         .iter()
         .any(|prefix| arg.starts_with(prefix))
-    {
-        return 1;
-    }
-    0
+}
+fn repeated_flag(arg: &str, ch: u8) -> bool {
+    arg.len() >= 2 && arg.as_bytes()[0] == b'-' && arg.as_bytes()[1..].iter().all(|b| *b == ch)
 }
 pub(crate) fn bounded_source(source: &str) -> Result<()> {
     if source.len() > 1_048_576 {

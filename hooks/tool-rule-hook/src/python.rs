@@ -5,6 +5,7 @@ use super::{
 use crate::Result;
 use rustpython_ast::{self as ast, Visitor};
 use rustpython_parser::Parse;
+use std::collections::BTreeMap;
 
 enum Command {
     Shell(String),
@@ -22,11 +23,32 @@ struct Invocation {
 }
 struct Calls<'a> {
     names: &'a [String],
+    aliases: BTreeMap<String, String>,
     calls: Vec<Invocation>,
 }
 impl Visitor for Calls<'_> {
+    fn visit_stmt_import(&mut self, node: ast::StmtImport) {
+        for alias in &node.names {
+            let local = alias.asname.as_ref().unwrap_or(&alias.name);
+            self.aliases
+                .insert(local.to_string(), alias.name.to_string());
+        }
+    }
+    fn visit_stmt_import_from(&mut self, node: ast::StmtImportFrom) {
+        let Some(module) = &node.module else {
+            return;
+        };
+        for alias in &node.names {
+            let local = alias.asname.as_ref().unwrap_or(&alias.name);
+            self.aliases
+                .insert(local.to_string(), format!("{module}.{}", alias.name));
+        }
+    }
     fn visit_expr_call(&mut self, call: ast::ExprCall) {
-        if dotted(&call.func).is_some_and(|name| self.names.contains(&name)) {
+        if dotted(&call.func)
+            .map(|name| resolve_alias(&self.aliases, &name))
+            .is_some_and(|name| self.names.contains(&name))
+        {
             let argument = call.args.first().or_else(|| {
                 call.keywords
                     .iter()
@@ -49,6 +71,19 @@ impl Visitor for Calls<'_> {
             });
         }
         self.generic_visit_expr_call(call);
+    }
+}
+fn resolve_alias(aliases: &BTreeMap<String, String>, name: &str) -> String {
+    let (head, tail) = match name.split_once('.') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (name, None),
+    };
+    let Some(target) = aliases.get(head) else {
+        return name.to_owned();
+    };
+    match tail {
+        Some(tail) => format!("{target}.{tail}"),
+        None => target.clone(),
     }
 }
 fn dotted(expr: &ast::Expr) -> Option<String> {
@@ -146,6 +181,7 @@ impl Scanner<'_> {
             .map_err(|_| "Python source syntax is invalid or unsupported")?;
         let mut calls = Calls {
             names: &self.policy.python_calls,
+            aliases: BTreeMap::new(),
             calls: Vec::new(),
         };
         for statement in suite {

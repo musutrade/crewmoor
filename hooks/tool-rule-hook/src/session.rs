@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -68,23 +69,35 @@ fn key(host: &str, scope: &str, session: &str) -> Result<String> {
 }
 fn read(root: &Path) -> Result<Store> {
     crate::absolute(root)?;
-    match fs::read_to_string(root.join("bindings.json")) {
-        Ok(text) => {
-            crate::bounded_source(&text)?;
-            Ok(serde_json::from_str(&text)?)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
-        Err(error) => Err(error.into()),
-    }
+    let file = match File::open(root.join("bindings.json")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    let text = std::str::from_utf8(&bytes)?;
+    crate::bounded_source(text)?;
+    Ok(serde_json::from_str(text)?)
 }
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     crate::absolute(path)?;
+    let mode = existing_mode(path)?;
     let parent = path.parent().ok_or("atomic destination has no parent")?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
+}
+fn existing_mode(path: &Path) -> Result<u32> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.permissions().mode() & 0o777),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0o600),
+        Err(error) => Err(error.into()),
+    }
 }
 fn mutate(root: &Path, operation: impl FnOnce(&mut Store) -> Result<Value>) -> Result<Value> {
     crate::absolute(root)?;
@@ -184,6 +197,8 @@ fn end(host: &str, root: &Path, identity: Identity) -> Result<Value> {
         let current = store.bindings.get_mut(&key).ok_or("session is unbound")?;
         current.revision = next_revision(Some(current), identity.expected_revision, true)?;
         current.ended = true;
+        current.policy = None;
+        current.verifier = None;
         Ok(json!({"revision":current.revision,"ended":true}))
     })
 }
@@ -202,12 +217,21 @@ pub fn resolve(root: &Path, scope: &str, event: &Value) -> Result<Binding> {
         .as_str()
         .ok_or("native calling session missing")?;
     let store = read(root)?;
-    let binding=store.bindings.get(&key("opencode",scope,session)?).ok_or("native session is unbound; trusted controller must bind this exact session; no parent inheritance")?;
+    let identity = key("opencode", scope, session)?;
+    let binding=store.bindings.get(&identity).ok_or("native session is unbound; trusted controller must bind this exact session; no parent inheritance")?;
+    validate_store_key(&identity, binding)?;
+    validate_opencode_binding(binding)?;
+    check_location(binding, event)?;
+    Ok(binding.clone())
+}
+fn validate_opencode_binding(binding: &Binding) -> Result<()> {
     if binding.ended {
         return Err("native session binding has ended; start a new bound session".into());
     }
-    check_location(binding, event)?;
-    Ok(binding.clone())
+    if binding.rules.is_some() != binding.policy.is_some() {
+        return Err("stored OpenCode rule selection and policy snapshot are incomplete".into());
+    }
+    crate::absolute(&binding.directory)
 }
 fn check_location(binding: &Binding, event: &Value) -> Result<()> {
     if event["directory"].as_str() != binding.directory.to_str() {

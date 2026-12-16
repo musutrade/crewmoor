@@ -196,3 +196,44 @@ fn explicit_unrestricted_child_binding_still_checks_location_and_corrupt_state_d
         "deny"
     );
 }
+
+#[test]
+fn session_end_prunes_payload_corrupt_policy_denies_and_mode_is_preserved() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("owned-state");
+    let file = rules(base.path(), "blocked", "restricted");
+    let request = selection(base.path(), "native-prune", &file);
+    value(call("session-bind", &root, &request));
+    let bindings_path = root.join("bindings.json");
+    fs::set_permissions(&bindings_path, fs::Permissions::from_mode(0o644)).unwrap();
+    // Corrupt binding: rules is Some, policy is null -> bridge-session must deny.
+    let mut store: Value =
+        serde_json::from_str(&fs::read_to_string(&bindings_path).unwrap()).unwrap();
+    let key = store["bindings"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let saved_policy = store["bindings"][&key]["policy"].clone();
+    store["bindings"][&key]["policy"] = Value::Null;
+    fs::write(&bindings_path, serde_json::to_vec(&store).unwrap()).unwrap();
+    assert_eq!(
+        bridge(&root, base.path(), "native-prune", "server-location-A")["decision"],
+        "deny"
+    );
+    // Restore policy, end session, verify tombstone prunes policy/verifier & preserves 0o644 mode.
+    store["bindings"][&key]["policy"] = saved_policy;
+    fs::write(&bindings_path, serde_json::to_vec(&store).unwrap()).unwrap();
+    let identity =
+        json!({"scope":"server-location-A","session":"native-prune","expected_revision":1});
+    value(call("session-end", &root, &identity));
+    let ended: Value = serde_json::from_str(&fs::read_to_string(&bindings_path).unwrap()).unwrap();
+    assert_eq!(ended["bindings"][&key]["ended"], true);
+    assert!(ended["bindings"][&key]["policy"].is_null());
+    assert!(ended["bindings"][&key]["verifier"].is_null());
+    let mode = fs::metadata(&bindings_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+}
