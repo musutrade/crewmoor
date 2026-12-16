@@ -177,7 +177,7 @@ impl Binding {
     /// The Agent's Hook facts come first; container fields are only an extra check.
     pub fn check(&self, member: &Member, transport: &impl Transport) -> Result<()> {
         crate::feedback::require_unchanged(&self.config.feedback_registry, &member.context)?;
-        crate::opencode::binding::check(&self.config, member)?;
+        crate::opencode::binding::check(&self.config, member, transport.remaining())?;
         let value = get(&self.config, &member.handle, transport)?;
         self.verify(member, &value)?;
         super::tui::check_process(&self.config, member, transport)

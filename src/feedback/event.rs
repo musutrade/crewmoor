@@ -83,17 +83,24 @@ pub fn hook(
     bytes: &[u8],
 ) -> Result<journal::Appended> {
     let context = model::load_for_agent(registry, instance, agent)?;
-    if *agent == AgentKind::Antigravity {
-        return antigravity_hook(registry, &context, bytes);
+    hook_with_context(registry, &context, bytes)
+}
+pub(crate) fn hook_with_context(
+    registry: &Path,
+    context: &super::Context,
+    bytes: &[u8],
+) -> Result<journal::Appended> {
+    if context.registration.agent == AgentKind::Antigravity {
+        return antigravity_hook(registry, context, bytes);
     }
     let input: Input = match serde_json::from_slice(bytes) {
         Ok(input) => input,
-        Err(_) => return journal::refuse(registry, instance, "unknown", "invalid-input"),
+        Err(_) => return journal::refuse(registry, &context.instance, "unknown", "invalid-input"),
     };
     let native = metadata(&input);
     record_hook(
         registry,
-        &context,
+        context,
         input.identity,
         input.agent_id.is_some(),
         native,

@@ -7,12 +7,28 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
 pub struct Api {
-    client: Client,
     url: Url,
     password: String,
+    timeout: Duration,
+}
+
+fn shared_client() -> Result<&'static Client> {
+    static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .no_proxy()
+                .redirect(redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| error.clone().into())
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,12 +41,7 @@ pub struct PromptReceipt {
 
 impl Api {
     pub fn stream(&self) -> Result<Response> {
-        let client = Client::builder()
-            .redirect(redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
-        Ok(client
+        Ok(shared_client()?
             .get(self.url.join("/api/event")?)
             .basic_auth("opencode", Some(&self.password))
             .send()?
@@ -41,30 +52,26 @@ impl Api {
         if password.is_empty() {
             return Err("missing private OpenCode credential".into());
         }
-        let client = Client::builder()
-            .redirect(redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(timeout)
-            .build()?;
+        shared_client()?;
         Ok(Self {
-            client,
             url,
             password: password.into(),
+            timeout,
         })
     }
 
     pub fn get(&self, path: &str) -> Result<Value> {
-        let request = self
-            .client
+        let request = shared_client()?
             .get(self.url.join(path)?)
+            .timeout(self.timeout)
             .basic_auth("opencode", Some(&self.password));
         decode(request.send()?)
     }
 
     pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        let request = self
-            .client
+        let request = shared_client()?
             .post(self.url.join(path)?)
+            .timeout(self.timeout)
             .basic_auth("opencode", Some(&self.password))
             .json(body);
         decode(request.send()?)
@@ -131,9 +138,14 @@ fn clean_url(url: Url) -> Result<Url> {
 
 fn decode(response: Response) -> Result<Value> {
     let status = response.status();
-    let body: Value = response.json()?;
+    let bytes = crate::fs_util::read_bounded(response, 1_048_576, "OpenCode native HTTP response")?;
     if !status.is_success() {
-        return Err(format!("OpenCode native HTTP {}: {body}", status.as_u16()).into());
+        return Err(format!(
+            "OpenCode native HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&bytes)
+        )
+        .into());
     }
-    Ok(body)
+    Ok(serde_json::from_slice(&bytes)?)
 }

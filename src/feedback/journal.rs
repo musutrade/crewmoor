@@ -21,6 +21,7 @@ pub struct Event {
 }
 pub const REJECTED: &str = "session-rejected";
 pub const HOOK_REJECTED: &str = "hook-rejected";
+const REJECTED_MARKER: &str = "session-rejected.flag";
 /// What one append wrote while holding the journal lock.
 pub enum Appended {
     Recorded(Event),
@@ -43,14 +44,20 @@ pub fn record(registry: &Path, context: &Context, event: &Event, enroll: bool) -
     let _lock = crate::record::Lock::acquire(&root, std::time::Duration::from_millis(100))?;
     model::identifier(&event.native_session_id)?;
     if let Some(expected) = differing(&root, context, &event.native_session_id)? {
-        // Team halts: record only the minimal notice fact, never adopt the new session.
-        let notice = rejection(event, &expected)?;
-        write_event(&root, &notice)?;
-        return Ok(Appended::Rejected(notice));
+        return record_rejection(&root, event, &expected);
     }
     bind(&root, context, &event.native_session_id, enroll)?;
     write_event(&root, event)?;
     Ok(Appended::Recorded(event.clone()))
+}
+fn record_rejection(root: &Path, event: &Event, expected: &str) -> Result<Appended> {
+    // Team halts: record only the minimal notice fact, never adopt the new session.
+    let notice = rejection(event, expected)?;
+    write_event(root, &notice)?;
+    if event.source == "native-hook" {
+        let _ = model::write_new(&root.join(REJECTED_MARKER), b"1");
+    }
+    Ok(Appended::Rejected(notice))
 }
 /// Append a fact about this callback's own forward, outside any session association.
 pub fn note(registry: &Path, instance: &str, event: &Event) -> Result<()> {
@@ -112,15 +119,30 @@ pub fn registered_session(registry: &Path, context: &Context) -> Result<Option<S
 /// Refuse when the Agent's own Hook already reported a different session for this
 /// instance. Read-only: the association is kept and the new session is never adopted.
 /// Takes no lock, so a concurrent Hook append is never refused because of this check.
+#[derive(Deserialize)]
+struct LineCheck {
+    source: String,
+    #[serde(default)]
+    native: NativeFrom,
+}
+#[derive(Default, Deserialize)]
+struct NativeFrom {
+    from: Option<String>,
+}
 pub fn require_unchanged(registry: &Path, context: &Context) -> Result<()> {
     let root = model::instance_dir(registry, &context.instance)?;
-    let changed = completed_events(&root)?
-        .into_iter()
-        .any(|e| e.source == REJECTED && e.native["from"] == "native-hook");
-    if changed {
+    if root.join(REJECTED_MARKER).exists() || has_hook_rejection(&completed_bytes(&root)?)? {
         return Err("Hook reported a changed native session; team halted, binding kept".into());
     }
     Ok(())
+}
+fn has_hook_rejection(bytes: &[u8]) -> Result<bool> {
+    let mut changed = false;
+    for line in std::str::from_utf8(bytes)?.lines() {
+        let entry: LineCheck = serde_json::from_str(line)?;
+        changed |= entry.source == REJECTED && entry.native.from.as_deref() == Some("native-hook");
+    }
+    Ok(changed)
 }
 fn bind(root: &Path, context: &Context, session: &str, enroll: bool) -> Result<()> {
     let path = root.join("native-session.json");
@@ -143,19 +165,33 @@ fn enroll_session(path: &Path, context: &Context, session: &str, enroll: bool) -
     }
     model::write_new(path, &serde_json::to_vec(session)?)
 }
-/// Time of the latest completed native Hook `event` the Agent reported for `session`.
-pub(crate) fn latest_native(
+/// Time of the latest completed idle native Hook `Stop` the Agent reported for `session`.
+pub(crate) fn latest_idle_stop(
     registry: &Path,
     instance: &str,
-    event: &str,
     session: &str,
 ) -> Result<Option<u64>> {
     let root = model::instance_dir(registry, instance)?;
-    Ok(completed_events(&root)?
-        .iter()
-        .rev()
-        .find(|e| e.source == "native-hook" && e.event == event && e.native_session_id == session)
-        .map(|e| e.received_ms))
+    let bytes = completed_bytes(&root)?;
+    for line in std::str::from_utf8(&bytes)?.lines().rev() {
+        if !is_stop_candidate(line, session) {
+            continue;
+        }
+        let event: Event = serde_json::from_str(line)?;
+        if is_idle_native_stop(&event, session) {
+            return Ok(Some(event.received_ms));
+        }
+    }
+    Ok(None)
+}
+fn is_stop_candidate(line: &str, session: &str) -> bool {
+    line.contains("\"native-hook\"") && line.contains("\"Stop\"") && line.contains(session)
+}
+fn is_idle_native_stop(event: &Event, session: &str) -> bool {
+    event.source == "native-hook"
+        && event.event == "Stop"
+        && event.native_session_id == session
+        && !super::is_non_idle_stop(event)
 }
 pub fn now() -> Result<u64> {
     Ok(SystemTime::now()
@@ -183,10 +219,10 @@ pub fn show(registry: &Path, instance: &str) -> Result<Value> {
         "latest_hook_rejection":hook_rejected,"events":events}),
     )
 }
-/// Snapshot of fully appended records: an unterminated last line is an append still in
-/// progress and is left for the next read. Every completed line must parse.
-fn completed_events(root: &Path) -> Result<Vec<Event>> {
-    let bytes = match fs::read(root.join("events.jsonl")) {
+/// Snapshot of fully appended bytes: an unterminated last line is an append still in
+/// progress and is left for the next read.
+fn completed_bytes(root: &Path) -> Result<Vec<u8>> {
+    let mut bytes = match fs::read(root.join("events.jsonl")) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
@@ -195,10 +231,8 @@ fn completed_events(root: &Path) -> Result<Vec<Event>> {
         .iter()
         .rposition(|b| *b == b'\n')
         .map_or(0, |end| end + 1);
-    std::str::from_utf8(&bytes[..complete])?
-        .lines()
-        .map(|line| Ok(serde_json::from_str(line)?))
-        .collect()
+    bytes.truncate(complete);
+    Ok(bytes)
 }
 fn read_events(root: &Path) -> Result<Vec<Event>> {
     match fs::read_to_string(root.join("events.jsonl")) {

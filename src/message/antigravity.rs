@@ -126,15 +126,12 @@ impl Ticket {
     }
     fn publish(&self, pending: &Pending) -> Result<()> {
         let staging = self.path(STAGING);
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staging)?;
-        file.write_all(&serde_json::to_vec(pending)?)?;
-        // The Hook only ever sees a complete ticket.
-        fs::rename(&staging, self.path(PENDING))?;
-        Ok(())
+        let result = write_staging(&staging, pending)
+            .and_then(|()| Ok(fs::rename(&staging, self.path(PENDING))?));
+        if result.is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+        result
     }
     fn is_settled(&self) -> bool {
         self.path(CLAIMED).exists() || self.path(REFUSED).exists()
@@ -243,6 +240,15 @@ impl Drop for Wake {
     }
 }
 
+fn write_staging(staging: &Path, pending: &Pending) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(staging)?;
+    file.write_all(&serde_json::to_vec(pending)?)?;
+    Ok(())
+}
 fn interrupted(error: io::Error) -> Result<()> {
     if error.kind() == io::ErrorKind::Interrupted {
         return Ok(());
@@ -313,8 +319,15 @@ fn submit(
         return ticket.withdraw(error);
     }
     // The window starts after submission; route checks never shorten it.
-    wake.wait(ticket, transport.claim_window())?;
-    ticket.settle(working)
+    if let Err(error) = wake.wait(ticket, transport.claim_window()) {
+        return ticket.withdraw(error);
+    }
+    let current = if ticket.is_settled() {
+        working
+    } else {
+        receiver_working(binding, recipient, transport).unwrap_or(working)
+    };
+    ticket.settle(current)
 }
 
 /// Only a native report of `working` may keep an unclaimed ticket; anything else is unknown.
@@ -350,7 +363,7 @@ fn hook_working(registry: &Path, instance: &str, session: &str) -> bool {
     let Ok(invocation) = last_invocation(registry, instance) else {
         return false;
     };
-    let stopped = feedback::journal::latest_native(registry, instance, "Stop", session);
+    let stopped = feedback::journal::latest_idle_stop(registry, instance, session);
     invocation.conversation_id == session
         && stopped.is_ok_and(|stop| stop.is_none_or(|stop| invocation.received_ms > stop))
 }
@@ -375,8 +388,8 @@ fn note_invocation(registry: &Path, instance: &str, conversation: &str) -> Resul
 
 /// The model turn proceeds: record its start before answering the Hook.
 fn turn_starts(registry: &Path, context: &feedback::Context, conversation: &str) {
-    if note_invocation(registry, &context.instance, conversation).is_err() {
-        eprintln!("CrewMoor could not record the Antigravity turn start");
+    if let Err(error) = note_invocation(registry, &context.instance, conversation) {
+        eprintln!("CrewMoor could not record the Antigravity turn start: {error}");
     }
 }
 
@@ -532,8 +545,10 @@ fn observe_root_invocation(registry: &Path, context: &feedback::Context, input: 
     if input.is_subagent() {
         return;
     }
-    if feedback::note_antigravity_invocation(registry, context, &input.conversation_id).is_err() {
-        eprintln!("CrewMoor could not record the Antigravity session observation");
+    if let Err(error) =
+        feedback::note_antigravity_invocation(registry, context, &input.conversation_id)
+    {
+        eprintln!("CrewMoor could not record the Antigravity session observation: {error}");
     }
     turn_starts(registry, context, &input.conversation_id);
 }

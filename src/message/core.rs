@@ -154,14 +154,21 @@ fn verify_location(member: &Member, identity: &Identity, value: &Value) -> Resul
 /// This is a conservative post-send check: if either session changed in the narrow window
 /// between send and here, the result is `SUBMISSION_UNCONFIRMED` — the message was
 /// physically delivered but its receipt cannot be certified.
-pub fn submitted(binding: &Binding, value: &Value, transport: &impl Transport) -> Result<u64> {
+pub fn submitted(
+    binding: &Binding,
+    value: &Value,
+    is_halt: bool,
+    transport: &impl Transport,
+) -> Result<u64> {
     let turn = value["turn"]
         .as_u64()
         .ok_or("missing core send acceptance turn")?;
     binding.guard()?;
     instance(&binding.config, transport)?;
     binding.check(&binding.dispatcher, transport)?;
-    binding.check(&binding.worker, transport)?;
+    if !is_halt {
+        binding.check(&binding.worker, transport)?;
+    }
     binding.guard()?;
     Ok(turn)
 }

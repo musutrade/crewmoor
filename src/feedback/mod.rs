@@ -91,36 +91,48 @@ pub fn process_hook_event(
     bytes: &[u8],
     transport: &impl Transport,
 ) -> HookOutcome {
-    let written = match ingest_hook(agent, registry, instance, bytes) {
+    match associated_context(agent, registry, instance) {
+        Ok(context) => process_hook_context(&context, registry, bytes, transport),
+        Err(error) => {
+            eprintln!(
+                "CrewMoor Hook ingest failed; feedback not recorded; task is not replayed: {error}"
+            );
+            HookOutcome {
+                recorded: false,
+                forward_error: None,
+            }
+        }
+    }
+}
+pub(crate) fn process_hook_context(
+    context: &Context,
+    registry: &Path,
+    bytes: &[u8],
+    transport: &impl Transport,
+) -> HookOutcome {
+    let written = match event::hook_with_context(registry, context, bytes) {
         Ok(written) => Some(written),
-        Err(_) => {
-            eprintln!("CrewMoor Hook ingest failed; feedback not recorded; task is not replayed");
+        Err(error) => {
+            eprintln!(
+                "CrewMoor Hook ingest failed; feedback not recorded; task is not replayed: {error}"
+            );
             None
         }
     };
     let recorded = matches!(written, Some(Appended::Recorded(_)));
     let forward_error = written
         .as_ref()
-        .and_then(|written| forward_written(registry, instance, written, transport));
+        .and_then(|written| forward_written(registry, &context.instance, written, transport));
     HookOutcome {
         recorded,
         forward_error,
     }
 }
 
-/// The Agent kind of a registered context that this callback's Agent matches.
-pub(crate) fn associated(
-    agent: &str,
-    registry: &Path,
-    instance: &str,
-) -> Result<crate::config::AgentKind> {
+/// The registered context when this callback's Agent matches.
+pub(crate) fn associated_context(agent: &str, registry: &Path, instance: &str) -> Result<Context> {
     let agent_kind: crate::config::AgentKind = serde_json::from_value(agent.into())?;
-    model::load_for_agent(registry, instance, &agent_kind)?;
-    Ok(agent_kind)
-}
-fn ingest_hook(agent: &str, registry: &Path, instance: &str, bytes: &[u8]) -> Result<Appended> {
-    let agent_kind = associated(agent, registry, instance)?;
-    event::hook(registry, instance, &agent_kind, bytes)
+    model::load_for_agent(registry, instance, &agent_kind)
 }
 fn forward_written(
     registry: &Path,
@@ -149,7 +161,7 @@ fn should_forward_recorded(event: &Event) -> bool {
     }
 }
 /// Native Stop facts that explicitly report ongoing work or continuation stay local-only.
-fn is_non_idle_stop(event: &Event) -> bool {
+pub(super) fn is_non_idle_stop(event: &Event) -> bool {
     event
         .native
         .get("fully_idle")

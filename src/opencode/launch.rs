@@ -9,12 +9,12 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader},
-    os::unix::process::CommandExt,
+    io::{BufRead, BufReader, Read},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::Path,
     process::{Child, Stdio},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -27,18 +27,40 @@ pub fn run(args: &[String]) -> Result<()> {
     let image = process::Executable::capture(&config.agent_executable)?;
     let password = uuid::Uuid::new_v4().simple().to_string();
     let mut server = start_server(&launch, &password)?;
-    let result = interact(&launch, &context, &password, &image, &mut server);
-    finish(&launch.root, result, server)
+    let mut sse = None;
+    let result = interact(&launch, &context, &password, &image, &mut server, &mut sse);
+    finish(&launch.root, result, server, sse)
 }
-fn finish(root: &Path, result: Result<()>, mut server: Child) -> Result<()> {
+fn finish(
+    root: &Path,
+    result: Result<()>,
+    mut server: Child,
+    sse: Option<std::thread::JoinHandle<()>>,
+) -> Result<()> {
     drop(server.stdin.take());
-    let ended = server.wait();
+    let ended = wait_server(&mut server, Duration::from_secs(5));
+    if let Some(handle) = sse {
+        let _ = handle.join();
+    }
     save_exit(root, &result, &ended)?;
     result?;
     if !ended?.success() {
         return Err("private OpenCode service exited unsuccessfully".into());
     }
     Ok(())
+}
+fn wait_server(server: &mut Child, limit: Duration) -> std::io::Result<std::process::ExitStatus> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = server.try_wait()? {
+            return Ok(status);
+        }
+        if start.elapsed() >= limit {
+            let _ = server.kill();
+            return server.wait();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 fn launch_context(config: &Config) -> Result<feedback::Context> {
     let registry = config
@@ -61,9 +83,14 @@ fn start_server(launch: &prepare::Launch, password: &str) -> Result<Child> {
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(fs::File::create(
-            launch.root.join("opencode-server.stderr"),
-        )?);
+        .stderr(
+            fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(launch.root.join("opencode-server.stderr"))?,
+        );
     for key in crate::app::CHILD_MARKERS {
         command.env_remove(key);
     }
@@ -93,10 +120,15 @@ fn ready(server: &mut Child) -> Result<String> {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
-        let _ = tx.send(reader.read_line(&mut line).map(|_| line));
+        let read = (&mut reader).take(1_048_577).read_line(&mut line);
+        let _ = tx.send(read.map(|_| line));
         let _ = std::io::copy(&mut reader, &mut std::io::sink());
     });
-    let value: Value = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(20))??)?;
+    let line = rx.recv_timeout(Duration::from_secs(20))??;
+    if line.len() > 1_048_576 {
+        return Err("OpenCode readiness output exceeds 1 MiB".into());
+    }
+    let value: Value = serde_json::from_str(&line)?;
     crate::native::text(&value, "/url")
 }
 
@@ -113,13 +145,14 @@ fn connect(
     password: &str,
     image: &process::Executable,
     server: &mut Child,
+    sse: &mut Option<std::thread::JoinHandle<()>>,
 ) -> Result<Connected> {
     let url = ready(server)?;
     let api = Api::new(&url, password, Duration::from_secs(10))?;
     let info = api.get("/api/info")?;
     check_server(config, server, &info, image)?;
     let session = create_session(config, context, &api)?;
-    super::events::start(config, context, &url, password)?;
+    *sse = Some(super::events::start(config, context, &url, password)?);
     Ok(Connected {
         url,
         password: password.into(),
@@ -148,9 +181,10 @@ fn interact(
     password: &str,
     image: &process::Executable,
     server: &mut Child,
+    sse: &mut Option<std::thread::JoinHandle<()>>,
 ) -> Result<()> {
     let config = &launch.config;
-    let connected = connect(config, context, password, image, server)?;
+    let connected = connect(config, context, password, image, server, sse)?;
     let mut tui = start_tui(launch, &connected)?;
     let recorded = publish(config, context, &connected, server, &tui);
     if recorded.is_err() {
@@ -236,4 +270,22 @@ fn save_exit(
         &root.join("opencode-exit.json"),
         &serde_json::to_vec(&value)?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_server_kills_hung_child_after_budget() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let status = wait_server(&mut child, Duration::from_millis(10)).unwrap();
+        assert!(!status.success());
+    }
 }

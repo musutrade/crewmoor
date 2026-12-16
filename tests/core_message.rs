@@ -726,3 +726,34 @@ fn core_exchange_enforces_single_wall_clock_deadline_against_slow_drip_and_eof()
     );
     server.join().unwrap();
 }
+
+#[test]
+fn core_halt_to_dispatcher_succeeds_after_worker_session_rejection() {
+    let fixture = Fixture::new();
+    let binding = fixture.bind();
+    let changed = json!({
+        "session_id": "worker-after-clear",
+        "cwd": fixture.dir.path(),
+        "hook_event_name": "Stop",
+    });
+    assert!(
+        crewmoor::feedback::ingest(
+            fixture.dir.path(),
+            &binding.worker.context.instance,
+            &crewmoor::config::AgentKind::Codex,
+            &serde_json::to_vec(&changed).unwrap(),
+        )
+        .is_err()
+    );
+    let halt = Message {
+        id: "halt-core-1".into(),
+        from: "worker".into(),
+        to: "dispatcher".into(),
+        reply_to: None,
+        content: "worker session changed".into(),
+    };
+    let receipt = message::send_halt_to_dispatcher(&binding, &halt, &Native).unwrap();
+    assert_eq!(receipt.transport, "accepted");
+    assert!(receipt.native_turn.is_some());
+    assert_eq!(fixture.sends().len(), 1);
+}
