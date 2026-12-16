@@ -54,7 +54,7 @@ Existing sessions are not imported into this workflow.
 ### 1. Install
 
 ```bash
-cargo install --path .
+cargo install --path . --bin crewmoor
 ```
 
 ### 2. Register the Hook callback

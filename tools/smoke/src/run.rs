@@ -18,11 +18,19 @@ pub struct Run {
 }
 pub fn sha256(path: &Path) -> Result<String> {
     let output = Command::new("sha256sum").arg(path).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "sha256sum failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
     let text = String::from_utf8(output.stdout)?;
     Ok(text
         .split_whitespace()
         .next()
-        .ok_or("sha256sum failed")?
+        .ok_or("sha256sum returned empty output")?
         .into())
 }
 impl Run {

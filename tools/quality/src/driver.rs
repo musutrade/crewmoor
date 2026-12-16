@@ -112,23 +112,31 @@ fn add_targets(resolver: &mut Resolver, targets: Vec<Target>) -> Result<()> {
     }
     Ok(())
 }
+type Parsed = BTreeMap<PathBuf, Vec<source::Function>>;
 pub fn policy(manifest: &Path) -> Result<Inventory> {
+    policy_parsed(manifest).map(|(files, _)| files)
+}
+fn policy_parsed(manifest: &Path) -> Result<(Inventory, Parsed)> {
     let manifest = manifest.canonicalize()?;
     config::check(&root())?;
     config::check(manifest.parent().ok_or("missing manifest directory")?)?;
     let files = inventory(&manifest)?;
+    let mut parsed = Parsed::new();
     for (path, test) in &files {
-        source::analyze(&fs::read_to_string(path)?, *test)?;
+        let functions = source::analyze(&fs::read_to_string(path)?, *test)?;
+        parsed.insert(path.clone(), functions);
     }
-    Ok(files)
+    Ok((files, parsed))
 }
 pub fn crap(manifest: &Path, report: &Path) -> Result<()> {
-    let files = policy(manifest)?;
-    let coverage = report_for(manifest, report, &files)?;
+    let (files, parsed) = policy_parsed(manifest)?;
+    crap_parsed(manifest, report, &files, &parsed)
+}
+fn crap_parsed(manifest: &Path, report: &Path, files: &Inventory, parsed: &Parsed) -> Result<()> {
+    let coverage = report_for(manifest, report, files)?;
     let mut count = 0;
-    for (path, test) in files {
-        let functions = source::analyze(&fs::read_to_string(&path)?, test)?;
-        count += coverage::check_file(&path, &functions, &coverage)?;
+    for (path, functions) in parsed {
+        count += coverage::check_file(path, functions, &coverage)?;
     }
     if count == 0 {
         return Err("no functions measured".into());
@@ -190,11 +198,11 @@ pub fn execute(plan: &[Vec<String>], runner: impl Fn(&[String]) -> Result<String
     Ok(())
 }
 pub fn check(manifest: &Path) -> Result<()> {
-    policy(manifest)?;
+    let (files, parsed) = policy_parsed(manifest)?;
     let temp = tempfile::tempdir()?;
     let report = temp.path().join("coverage.json");
     execute(&plan(manifest, &report), command)?;
-    crap(manifest, &report)
+    crap_parsed(manifest, &report, &files, &parsed)
 }
 pub fn business(root: &Path) -> Result<()> {
     business_with(root, check)
@@ -236,17 +244,21 @@ fn excluded_sources(manifest: &Path) -> Result<Vec<PathBuf>> {
     let meta = metadata(manifest)?;
     let mut roots = compiler_sources()?;
     for package in meta.packages {
-        if package.source.is_some() {
-            roots.push(
-                package
-                    .manifest_path
-                    .parent()
-                    .ok_or("dependency has no directory")?
-                    .canonicalize()?,
-            );
+        if let Some(root) = dependency_root(&package)? {
+            roots.push(root);
         }
     }
     Ok(roots)
+}
+fn dependency_root(package: &Package) -> Result<Option<PathBuf>> {
+    if package.source.is_none() {
+        return Ok(None);
+    }
+    let dir = package
+        .manifest_path
+        .parent()
+        .ok_or("dependency has no directory")?;
+    Ok(Some(dir.canonicalize()?))
 }
 fn compiler_sources() -> Result<Vec<PathBuf>> {
     let sysroot = rustc_output("--print=sysroot")?;
