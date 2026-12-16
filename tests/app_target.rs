@@ -155,3 +155,52 @@ fn unknown_subcommand_and_missing_socket_value_are_rejected() {
     assert!(app_target::cli(&["generate".into(), "--output".into()]).is_err());
     assert!(app_target::cli(&["generate".into(), "--bogus".into()]).is_err());
 }
+
+#[test]
+fn generate_sanitizes_control_chars_derives_session_and_uses_private_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("custom.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let doc = serde_json::json!({
+        "value": {
+            "spaces": [{
+                "id": "testmachine/sp-1",
+                "name": "bad\nspace_id = \"injected\"",
+                "tabs": [{"id": "testmachine/tb-1", "name": "tab\r\ninjected"}]
+            }]
+        }
+    });
+    let responses = vec![status_result(), doc];
+    let handle = std::thread::spawn(move || {
+        for resp in &responses {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .ok();
+                let reply = serde_json::json!({"jsonrpc":"2.0","id":1,"result":resp});
+                stream.write_all(format!("{reply}\n").as_bytes()).ok();
+            }
+        }
+    });
+
+    let out = dir.path().join("custom.toml");
+    app_target::cli(&[
+        "generate".into(),
+        "--socket".into(),
+        sock.to_str().unwrap().into(),
+        "--output".into(),
+        out.to_str().unwrap().into(),
+    ])
+    .unwrap();
+    handle.join().unwrap();
+
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let content = std::fs::read_to_string(&out).unwrap();
+    let parsed: crewmoor::app::Binding = toml::from_str(&content).unwrap();
+    assert_eq!(parsed.session, "custom");
+    assert!(parsed.space_id.is_none());
+    assert!(parsed.tab_id.is_none());
+}

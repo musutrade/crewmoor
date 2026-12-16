@@ -1,6 +1,6 @@
 use crate::{Result, failure::NativeFailure};
 use std::{
-    io::{Read, Seek},
+    io::Seek,
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
@@ -23,11 +23,9 @@ pub fn output(cmd: &mut Command, limit: Duration) -> Result<Output> {
     })
 }
 fn snapshot(file: &mut std::fs::File) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 8 * 1024 * 1024;
     file.rewind()?;
-    let length = file.metadata()?.len();
-    let mut bytes = Vec::new();
-    file.take(length).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    crate::fs_util::read_bounded(file, LIMIT, "native CLI output")
 }
 fn wait(child: &mut Child, limit: Duration) -> Result<std::process::ExitStatus> {
     let start = Instant::now();
@@ -42,10 +40,10 @@ fn wait(child: &mut Child, limit: Duration) -> Result<std::process::ExitStatus> 
     }
 }
 fn timeout(child: &mut Child) -> Result<std::process::ExitStatus> {
-    child.kill()?;
+    let _ = child.kill();
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
-        if child.try_wait()?.is_some() {
+        if child.try_wait().ok().flatten().is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));

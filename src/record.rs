@@ -98,15 +98,19 @@ impl Record {
             project: None,
             opencode_native: None,
         };
-        result.save()?;
-        result.bind()?;
+        if let Err(error) = result.save().and_then(|()| result.bind()) {
+            let _ = fs::remove_dir_all(root);
+            return Err(error);
+        }
         Ok(result)
     }
     pub fn save(&self) -> Result<()> {
-        let temporary = self.root.join("record.new");
-        fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(temporary, self.root.join("record.json"))?;
-        Ok(())
+        crate::fs_util::replace_atomic(
+            &self.root,
+            "record.json",
+            &serde_json::to_vec_pretty(self)?,
+            false,
+        )
     }
     pub fn load(root: &Path) -> Result<Self> {
         let record: Self = serde_json::from_slice(&fs::read(root.join("record.json"))?)?;
@@ -228,21 +232,43 @@ fn scope(config: &Config, server_owned: bool) -> &'static str {
     }
 }
 pub struct Lock {
-    path: PathBuf,
+    file: fs::File,
 }
 impl Lock {
+    /// Non-blocking kernel advisory lock; automatically released by the OS on process exit/SIGKILL.
     pub fn take(root: &Path) -> Result<Self> {
-        let path = root.join("operation.lock");
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        Ok(Self { path })
+        let file = open_lock(root)?;
+        file.try_lock()?;
+        Ok(Self { file })
+    }
+    /// Bounded retry over `try_lock` for brief concurrent writers without permanent stale locks.
+    pub fn acquire(root: &Path, wait: std::time::Duration) -> Result<Self> {
+        let file = open_lock(root)?;
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Explicit unlock releases the open file description immediately even if a
+        // concurrent fork() still holds a pre-exec O_CLOEXEC duplicate descriptor.
+        let _ = self.file.unlock();
     }
+}
+fn open_lock(root: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(root.join("operation.lock"))?)
 }

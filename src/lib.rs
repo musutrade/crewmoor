@@ -5,6 +5,7 @@ pub mod core;
 pub mod engine;
 pub mod failure;
 pub mod feedback;
+pub(crate) mod fs_util;
 pub mod holders;
 pub mod issue;
 pub mod message;

@@ -23,7 +23,12 @@ impl Default for Cli {
 }
 impl Gh for Cli {
     fn call(&self, args: &[String]) -> Result<Value> {
-        decode(Command::new(&self.program).args(args).output()?)
+        let mut command = Command::new(&self.program);
+        command.args(args);
+        decode(crate::transport::output(
+            &mut command,
+            std::time::Duration::from_secs(30),
+        )?)
     }
 }
 fn decode(output: Output) -> Result<Value> {

@@ -97,6 +97,9 @@ pub fn inspect(record: &mut Record, runner: &impl Runner) -> Result<()> {
     record.save()
 }
 pub fn stop(record: &mut Record, runner: &impl Runner) -> Result<()> {
+    if !record.request_issued && record.server.is_none() && record.handle.is_none() {
+        return stop_unstarted(record);
+    }
     record.guard()?;
     record.phase = "stop-intent".into();
     record.save()?;
@@ -105,6 +108,17 @@ pub fn stop(record: &mut Record, runner: &impl Runner) -> Result<()> {
         Runtime::Tui => tui::stop(record, runner)?,
     };
     finish_stop(record, empty)
+}
+fn stop_unstarted(record: &mut Record) -> Result<()> {
+    record.process_verified = false;
+    record.phase = if record.server_owned {
+        "stopped"
+    } else {
+        "target-stopped-host-retained"
+    }
+    .into();
+    record.save()?;
+    record.release()
 }
 fn finish_stop(record: &mut Record, empty: bool) -> Result<()> {
     if !record.server_owned {
@@ -169,7 +183,11 @@ pub fn preserve(record: &mut Record, result: Result<()>) -> Result<()> {
     if let Err(error) = result {
         record.phase = "unknown-outcome".into();
         record.process_verified = false;
-        record.save()?;
+        if let Err(save_error) = record.save() {
+            return Err(
+                format!("{error} (additionally failed to save record: {save_error})").into(),
+            );
+        }
         return Err(error);
     }
     Ok(())

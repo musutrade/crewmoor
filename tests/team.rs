@@ -1013,8 +1013,10 @@ fn the_session_check_reads_while_a_hook_append_holds_the_journal_lock() {
     let (binding, root) = bound(&setup);
     let held = crewmoor::record::Lock::take(&root).unwrap();
     message::send(&binding, &request("during-hook"), &Native).unwrap();
+    assert!(crewmoor::record::Lock::take(&root).is_err());
     drop(held);
-    assert!(!root.join("operation.lock").exists());
+    let reacquired = crewmoor::record::Lock::take(&root).unwrap();
+    drop(reacquired);
 }
 #[test]
 fn a_hook_append_during_the_session_check_is_recorded_and_seen() {

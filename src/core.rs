@@ -28,7 +28,10 @@ pub fn create(r: &mut Record, runner: &impl Runner) -> Result<()> {
     crate::app::check_layout(r, runner)?;
     r.container_id = Some(text(&value, "/core/id")?);
     request_agent(r, runner)?;
-    capture_holders(r, runner)
+    if r.server_owned {
+        capture_holders(r, runner)?;
+    }
+    Ok(())
 }
 fn request_agent(r: &mut Record, runner: &impl Runner) -> Result<()> {
     let args = launch_args(r)?;
@@ -114,11 +117,15 @@ pub fn inspect_target(r: &mut Record, runner: &impl Runner) -> Result<Value> {
     let handle = r.handle.as_deref().ok_or("missing returned terminal")?;
     let value = runner.call(r, &strings(&["get", handle]))?;
     verify_identity(r, &value)?;
-    if r.created_ms.is_none() {
-        r.created_ms = Some(value["created_ms"].as_u64().ok_or("missing generation")?);
+    let generation = value["created_ms"].as_u64().ok_or("missing generation")?;
+    if let Some(expected) = r.created_ms {
+        if expected != generation {
+            return Err("terminal generation changed".into());
+        }
+    } else {
+        r.created_ms = Some(generation);
         r.save()?;
     }
-    verify_target(r, &value)?;
     Ok(value)
 }
 pub fn verify_target(r: &Record, value: &Value) -> Result<()> {
@@ -171,6 +178,9 @@ fn observed_process(r: &Record, value: &Value) -> Result<Option<process::Identit
 }
 pub fn stop(r: &mut Record, runner: &impl Runner) -> Result<bool> {
     if !r.server_owned && r.handle.is_none() {
+        if !r.request_issued {
+            return Ok(false);
+        }
         return Err("App target unknown; terminal binding retained".into());
     }
     if r.handle.is_some() {

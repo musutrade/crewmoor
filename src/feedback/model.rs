@@ -2,8 +2,7 @@ use crate::{Result, config::AgentKind};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 
@@ -59,13 +58,7 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)?
-        .write_all(bytes)?;
-    Ok(())
+    crate::fs_util::write_new_atomic(path, bytes)
 }
 pub fn register(registry: &Path, mut registration: Registration) -> Result<Context> {
     crate::config::absolute(registry)?;

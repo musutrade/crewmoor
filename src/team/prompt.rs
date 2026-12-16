@@ -77,6 +77,7 @@ pub fn deliver_all(
 }
 
 pub fn deliver_native(record: &Record, prompt: &str) -> Result<()> {
+    record.guard()?;
     match record.config.runtime {
         Runtime::Core => deliver_core(record, prompt, &Native, &mut core_send_native),
         Runtime::Tui => deliver_tui(record, prompt, &Native),
@@ -306,5 +307,6 @@ mod tests {
         let runner_bad = StubRunner::new(vec![Ok(pane_ok), Ok(json!({"type": "other"}))]);
         let err = deliver_tui(&record, "hello", &runner_bad).unwrap_err();
         assert!(err.to_string().contains("did not acknowledge"), "{err}");
+        assert!(deliver_native(&record, "hello").is_err());
     }
 }

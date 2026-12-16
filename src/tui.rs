@@ -142,13 +142,14 @@ fn create_workspace(r: &mut Record, runner: &impl Runner) -> Result<()> {
 }
 fn create_tab(r: &mut Record, runner: &impl Runner, workspace: &str) -> Result<()> {
     let value = runner.call(r, &tab_args(r, workspace))?;
+    let actual_workspace = text(&value, "/root_pane/workspace_id")?;
     r.handle = Some(text(&value, "/root_pane/pane_id")?);
     r.terminal_id = Some(text(&value, "/root_pane/terminal_id")?);
     r.tab_id = Some(text(&value, "/tab/tab_id")?);
-    r.workspace_id = Some(workspace.into());
+    r.workspace_id = Some(actual_workspace.clone());
     r.phase = "tab-created".into();
     r.save()?;
-    if text(&value, "/root_pane/workspace_id")? != workspace {
+    if actual_workspace != workspace {
         return Err("tab created outside the team workspace".into());
     }
     Ok(())
@@ -220,7 +221,9 @@ pub fn observe(r: &mut Record, runner: &impl Runner) -> Result<()> {
     if info["pane_id"].as_str() != Some(pane) {
         return Err("process-info pane changed".into());
     }
-    r.terminal_process = shell_process(info);
+    if let Some(shell) = shell_process(info) {
+        r.terminal_process = Some(shell);
+    }
     let current = observed_agent(r, info)?;
     r.process_verified = process::remember(&mut r.agent_process, current)?;
     // Do not persist unrelated foreground argv or container semantic status.

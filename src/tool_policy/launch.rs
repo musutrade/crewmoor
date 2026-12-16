@@ -374,7 +374,8 @@ fn claude_settings(args: &[String], cwd: &Path) -> Result<Value> {
 }
 fn remove_settings(args: &mut Vec<String>) {
     while let Some(index) = args.iter().position(|arg| arg == "--settings") {
-        args.drain(index..index + 2);
+        let end = (index + 2).min(args.len());
+        args.drain(index..end);
     }
 }
 fn quote(path: &Path) -> String {
@@ -482,5 +483,8 @@ mod tests {
             claude_settings(&inline, role).unwrap()["env"]["SETTINGS_ORIGIN"],
             "inline"
         );
+        let mut dangling = vec!["--model".into(), "sonnet".into(), "--settings".into()];
+        remove_settings(&mut dangling);
+        assert_eq!(dangling, vec!["--model", "sonnet"]);
     }
 }

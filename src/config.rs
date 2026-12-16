@@ -140,11 +140,15 @@ pub fn name(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > 24 {
         return Err("name must have 1..24 characters".into());
     }
-    if !value
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    if value.starts_with('-')
+        || value.ends_with('-')
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err("name must contain lowercase letters, digits or -".into());
+        return Err(
+            "name must contain lowercase letters, digits or - and not start/end with -".into(),
+        );
     }
     Ok(())
 }
@@ -247,6 +251,7 @@ impl Config {
         }
         if self.team_project.is_some()
             && (self.runtime != Runtime::Core
+                || (self.app.is_none() && self.app_target.is_none())
                 || self.app.as_ref().is_some_and(|app| app.space_id.is_some()))
         {
             return Err("team project requires core project placement".into());
