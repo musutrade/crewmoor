@@ -143,9 +143,9 @@ fn receive(agent: &str, registry: &Path, instance: &str) -> bool {
     let deadline = std::time::Instant::now() + forward_budget();
     let transport = crate::message::Bounded::until(deadline);
     // An unknown or mismatched context never reads stdin.
-    if super::associated(agent, registry, instance).is_err() {
+    let Ok(context) = super::associated_context(agent, registry, instance) else {
         return false;
-    }
+    };
     let mut bytes = Vec::new();
     let read = std::io::stdin().take(1_048_577).read_to_end(&mut bytes);
     if read.is_err() {
@@ -156,7 +156,7 @@ fn receive(agent: &str, registry: &Path, instance: &str) -> bool {
         let _ = super::journal::refuse(registry, instance, "unknown", "input-too-large");
         return false;
     }
-    let outcome = super::process_hook_event(agent, registry, instance, &bytes, &transport);
+    let outcome = super::process_hook_context(&context, registry, &bytes, &transport);
     if let Some(error) = outcome.forward_error {
         eprintln!("CrewMoor forward unconfirmed; not resent: {error}");
     }

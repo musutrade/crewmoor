@@ -135,3 +135,29 @@ fn explicit_v2_options_and_prompt_do_not_invent_root_model_flags() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn api_preserves_http_status_on_non_json_error_body() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        stream
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nplain error")
+            .unwrap();
+    });
+    let api = Api::new(&format!("http://{address}"), "p", Duration::from_secs(5))?;
+    let err = api.get("/api/info").unwrap_err().to_string();
+    assert!(err.contains("502"), "{err}");
+    assert!(err.contains("plain error"), "{err}");
+    server.join().unwrap();
+    Ok(())
+}

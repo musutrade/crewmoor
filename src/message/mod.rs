@@ -84,7 +84,7 @@ pub fn send<'a>(
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     let recipient = route(binding, message, transport)?;
-    do_send(binding, recipient, message, None, true, transport)
+    do_send(binding, recipient, message, None, true, false, transport)
 }
 /// Send a halt notification to the dispatcher only.
 /// Skips the sender session check because the worker has a rejected session after `/clear`.
@@ -94,7 +94,7 @@ pub fn send_halt_to_dispatcher<'a>(
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     let recipient = route_halt(binding, message, transport)?;
-    do_send(binding, recipient, message, None, true, transport)
+    do_send(binding, recipient, message, None, true, true, transport)
 }
 /// Add a readable copy only for the feedback producer's explicitly supplied fact.
 /// The legacy message content and all routing checks keep their existing semantics.
@@ -121,6 +121,7 @@ pub(crate) fn send_feedback<'a>(
         message,
         Some(view),
         compact_stop,
+        is_halt,
         transport,
     )
 }
@@ -172,6 +173,7 @@ fn do_send<'a>(
     message: &'a Message,
     feedback_view: Option<FeedbackView>,
     compact: bool,
+    is_halt: bool,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     let envelope = Envelope {
@@ -183,7 +185,7 @@ fn do_send<'a>(
     let text = envelope.encode(compact)?;
     match recipient.context.registration.agent {
         crate::config::AgentKind::OpenCode => {
-            return send_opencode(binding, recipient, envelope, &text, transport);
+            return send_opencode(binding, recipient, envelope, &text, is_halt, transport);
         }
         crate::config::AgentKind::Antigravity => {
             let outcome = antigravity::send(binding, recipient, &message.id, &text, transport)?;
@@ -196,13 +198,14 @@ fn do_send<'a>(
         }
         _ => {}
     }
-    send_terminal(binding, recipient, envelope, &text, transport)
+    send_terminal(binding, recipient, envelope, &text, is_halt, transport)
 }
 fn send_terminal<'a>(
     binding: &'a Binding,
     recipient: &Member,
     envelope: Envelope<'a>,
     text: &str,
+    is_halt: bool,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     #[cfg(target_os = "linux")]
@@ -214,7 +217,7 @@ fn send_terminal<'a>(
         crate::config::Runtime::Core => strings(&["send", &recipient.handle, text]),
     };
     let result = transport.call(&binding.config, &args);
-    let native_turn = submission(binding, recipient, result, transport)?;
+    let native_turn = submission(binding, recipient, result, is_halt, transport)?;
     Ok(Receipt {
         envelope,
         transport: "accepted",
@@ -227,6 +230,7 @@ fn send_opencode<'a>(
     recipient: &'a Member,
     envelope: Envelope<'a>,
     text: &str,
+    is_halt: bool,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     let submitted = transport.session_prompt(&binding.config, recipient, text);
@@ -240,7 +244,9 @@ fn send_opencode<'a>(
         .and_then(|receipt| {
             binding.guard()?;
             binding.check(&binding.dispatcher, transport)?;
-            binding.check(&binding.worker, transport)?;
+            if !is_halt {
+                binding.check(&binding.worker, transport)?;
+            }
             Ok(receipt)
         })
         .map_err(|error| {
@@ -257,6 +263,7 @@ fn submission(
     binding: &Binding,
     recipient: &Member,
     result: Result<serde_json::Value>,
+    is_halt: bool,
     transport: &impl Transport,
 ) -> Result<Option<u64>> {
     // A prompt that was never started was not submitted; only a started one is unknown.
@@ -266,7 +273,7 @@ fn submission(
     };
     let verified = result.and_then(|value| {
         if binding.config.runtime == crate::config::Runtime::Core {
-            return core::submitted(binding, &value, transport).map(Some);
+            return core::submitted(binding, &value, is_halt, transport).map(Some);
         }
         if value["type"] != "agent_prompted" {
             return Err("missing native prompt acceptance".into());

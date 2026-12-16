@@ -31,38 +31,65 @@ pub fn enroll(config: &Config, context: &Context, session: &Value) -> Result<()>
     };
     journal::append(registry, context, &event, true)
 }
-pub fn start(config: &Config, context: &Context, url: &str, password: &str) -> Result<()> {
+pub fn start(
+    config: &Config,
+    context: &Context,
+    url: &str,
+    password: &str,
+) -> Result<std::thread::JoinHandle<()>> {
     let response = Api::new(url, password, Duration::from_secs(10))?.stream()?;
     let registry = config.feedback_registry.clone().ok_or("missing registry")?;
     let context = Context {
         instance: context.instance.clone(),
         registration: context.registration.clone(),
     };
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         if let Err(error) = consume(&registry, &context, BufReader::new(response)) {
             eprintln!("OpenCode native SSE ended; gap is not replayed: {error}");
         }
         let _ = gap(&registry, &context);
     });
-    Ok(())
+    Ok(handle)
 }
+const SSE_LIMIT: usize = 1_048_576;
 fn consume(registry: &Path, context: &Context, mut reader: impl BufRead) -> Result<()> {
     let mut data = String::new();
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        line.clear();
+        if read_sse_line(&mut reader, &mut line)? == 0 {
             return Ok(());
         }
-        if line.trim_end().is_empty() {
-            if !data.is_empty() {
-                record(registry, context, &serde_json::from_str(&data)?)?;
-                data.clear();
-            }
+        if line == "\n" || line == "\r\n" {
+            flush_sse(registry, context, &mut data)?;
         } else if let Some(part) = line.strip_prefix("data:") {
-            data.push_str(part.trim());
-            data.push('\n');
+            push_sse_data(&mut data, part)?;
         }
     }
+}
+fn read_sse_line(reader: &mut impl BufRead, line: &mut String) -> Result<usize> {
+    let read = std::io::Read::take(reader, (SSE_LIMIT + 1) as u64).read_line(line)?;
+    if line.len() > SSE_LIMIT {
+        return Err("OpenCode native SSE line exceeds 1 MiB".into());
+    }
+    Ok(read)
+}
+fn push_sse_data(data: &mut String, part: &str) -> Result<()> {
+    let trimmed = part.trim_end_matches(['\r', '\n']);
+    let value = trimmed.strip_prefix(' ').unwrap_or(trimmed);
+    if data.len() + value.len() + 1 > SSE_LIMIT {
+        return Err("OpenCode native SSE event exceeds 1 MiB".into());
+    }
+    data.push_str(value);
+    data.push('\n');
+    Ok(())
+}
+fn flush_sse(registry: &Path, context: &Context, data: &mut String) -> Result<()> {
+    if !data.is_empty() {
+        record(registry, context, &serde_json::from_str(data)?)?;
+        data.clear();
+    }
+    Ok(())
 }
 fn record(registry: &Path, context: &Context, value: &Value) -> Result<()> {
     let Some(kind) = value["type"].as_str() else {
@@ -204,6 +231,8 @@ mod tests {
     fn malformed_native_sse_and_missing_registry_are_errors_without_replay() {
         let (root, context, mut config) = setup();
         assert!(consume(root.path(), &context, Cursor::new("data: broken\n\n")).is_err());
+        let oversized = format!("data: {}\n\n", "a".repeat(SSE_LIMIT + 8));
+        assert!(consume(root.path(), &context, Cursor::new(oversized)).is_err());
         config.feedback_registry = None;
         assert!(enroll(&config, &context, &json!({"id":"ses_A"})).is_err());
     }

@@ -60,12 +60,15 @@ pub fn capture(config: &Config, context: &Context, peer: &Peer) -> Result<Option
     }
     Ok(Some(Bound::from(&endpoint)))
 }
-pub fn check(config: &Config, member: &Member) -> Result<()> {
+pub fn check(config: &Config, member: &Member, timeout: Duration) -> Result<()> {
     if member.context.registration.agent != AgentKind::OpenCode {
         return Ok(());
     }
+    if timeout.is_zero() {
+        return Err(crate::message::NotStarted.into());
+    }
     let endpoint = matched(config, member)?;
-    endpoint.verify(Duration::from_secs(10))?;
+    endpoint.verify(timeout)?;
     Ok(())
 }
 fn matched(config: &Config, member: &Member) -> Result<Endpoint> {

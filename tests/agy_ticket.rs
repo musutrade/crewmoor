@@ -413,7 +413,23 @@ fn native_pre_invocation_newer_than_stop_queues_and_a_later_stop_revokes() {
     assert_eq!(queued.transport, "ticket-queued");
     let ticket = fixture.last_ticket();
     assert!(fixture.files(&ticket, "pending").exists());
-    // Its Stop Hook then reports the turn ended: the receiver is no longer working.
+    // A non-idle Stop does NOT mark the receiver idle: a queued ticket stays pending.
+    std::thread::sleep(Duration::from_millis(5));
+    let non_idle = json!({"conversationId":CONVERSATION,"cwd":fixture.registry().canonicalize().unwrap(),
+        "hookEventName":"Stop","fullyIdle":false,"continuationActive":true});
+    let outcome = feedback::process_hook_event(
+        "antigravity",
+        fixture.registry(),
+        fixture.instance(),
+        &serde_json::to_vec(&non_idle).unwrap(),
+        &Native,
+    );
+    assert!(outcome.recorded);
+    let still_queued = fixture
+        .send("native-non-idle", &Clock::new(30, 600_000))
+        .unwrap();
+    assert_eq!(still_queued.transport, "ticket-queued");
+    // Its idle Stop Hook then reports the turn ended: the receiver is no longer working.
     std::thread::sleep(Duration::from_millis(5));
     let stop = json!({"conversationId":CONVERSATION,"cwd":fixture.registry().canonicalize().unwrap(),
         "hookEventName":"Stop","fullyIdle":true});
