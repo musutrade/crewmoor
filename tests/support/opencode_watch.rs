@@ -18,7 +18,11 @@ pub fn watch(directory: &Path) -> mpsc::Receiver<std::io::Result<()>> {
     let file = unsafe { File::from_raw_fd(descriptor) };
     let directory = CString::new(directory.as_os_str().as_bytes()).unwrap();
     let watch = unsafe {
-        libc::inotify_add_watch(file.as_raw_fd(), directory.as_ptr(), libc::IN_CLOSE_WRITE)
+        libc::inotify_add_watch(
+            file.as_raw_fd(),
+            directory.as_ptr(),
+            libc::IN_CLOSE_WRITE | libc::IN_CREATE | libc::IN_MOVED_TO,
+        )
     };
     assert!(watch >= 0);
     let (tx, rx) = mpsc::channel();

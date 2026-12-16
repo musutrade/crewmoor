@@ -40,7 +40,7 @@ pub fn append(registry: &Path, context: &Context, event: &Event, enroll: bool) -
 }
 pub fn record(registry: &Path, context: &Context, event: &Event, enroll: bool) -> Result<Appended> {
     let root = model::instance_dir(registry, &context.instance)?;
-    let _lock = crate::record::Lock::take(&root)?;
+    let _lock = crate::record::Lock::acquire(&root, std::time::Duration::from_millis(100))?;
     model::identifier(&event.native_session_id)?;
     if let Some(expected) = differing(&root, context, &event.native_session_id)? {
         // Team halts: record only the minimal notice fact, never adopt the new session.
@@ -55,7 +55,7 @@ pub fn record(registry: &Path, context: &Context, event: &Event, enroll: bool) -
 /// Append a fact about this callback's own forward, outside any session association.
 pub fn note(registry: &Path, instance: &str, event: &Event) -> Result<()> {
     let root = model::instance_dir(registry, instance)?;
-    let _lock = crate::record::Lock::take(&root)?;
+    let _lock = crate::record::Lock::acquire(&root, std::time::Duration::from_millis(100))?;
     write_event(&root, event)
 }
 pub fn refuse(registry: &Path, instance: &str, event: &str, reason: &str) -> Result<Appended> {
@@ -166,7 +166,7 @@ pub fn now() -> Result<u64> {
 pub fn show(registry: &Path, instance: &str) -> Result<Value> {
     let context = model::load(registry, instance)?;
     let root = model::instance_dir(registry, instance)?;
-    let _lock = crate::record::Lock::take(&root)?;
+    let _lock = crate::record::Lock::acquire(&root, std::time::Duration::from_millis(100))?;
     let events = read_events(&root)?;
     let last_hook = events.iter().rev().find(|e| {
         matches!(

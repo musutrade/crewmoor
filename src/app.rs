@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
-    os::unix::fs::PermissionsExt,
     os::unix::net::UnixStream,
     path::PathBuf,
     time::{Duration, Instant},
@@ -152,28 +151,35 @@ fn remaining_budget(deadline: Instant) -> Result<Duration> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "core RPC deadline exceeded").into())
 }
 fn read_line_until(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>> {
+    const LIMIT: usize = 1_048_576;
     let mut line = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while line.len() < 1_048_576 {
+    let mut chunk = [0u8; 16_384];
+    loop {
         stream.set_read_timeout(Some(remaining_budget(deadline)?))?;
-        let read = stream.read(&mut chunk)?;
-        if read == 0 {
-            break;
-        }
-        let take = read.min(1_048_576 - line.len());
-        if append_chunk(&mut line, &chunk[..take]) {
-            break;
+        let read = match stream.read(&mut chunk) {
+            Ok(0) => return Ok(line),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if append_chunk(&mut line, &chunk[..read], LIMIT)? {
+            return Ok(line);
         }
     }
-    Ok(line)
 }
-fn append_chunk(line: &mut Vec<u8>, bytes: &[u8]) -> bool {
+fn append_chunk(line: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<bool> {
     if let Some(end) = bytes.iter().position(|&byte| byte == b'\n') {
+        if line.len() + end + 1 > limit {
+            return Err("core RPC response exceeds 1 MiB".into());
+        }
         line.extend_from_slice(&bytes[..=end]);
-        return true;
+        return Ok(true);
+    }
+    if line.len() + bytes.len() >= limit {
+        return Err("core RPC response exceeds 1 MiB".into());
     }
     line.extend_from_slice(bytes);
-    false
+    Ok(false)
 }
 pub fn decode(reply: Value) -> Result<Value> {
     if reply["jsonrpc"] != "2.0" || reply["id"] != 1 {
@@ -227,6 +233,10 @@ pub const CHILD_MARKERS: &[&str] = &[
     "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
     "CODEX_SANDBOX",
     "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    crate::opencode::prepare::LAUNCH_ENV,
     "CI",
     "CONTINUOUS_INTEGRATION",
     "NO_COLOR",
@@ -236,8 +246,7 @@ pub const CHILD_MARKERS: &[&str] = &[
 ];
 pub const ENV_PROGRAM: &str = "/usr/bin/env";
 fn check_env_program() -> Result<()> {
-    let meta = std::fs::metadata(ENV_PROGRAM)?;
-    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+    if !crate::fs_util::is_executable(std::path::Path::new(ENV_PROGRAM)) {
         return Err("App child environment executable unavailable".into());
     }
     Ok(())

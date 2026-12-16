@@ -315,3 +315,16 @@ fn binary_exits_nonzero_when_gh_fails_or_nothing_is_assigned() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no issue assigned"));
     assert!(!crewmoor(&bin, &[]).status.success());
 }
+
+#[test]
+fn repo_rejects_dot_segments_and_state_validates_assignment() {
+    assert!(issue::repo("./repo").is_err());
+    assert!(issue::repo("owner/..").is_err());
+    let gh = Fake::new(json!({"state":"OPEN"}));
+    let invalid = Assignment {
+        repo: "owner/..".into(),
+        number: 1,
+    };
+    assert!(issue::state(&invalid, &gh).is_err());
+    assert!(gh.calls().is_empty());
+}

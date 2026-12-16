@@ -7,7 +7,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Seek, Write},
+    io::{Seek, Write},
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -31,12 +31,8 @@ pub fn cli(args: &[String]) -> Result<()> {
     Ok(())
 }
 fn input() -> Result<Value> {
-    let mut text = String::new();
-    std::io::stdin().take(1_048_577).read_to_string(&mut text)?;
-    if text.len() > 1_048_576 {
-        return Err("tool input exceeds 1 MiB".into());
-    }
-    Ok(serde_json::from_str(&text)?)
+    let bytes = crate::fs_util::read_bounded(std::io::stdin(), 1_048_576, "tool input")?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 fn verify() -> Result<()> {
     let path =
@@ -83,41 +79,49 @@ pub(super) fn forward(command: Command, value: &Value) -> Result<Value> {
     let (mut child, mut stdout) = legacy_io(command, value)?;
     wait(&mut child)?;
     stdout.rewind()?;
-    let mut output = String::new();
-    stdout.take(1_048_577).read_to_string(&mut output)?;
-    if output.len() > 1_048_576 {
-        return Err("legacy checker output too large".into());
-    }
-    Ok(serde_json::from_str(&output)?)
+    let bytes = crate::fs_util::read_bounded(&mut stdout, 1_048_576, "checker output")?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 fn legacy_io(mut command: Command, value: &Value) -> Result<(std::process::Child, std::fs::File)> {
+    let mut stdin = tempfile::tempfile()?;
+    stdin.write_all(&serde_json::to_vec(value)?)?;
+    stdin.rewind()?;
     let stdout = tempfile::tempfile()?;
-    let mut child = command
-        .stdin(Stdio::piped())
+    let child = command
+        .stdin(Stdio::from(stdin))
         .stdout(stdout.try_clone()?)
         .stderr(Stdio::null())
         .spawn()?;
-    let mut stdin = child.stdin.take().ok_or("checker stdin missing")?;
-    let bytes = value.to_string();
-    std::thread::spawn(move || {
-        let _ = stdin.write_all(bytes.as_bytes());
-    });
     Ok((child, stdout))
 }
 fn wait(child: &mut std::process::Child) -> Result<()> {
+    wait_within(child, Duration::from_secs(6))
+}
+fn wait_within(child: &mut std::process::Child, limit: Duration) -> Result<()> {
     let start = std::time::Instant::now();
-    while child.try_wait()?.is_none() {
-        if start.elapsed() >= Duration::from_secs(6) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("legacy independent checker timed out".into());
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return check_status(status);
+        }
+        if start.elapsed() >= limit {
+            reap_timeout(child);
+            return Err("independent checker timed out".into());
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    if !child.wait()?.success() {
-        return Err("legacy independent checker failed".into());
+}
+fn check_status(status: std::process::ExitStatus) -> Result<()> {
+    if !status.success() {
+        return Err("independent checker failed".into());
     }
     Ok(())
+}
+fn reap_timeout(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 fn denial(bridge: bool, reason: &str) -> Value {
     let reason = format!("Tool rule hook adapter: denied; {reason}");
@@ -184,4 +188,22 @@ fn event_identity(
         return Err("tool hook agent kind mismatch".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_within_kills_and_reaps_timed_out_child() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let err = wait_within(&mut child, Duration::from_millis(10)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
 }

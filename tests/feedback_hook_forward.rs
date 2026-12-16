@@ -496,14 +496,13 @@ fn a_failed_append_under_a_held_lock_never_resends_an_old_rejection() {
         "the native rejection is forwarded once"
     );
     let before = fixture.events().len();
-    let lock = fixture.worker_root().join("operation.lock");
-    fs::write(&lock, b"").unwrap();
+    let held = crewmoor::record::Lock::take(&fixture.worker_root()).unwrap();
     for session in ["worker-session", "after-clear"] {
         let outcome = fixture.hook_event("worker", session, "Stop");
         assert!(!outcome.recorded, "{session}");
         assert!(outcome.forward_error.is_none(), "{session}");
     }
-    fs::remove_file(lock).unwrap();
+    drop(held);
     assert_eq!(
         fixture.submissions(),
         1,

@@ -8,9 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -52,7 +51,7 @@ pub fn team_tab(shared: &Project, core_id: &str, cwd: &Path, doc: &Value) -> Res
 pub fn resolve(store: &Path, core_id: &str, cwd: &Path, doc: &Value) -> Result<Project> {
     let directory = store.join("projects");
     fs::create_dir_all(&directory)?;
-    let _lock = Lock::take(&directory)?;
+    let _lock = Lock::acquire(&directory, Duration::from_millis(100))?;
     let path = directory.join("index.json");
     choose(&path, core_id, cwd, doc)
 }
@@ -139,13 +138,10 @@ fn array_or_empty(value: Option<&Value>) -> Result<&[Value]> {
     }
 }
 fn save(path: &Path, projects: &[Project]) -> Result<()> {
-    let temporary = path.with_extension("new");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    file.write_all(&serde_json::to_vec_pretty(projects)?)?;
-    fs::rename(temporary, path)?;
-    Ok(())
+    let parent = path.parent().ok_or("project index has no parent")?;
+    let name = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or("project index name must be UTF-8")?;
+    crate::fs_util::replace_atomic(parent, name, &serde_json::to_vec_pretty(projects)?, false)
 }

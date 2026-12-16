@@ -622,3 +622,16 @@ fn tui_keeps_user_panes_tabs_and_unconfirmed_workspace_removal_partial() {
         assert_eq!(r.phase, "partial-stop");
     }
 }
+
+#[test]
+fn config_name_rejects_leading_or_trailing_hyphen_and_unstarted_record_releases_cleanly() {
+    assert!(crewmoor::config::name("-lead").is_err());
+    assert!(crewmoor::config::name("lead-").is_err());
+    let (dir, cfg, fake) = common::setup(Runtime::Core);
+    let mut record = Record::prepare(cfg, &dir.path().join("prepared")).unwrap();
+    assert!(!record.request_issued);
+    assert!(record.server.is_none());
+    engine::stop(&mut record, &fake).unwrap();
+    assert_eq!(record.phase, "stopped");
+    assert!(record.binding().is_err());
+}

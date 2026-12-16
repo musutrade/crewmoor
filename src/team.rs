@@ -94,11 +94,16 @@ struct Shared {
 }
 impl Team {
     pub fn validate(&self) -> Result<()> {
+        self.validate_schema()?;
+        self.validate_tool_policies()
+    }
+    /// Pure structural validation (no external checker subprocess); safe for `stop`/`bind`.
+    pub(crate) fn validate_schema(&self) -> Result<()> {
         crate::config::name(&self.team)?;
         model::identifier(&self.task)?;
         crate::config::absolute(&self.feedback_registry)?;
         self.validate_target()?;
-        self.validate_roles()?;
+        self.validate_role_schemas()?;
         self.validate_tabs()?;
         let mut names: Vec<_> = self.roles.iter().map(|r| r.role.as_str()).collect();
         names.sort_unstable();
@@ -107,6 +112,14 @@ impl Team {
             return Err("team needs at least two distinct roles".into());
         }
         self.role(&self.dispatcher).map(|_| ())
+    }
+    fn validate_tool_policies(&self) -> Result<()> {
+        for role in &self.roles {
+            if let Some(policy) = &role.tool_policy {
+                policy.validate_role(&role.agent, &role.agent_args, &role.cwd)?;
+            }
+        }
+        Ok(())
     }
     /// TUI teams use an existing host; core teams use an existing App/core target.
     fn validate_target(&self) -> Result<()> {
@@ -121,13 +134,10 @@ impl Team {
         }
     }
     /// Role names become path components; validate names and reminders before any write.
-    fn validate_roles(&self) -> Result<()> {
+    fn validate_role_schemas(&self) -> Result<()> {
         for role in &self.roles {
             crate::config::name(&role.role)?;
             message::validate_constraint(role.message_constraint.as_deref())?;
-            if let Some(policy) = &role.tool_policy {
-                policy.validate_role(&role.agent, &role.agent_args, &role.cwd)?;
-            }
             if role.trust_cwd {
                 crate::config::validate_trust_cwd(&role.agent, &role.agent_args, &role.cwd)?;
             }
@@ -150,10 +160,21 @@ impl Team {
     }
     /// The App target with this role's tab; the target must name its space.
     fn role_app(&self, role: &Role) -> Result<Option<crate::app::Binding>> {
+        if role.tab_id.is_none() {
+            return Ok(None);
+        }
+        let target = self.app()?;
+        self.role_app_from(&target, role)
+    }
+    fn role_app_from(
+        &self,
+        target: &crate::app::Binding,
+        role: &Role,
+    ) -> Result<Option<crate::app::Binding>> {
         let Some(tab) = &role.tab_id else {
             return Ok(None);
         };
-        let mut app = self.app()?;
+        let mut app = target.clone();
         if app.space_id.is_none() {
             return Err("role tab_id needs space_id and tab_id in app_target".into());
         }
@@ -173,7 +194,10 @@ impl Team {
         let target = self.app()?;
         let mut apps = Vec::new();
         for role in &self.roles {
-            apps.push(self.role_app(role)?.unwrap_or_else(|| target.clone()));
+            apps.push(
+                self.role_app_from(&target, role)?
+                    .unwrap_or_else(|| target.clone()),
+            );
         }
         if target.space_id.is_none() {
             return Ok(());
@@ -291,7 +315,7 @@ pub fn launch_root(dir: &Path, role: &str) -> PathBuf {
 }
 fn load(dir: &Path) -> Result<Team> {
     let team: Team = serde_json::from_slice(&fs::read(dir.join("team.json"))?)?;
-    team.validate()?;
+    team.validate_schema()?;
     Ok(team)
 }
 fn context(dir: &Path, role: &str) -> Result<Context> {
@@ -373,24 +397,10 @@ where
             pacing.prompt_delay,
         );
         let (summary, record) = start_member(&team, role, &dir, &mut shared, defer, launch)
-            .map_err(|e| {
-                format!(
-                    "team {} role {} start failed: {e}",
-                    dir.display(),
-                    role.role
-                )
-            })?;
+            .map_err(|e| start_error(&dir, &role.role, &roles, e))?;
         let index = roles.len();
         roles.push(summary);
-        if let (true, Some(text)) = (defer, role.initial_prompt.as_ref()) {
-            deferred.push(prompt::Deferred {
-                index,
-                role: role.role.clone(),
-                record,
-                prompt: text.clone(),
-                launched_at: (clock.now)(),
-            });
-        }
+        queue_deferred(&mut deferred, index, role, record, defer, &mut clock.now);
     }
     prompt::deliver_all(
         &dir,
@@ -402,6 +412,40 @@ where
         send_prompt,
     )?;
     Ok(json!({"team_dir":dir,"roles":roles}))
+}
+fn start_error(
+    dir: &Path,
+    role: &str,
+    roles: &[Value],
+    error: Box<dyn std::error::Error>,
+) -> String {
+    let launched: Vec<_> = roles.iter().filter_map(|r| r["role"].as_str()).collect();
+    format!(
+        "team {} role {role} start failed (already launched: [{}]): {error}",
+        dir.display(),
+        launched.join(", ")
+    )
+}
+fn queue_deferred(
+    deferred: &mut Vec<prompt::Deferred>,
+    index: usize,
+    role: &Role,
+    record: Record,
+    defer: bool,
+    now: &mut impl FnMut() -> Instant,
+) {
+    if defer
+        && record.accepted == Some(true)
+        && let Some(text) = role.initial_prompt.as_ref()
+    {
+        deferred.push(prompt::Deferred {
+            index,
+            role: role.role.clone(),
+            record,
+            prompt: text.clone(),
+            launched_at: now(),
+        });
+    }
 }
 fn stagger_antigravity(
     agent: &AgentKind,
@@ -439,13 +483,15 @@ fn start_member(
     if role.role == team.dispatcher {
         *shared = team.shared(&record)?;
     }
-    let summary = json!({"role":role.role,"feedback_instance":record.config.feedback_instance,
+    let mut summary = json!({"role":role.role,"feedback_instance":record.config.feedback_instance,
         "handle":record.handle,"accepted":record.accepted,
         "process_verified":record.process_verified,"phase":record.phase});
+    if let Some(error) = &record.request_error {
+        summary["request_error"] = json!(error);
+    }
     Ok((summary, record))
 }
 fn create(team: &Team, state: &Path) -> Result<PathBuf> {
-    team.validate()?;
     crate::config::absolute(state)?;
     let parent = state.join("teams");
     model::private_dir(&parent)?;
@@ -595,7 +641,7 @@ pub fn stop(dir: &Path, operate: &mut impl FnMut(&Path) -> Result<Record>) -> Re
     let mut results = Vec::new();
     let mut failed = false;
     for role in team.ordered() {
-        let result = stop_role(dir, &role.role, operate);
+        let result = stop_role(&team, dir, &role.role, operate);
         failed |= result.is_err();
         let result = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
         results.push(json!({"role":role.role,"result":result}));
@@ -607,11 +653,12 @@ pub fn stop(dir: &Path, operate: &mut impl FnMut(&Path) -> Result<Record>) -> Re
     Ok(summary)
 }
 fn stop_role(
+    team: &Team,
     dir: &Path,
     role: &str,
     operate: &mut impl FnMut(&Path) -> Result<Record>,
 ) -> Result<Value> {
-    revoke_role_tickets(dir, role)?;
+    revoke_role_tickets(team, dir, role)?;
     let root = launch_root(dir, role);
     if !root.join("record.json").exists() {
         return Ok(json!("not-launched"));
@@ -623,12 +670,11 @@ fn stop_role(
     let stopped = operate(&root)?;
     Ok(json!(stopped.phase))
 }
-fn revoke_role_tickets(dir: &Path, role: &str) -> Result<()> {
+fn revoke_role_tickets(team: &Team, dir: &Path, role: &str) -> Result<()> {
     let context_path = role_dir(dir, role).join("context.json");
     if !context_path.exists() {
         return Ok(());
     }
-    let team = load(dir)?;
     let context = context(dir, role)?;
     if context.registration.agent == AgentKind::Antigravity {
         crate::message::antigravity::revoke_instance(&team.feedback_registry, &context.instance)?;
@@ -680,7 +726,8 @@ fn stop_cli(args: &[String]) -> Result<Value> {
 /// resource exists, so a disk upgrade after `team generate` never half-starts a team.
 pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>) -> Result<()> {
     team.validate()?;
-    let runtime = version(&team.runtime_binary)?;
+    let mut cache = std::collections::BTreeMap::<PathBuf, String>::new();
+    let runtime = cached_version(&mut cache, &team.runtime_binary, version)?;
     if runtime != team.runtime_version {
         return Err(format!(
             "runtime version changed since team generate: configured {}, actual {runtime}; nothing started",
@@ -689,7 +736,7 @@ pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>)
         .into());
     }
     for role in team.ordered() {
-        let actual = version(&role.agent_executable).map_err(|e| {
+        let actual = cached_version(&mut cache, &role.agent_executable, version).map_err(|e| {
             format!(
                 "role {} Agent version unavailable: {e}; nothing started",
                 role.role
@@ -704,6 +751,18 @@ pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>)
         }
     }
     Ok(())
+}
+fn cached_version(
+    cache: &mut std::collections::BTreeMap<PathBuf, String>,
+    binary: &Path,
+    version: &mut impl FnMut(&Path) -> Result<String>,
+) -> Result<String> {
+    if let Some(found) = cache.get(binary) {
+        return Ok(found.clone());
+    }
+    let actual = version(binary)?;
+    cache.insert(binary.to_path_buf(), actual.clone());
+    Ok(actual)
 }
 fn start_native(config: &str, state: &str) -> Result<Value> {
     let team = read(Path::new(config))?;

@@ -10,7 +10,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -90,10 +89,12 @@ fn generate(input: Template) -> Result<String> {
     let runtime_binary = executable(input.runtime_binary.as_deref(), command)?;
     let runtime_version = version(&runtime_binary)?;
     let found = connection(&input, &runtime_binary, &runtime_version)?;
+    let mut versions = std::collections::BTreeMap::new();
+    versions.insert(runtime_binary.clone(), runtime_version.clone());
     let roles = input
         .roles
         .into_iter()
-        .map(role)
+        .map(|item| role(item, &mut versions))
         .collect::<Result<Vec<_>>>()?;
     let team = Team {
         team: input.team,
@@ -224,7 +225,10 @@ fn core_version(app: &app::Binding, status: &Value, client: &str) -> Result<Stri
     }
     Ok(server)
 }
-fn role(input: RoleInput) -> Result<Role> {
+fn role(
+    input: RoleInput,
+    versions: &mut std::collections::BTreeMap<PathBuf, String>,
+) -> Result<Role> {
     config::absolute(&input.cwd)?;
     if !input.cwd.is_dir() {
         return Err("role cwd is not an existing directory".into());
@@ -238,7 +242,7 @@ fn role(input: RoleInput) -> Result<Role> {
         input.agent_executable.as_deref(),
         input.agent.executable_name(),
     )?;
-    let agent_version = version(&agent_executable)?;
+    let agent_version = cached_version(versions, &agent_executable)?;
     Ok(Role {
         role: input.role,
         cwd: input.cwd,
@@ -255,6 +259,17 @@ fn role(input: RoleInput) -> Result<Role> {
         trust_cwd: input.trust_cwd,
     })
 }
+fn cached_version(
+    versions: &mut std::collections::BTreeMap<PathBuf, String>,
+    binary: &Path,
+) -> Result<String> {
+    if let Some(found) = versions.get(binary) {
+        return Ok(found.clone());
+    }
+    let found = version(binary)?;
+    versions.insert(binary.to_path_buf(), found.clone());
+    Ok(found)
+}
 fn version(binary: &Path) -> Result<String> {
     let version = native::version(binary)?;
     model::identifier(&version)?;
@@ -267,15 +282,12 @@ fn executable(hint: Option<&Path>, default: &str) -> Result<PathBuf> {
     let path = env::var_os("PATH").ok_or("PATH is unset; provide an explicit executable")?;
     let found = env::split_paths(&path)
         .map(|dir| dir.join(default))
-        .find(|path| is_executable(path))
+        .find(|path| crate::fs_util::is_executable(path))
         .ok_or_else(|| format!("executable {default} not found on PATH"))?;
     require_executable(&found)
 }
-fn is_executable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
 fn require_executable(path: &Path) -> Result<PathBuf> {
-    if !is_executable(path) {
+    if !crate::fs_util::is_executable(path) {
         return Err(format!("not an executable file: {}", path.display()).into());
     }
     Ok(path.canonicalize()?)

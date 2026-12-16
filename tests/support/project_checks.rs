@@ -145,8 +145,9 @@ fn invalid_or_duplicate_project_records_and_busy_store_withhold_request() {
                 )
                 .unwrap();
             }
-            _ => fs::write(registry.join("operation.lock"), "synthetic lock").unwrap(),
+            _ => {}
         }
+        let _held_lock = (case == "lock").then(|| crewmoor::record::Lock::take(&registry).unwrap());
         let root = dir.path().join("i");
         assert!(engine::launch(cfg, &root, &fake).is_err());
         let record = Record::load(&root).unwrap();

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -40,6 +40,7 @@ pub fn user_path(agent: &AgentKind) -> Result<PathBuf> {
         }
     };
     let directory = std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(fallback));
     crate::config::absolute(&directory)?;
@@ -106,10 +107,18 @@ fn edit_grouped(
     }
     match action {
         "install" => append_handlers(hooks, agent, entry)?,
-        "uninstall" => {}
+        "uninstall" => prune_empty_hooks(object),
         _ => return Err("choose install or uninstall".into()),
     }
     Ok(())
+}
+fn prune_empty_hooks(object: &mut serde_json::Map<String, Value>) {
+    if let Some(hooks) = object.get_mut("hooks").and_then(Value::as_object_mut) {
+        hooks.retain(|_, groups| groups.as_array().is_none_or(|list| !list.is_empty()));
+        if hooks.is_empty() {
+            object.remove("hooks");
+        }
+    }
 }
 fn edit_antigravity(
     document: &mut serde_json::Map<String, Value>,
@@ -263,6 +272,7 @@ pub fn preview(
 fn validate_locations(paths: &[&Path]) -> Result<()> {
     for path in paths {
         crate::config::absolute(path)?;
+        crate::fs_util::quote_posix(path)?;
     }
     Ok(())
 }
@@ -287,7 +297,6 @@ fn save_preview(
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     model::write_new(path, &serde_json::to_vec_pretty(value)?)
 }
-use std::os::unix::fs::DirBuilderExt;
 fn mode(path: &Path) -> Result<u32> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(metadata.mode() & 0o777),
@@ -378,10 +387,11 @@ fn replace(plan: &Plan, desired: Option<&[u8]>) -> Result<()> {
         return Ok(());
     };
     let parent = plan.path.parent().ok_or("native config has no parent")?;
+    let name = plan
+        .path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or("native config file name must be UTF-8")?;
     model::private_dir(parent)?;
-    let temporary = parent.join(format!(".crewmoor-hooks-{}", uuid::Uuid::new_v4().simple()));
-    model::write_new(&temporary, bytes)?;
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(plan.original_mode))?;
-    fs::rename(temporary, &plan.path)?;
-    Ok(())
+    crate::fs_util::replace_atomic_mode(parent, name, bytes, plan.original_mode & 0o777, true)
 }

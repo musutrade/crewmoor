@@ -45,6 +45,7 @@ pub fn repo(value: &str) -> Result<()> {
     let parts: Vec<&str> = value.split('/').collect();
     let valid = |part: &&str| {
         !part.is_empty()
+            && !matches!(*part, "." | "..")
             && !part.starts_with('-')
             && part
                 .chars()
@@ -76,13 +77,7 @@ pub fn assign(registry: &Path, instance: &str, assignment: &Assignment) -> Resul
 }
 /// Stage a private file beside the record, then rename it over the record atomically.
 pub(crate) fn replace(directory: &Path, file: &str, bytes: &[u8]) -> Result<()> {
-    let staged = directory.join(format!(".{file}.{}", uuid::Uuid::new_v4().simple()));
-    model::write_new(&staged, bytes)?;
-    let renamed = fs::rename(&staged, directory.join(file));
-    if renamed.is_err() {
-        let _ = fs::remove_file(&staged);
-    }
-    Ok(renamed?)
+    crate::fs_util::replace_atomic(directory, file, bytes, false)
 }
 /// The instance's current assignment; no record is an error, never a guess.
 pub fn current(registry: &Path, instance: &str) -> Result<Assignment> {
@@ -105,6 +100,7 @@ pub fn done(registry: &Path, instance: &str, gh: &impl Gh) -> Result<Done> {
 }
 /// Whether GitHub reports this assignment's issue closed.
 pub fn state(assignment: &Assignment, gh: &impl Gh) -> Result<Done> {
+    assignment.validate()?;
     let value = gh.call(&[
         "issue".into(),
         "view".into(),

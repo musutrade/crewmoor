@@ -310,7 +310,7 @@ fn rpc_fixture(
     let mut params = json!({});
     let mut finished = false;
     let mut removed = false;
-    while calls.len() < 11 {
+    while calls.len() < 10 {
         let (mut socket, _) = listener.accept().unwrap();
         let mut line = String::new();
         BufReader::new(&socket).read_line(&mut line).unwrap();
