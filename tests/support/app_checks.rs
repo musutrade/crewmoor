@@ -56,7 +56,7 @@ fn app_agents_use_keep_local_labels_and_preserve_external_host_even_when_empty()
                 assert!(!r.config.argv().contains(&"--no-daemon".to_owned()));
             }
             engine::stop(&mut r, &fake).unwrap();
-            assert_eq!(r.phase, "target-stopped-host-retained");
+            assert_eq!(r.phase, crewmoor::record::Phase::TargetStoppedHostRetained);
             assert!(!r.process_verified);
             assert!(r.binding().is_err());
             assert!(*fake.removed.borrow());
@@ -288,7 +288,7 @@ pub(super) fn native_transport(kind: AgentKind, auto: bool) {
     assert_eq!(r.accepted, Some(true));
     assert_eq!(r.project.is_some(), auto);
     engine::stop(&mut r, &Native).unwrap();
-    assert_eq!(r.phase, "target-stopped-host-retained");
+    assert_eq!(r.phase, crewmoor::record::Phase::TargetStoppedHostRetained);
     assert!(r.binding().is_err());
     let calls = fixture.join().unwrap();
     assert_eq!(calls.iter().filter(|m| *m == "terminal.run").count(), 1);

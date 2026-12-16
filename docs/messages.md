@@ -252,7 +252,7 @@ admission, not proof of reading, execution or compliance. Failed/unconfirmed
 submissions keep the existing semantics and are never automatically retried.
 This field is ordinary prompt data, not a system message or a Hook rule.
 
-Startup `initial_prompt` remains a once-only native launch argument. It is never
+Startup `initial_prompt` remains a once-only startup input (native launch argument, or deferred single submission for Antigravity `team start`). It is never
 replayed by bind, update or send. First and later messages use the same rules.
 Hook/report feedback and halt notifications preserve their `feedback_view`,
 compact Stop presentation, routing and session checks while receiving the same

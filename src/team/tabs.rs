@@ -108,10 +108,6 @@ fn collect_targets(
     Ok((targets, owned))
 }
 
-fn is_active_phase(phase: &str) -> bool {
-    !matches!(phase, "stopped" | "target-stopped-host-retained")
-}
-
 fn role_target(dir: &Path, role: &str) -> Result<Option<TabTarget>> {
     let root = launch_root(dir, role);
     if !root.join("record.json").exists() {
@@ -121,7 +117,7 @@ fn role_target(dir: &Path, role: &str) -> Result<Option<TabTarget>> {
     let (Some(handle), Some(app)) = (record.handle.as_deref(), record.config.app.as_ref()) else {
         return Ok(None);
     };
-    if !is_active_phase(&record.phase) {
+    if record.phase.is_stopped() {
         return Ok(None);
     }
     let (space_id, tab_id) = app.local_ids()?;

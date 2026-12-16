@@ -102,7 +102,7 @@ there return `{}`; partial selection stays strict. For ordinary shared-runtime
 Codex independent use, select the explicit native-session route rather than
 claiming that client RULES reached the Hook. The package README documents native
 data location, bind/update/end, snapshot timing, parent/caller separation and
-the version0.1.1 asset/cache/trust migration. Existing running teams and installed
+the version 0.1.1 asset/cache/trust migration. Existing running teams and installed
 declarations are never silently rewritten.
 
 ## Antigravity CLI workspace hook

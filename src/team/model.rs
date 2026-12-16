@@ -1,0 +1,293 @@
+use super::role_dir;
+use crate::{
+    Result,
+    config::{AgentKind, Config, Host, Runtime},
+    feedback::{Evidence, Registration, model},
+    message,
+    record::Record,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Launch stagger between consecutive Antigravity roles in ms (`0` disables).
+pub const ANTIGRAVITY_START_STAGGER_ENV: &str = "CREWMOOR_ANTIGRAVITY_START_STAGGER_MS";
+
+/// Timing controls for Antigravity launches in `team start`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AntigravityPacing {
+    pub start_stagger: Duration,
+    pub prompt_delay: Duration,
+}
+/// Clock and pause hooks for `start_with_pacing` so tests run with zero wall-clock sleep.
+pub struct Clock<N, P> {
+    pub now: N,
+    pub pause: P,
+}
+
+/// Team configuration; `runtime` is declared once and roles cannot override it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Team {
+    pub team: String,
+    pub task: String,
+    pub runtime: Runtime,
+    pub runtime_binary: PathBuf,
+    pub runtime_version: String,
+    pub host: Option<Host>,
+    /// Existing App/core target file (`app::Binding`); core teams only.
+    pub app_target: Option<PathBuf>,
+    pub feedback_registry: PathBuf,
+    pub evidence: Evidence,
+    pub dispatcher: String,
+    /// TUI team workspace label; defaults to the team name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
+    pub roles: Vec<Role>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Role {
+    pub role: String,
+    pub cwd: PathBuf,
+    pub agent: AgentKind,
+    pub agent_executable: PathBuf,
+    pub agent_version: String,
+    #[serde(default)]
+    pub agent_args: Vec<String>,
+    pub initial_prompt: Option<String>,
+    /// Original text included in every envelope addressed to this role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_constraint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<crate::tool_policy::Policy>,
+    /// App tab for this role only (core teams); overrides the app_target `tab_id`.
+    pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode: Option<crate::opencode::Options>,
+    /// Role tab label (`<role> · <agent>` by default) for TUI tabs/panes and core App tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Explicitly pass native session-only folder trust for `cwd` (Antigravity/Codex).
+    #[serde(default, skip_serializing_if = "crate::config::is_false")]
+    pub trust_cwd: bool,
+}
+/// Placement the dispatcher's launch returns for the later roles of the same team.
+#[derive(Default)]
+pub(super) struct Shared {
+    pub(super) workspace: Option<String>,
+    pub(super) project: Option<crate::project::Project>,
+}
+impl Team {
+    pub fn validate(&self) -> Result<()> {
+        self.validate_schema()?;
+        self.validate_tool_policies()
+    }
+    /// Pure structural validation (no external checker subprocess); safe for `stop`/`bind`.
+    pub(crate) fn validate_schema(&self) -> Result<()> {
+        crate::config::name(&self.team)?;
+        model::identifier(&self.task)?;
+        crate::config::absolute(&self.feedback_registry)?;
+        self.validate_target()?;
+        self.validate_role_schemas()?;
+        self.validate_tabs()?;
+        let mut names: Vec<_> = self.roles.iter().map(|r| r.role.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.len() != self.roles.len() || names.len() < 2 {
+            return Err("team needs at least two distinct roles".into());
+        }
+        self.role(&self.dispatcher).map(|_| ())
+    }
+    fn validate_tool_policies(&self) -> Result<()> {
+        for role in &self.roles {
+            if let Some(policy) = &role.tool_policy {
+                policy.validate_role(&role.agent, &role.agent_args, &role.cwd)?;
+            }
+        }
+        Ok(())
+    }
+    /// TUI teams use an existing host; core teams use an existing App/core target.
+    fn validate_target(&self) -> Result<()> {
+        match (&self.runtime, &self.host, &self.app_target) {
+            (Runtime::Tui, Some(host), None) => host
+                .workspace_id
+                .as_deref()
+                .map_or(Ok(()), crate::config::native_id),
+            (Runtime::Core, None, Some(path)) => crate::config::absolute(path),
+            (Runtime::Tui, _, _) => Err("runtime=tui team needs host and no app_target".into()),
+            (Runtime::Core, _, _) => Err("runtime=core team needs app_target and no host".into()),
+        }
+    }
+    /// Role names become path components; validate names and reminders before any write.
+    fn validate_role_schemas(&self) -> Result<()> {
+        for role in &self.roles {
+            crate::config::name(&role.role)?;
+            message::validate_constraint(role.message_constraint.as_deref())?;
+            if role.trust_cwd {
+                crate::config::validate_trust_cwd(&role.agent, &role.agent_args, &role.cwd)?;
+            }
+        }
+        crate::config::name(&self.dispatcher)
+    }
+    /// Per-role tabs place core terminals in the existing App only; workspace_label is TUI-only.
+    fn validate_tabs(&self) -> Result<()> {
+        if self.runtime != Runtime::Core && self.roles.iter().any(|r| r.tab_id.is_some()) {
+            return Err("role tab_id needs runtime=core".into());
+        }
+        if self.runtime != Runtime::Tui && self.workspace_label.is_some() {
+            return Err("workspace_label needs runtime=tui".into());
+        }
+        let labels = self.roles.iter().filter_map(|r| r.label.as_ref());
+        for label in labels.chain(&self.workspace_label) {
+            crate::config::label(label)?;
+        }
+        Ok(())
+    }
+    /// The App target with this role's tab; the target must name its space.
+    fn role_app(&self, role: &Role) -> Result<Option<crate::app::Binding>> {
+        if role.tab_id.is_none() {
+            return Ok(None);
+        }
+        let target = self.app()?;
+        self.role_app_from(&target, role)
+    }
+    fn role_app_from(
+        &self,
+        target: &crate::app::Binding,
+        role: &Role,
+    ) -> Result<Option<crate::app::Binding>> {
+        let Some(tab) = &role.tab_id else {
+            return Ok(None);
+        };
+        let mut app = target.clone();
+        if app.space_id.is_none() {
+            return Err("role tab_id needs space_id and tab_id in app_target".into());
+        }
+        app.tab_id = Some(tab.clone());
+        app.validate(&self.runtime)?;
+        Ok(Some(app))
+    }
+    /// Check every effective explicit placement before any write. Tabs may be new;
+    /// the selected space must exist. Project placement keeps native adoption.
+    pub(super) fn check_placement(
+        &self,
+        layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
+    ) -> Result<()> {
+        if self.runtime != Runtime::Core {
+            return Ok(());
+        }
+        let target = self.app()?;
+        let mut apps = Vec::new();
+        for role in &self.roles {
+            apps.push(
+                self.role_app_from(&target, role)?
+                    .unwrap_or_else(|| target.clone()),
+            );
+        }
+        if target.space_id.is_none() {
+            return Ok(());
+        }
+        let doc = layout(&target)?;
+        for app in &apps {
+            crate::app::existing_layout(app, &doc)?;
+        }
+        Ok(())
+    }
+    pub fn role(&self, name: &str) -> Result<&Role> {
+        self.roles
+            .iter()
+            .find(|r| r.role == name)
+            .ok_or_else(|| format!("role {name} is not in this team").into())
+    }
+    /// Dispatcher first, so workers are never launched without it.
+    pub(super) fn ordered(&self) -> Vec<&Role> {
+        let mut list: Vec<_> = self.roles.iter().collect();
+        list.sort_by_key(|r| r.role != self.dispatcher);
+        list
+    }
+    pub(super) fn host(&self) -> Result<&Host> {
+        self.host.as_ref().ok_or_else(|| "team host missing".into())
+    }
+    pub(super) fn app(&self) -> Result<crate::app::Binding> {
+        let path = self.app_target.as_ref().ok_or("team app_target missing")?;
+        crate::app::Binding::load(path, &self.runtime)
+    }
+    /// An App record binds `<store>/<team>.json`; each role keeps its own store.
+    fn store(&self, role: &Role, dir: &Path) -> PathBuf {
+        match self.runtime {
+            Runtime::Tui => dir.into(),
+            Runtime::Core => role_dir(dir, &role.role),
+        }
+    }
+    pub(super) fn launch_config(
+        &self,
+        role: &Role,
+        dir: &Path,
+        instance: Option<&str>,
+        shared: &Shared,
+    ) -> Result<Config> {
+        let app = self.role_app(role)?;
+        let app_target = app.is_none().then(|| self.app_target.clone()).flatten();
+        Ok(Config {
+            team: self.team.clone(),
+            role: role.role.clone(),
+            runtime: self.runtime.clone(),
+            cwd: role.cwd.clone(),
+            store: self.store(role, dir),
+            endpoint_dir: None,
+            runtime_binary: self.runtime_binary.clone(),
+            runtime_version: self.runtime_version.clone(),
+            agent: role.agent.clone(),
+            agent_executable: role.agent_executable.clone(),
+            agent_version: role.agent_version.clone(),
+            agent_args: role.agent_args.clone(),
+            app,
+            app_target,
+            host: self.host.clone(),
+            feedback_instance: instance.map(String::from),
+            initial_prompt: role.initial_prompt.clone(),
+            opencode: role.opencode.clone(),
+            feedback_registry: Some(self.feedback_registry.clone()),
+            tool_guard: None,
+            workspace_label: self.workspace_label.clone(),
+            label: role.label.clone(),
+            team_workspace: shared.workspace.clone(),
+            team_project: shared.project.clone(),
+            trust_cwd: role.trust_cwd,
+            defer_initial_prompt: false,
+        })
+    }
+    /// After the dispatcher starts: its new TUI workspace, or its auto-placed core
+    /// project, hosts every later role. External or explicit placement needs nothing.
+    pub(super) fn shared(&self, record: &Record) -> Result<Shared> {
+        let mut shared = Shared::default();
+        match self.runtime {
+            Runtime::Tui if self.host()?.workspace_id.is_none() => {
+                let id = record.workspace_id.clone();
+                shared.workspace = Some(id.ok_or("dispatcher workspace unknown")?);
+            }
+            Runtime::Core if self.app()?.space_id.is_none() => {
+                let project = record.project.clone();
+                shared.project = Some(project.ok_or("dispatcher project unknown")?);
+            }
+            _ => {}
+        }
+        Ok(shared)
+    }
+    pub(super) fn registration(&self, role: &Role) -> Registration {
+        Registration {
+            team: self.team.clone(),
+            role: role.role.clone(),
+            task: self.task.clone(),
+            cwd: role.cwd.clone(),
+            agent: role.agent.clone(),
+            agent_version: role.agent_version.clone(),
+            evidence: self.evidence.clone(),
+            native_session_id: None,
+        }
+    }
+}

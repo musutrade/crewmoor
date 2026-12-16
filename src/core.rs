@@ -36,7 +36,7 @@ pub fn create(r: &mut Record, runner: &impl Runner) -> Result<()> {
 fn request_agent(r: &mut Record, runner: &impl Runner) -> Result<()> {
     let args = launch_args(r)?;
     r.request_issued = true;
-    r.phase = "agent-request-intent".into();
+    r.phase = crate::record::Phase::AgentRequestIntent;
     r.save()?;
     let value = runner.call(r, &args)?;
     r.accepted = Some(true);
@@ -213,7 +213,7 @@ fn finish_terminal(r: &mut Record, handle: &str, runner: &impl Runner) -> Result
     runner.call(r, &strings(&["rm", handle]))?;
     runner.absent(r, &strings(&["get", handle]))?;
     crate::engine::confirm_target_exit(r)?;
-    r.phase = "target-removed".into();
+    r.phase = crate::record::Phase::TargetRemoved;
     r.save()
 }
 fn stop_empty(r: &mut Record, runner: &impl Runner) -> Result<bool> {

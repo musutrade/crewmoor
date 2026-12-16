@@ -258,7 +258,7 @@ fn opencode_tui_partial_team_failure_before_submit_never_launches_or_replays() {
     assert!(error.contains("export rejected before agent start"));
     let record = setup.record("worker");
     assert!(!record.request_issued);
-    assert_eq!(record.phase, "unknown-outcome");
+    assert_eq!(record.phase, crewmoor::record::Phase::UnknownOutcome);
     assert_eq!(record.config.initial_prompt.as_deref(), Some(PROMPT));
     native_state(&setup);
     assert!(setup.session_start("lead", AgentKind::Claude, "lead-session", "startup"));

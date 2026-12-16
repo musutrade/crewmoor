@@ -78,6 +78,11 @@ pub(crate) fn read_bounded(reader: impl Read, limit: u64, label: &str) -> Result
     Ok(bytes)
 }
 
+/// POSIX single-quoted shell word for a path (lossy UTF-8, infallible).
+pub(crate) fn quote_path(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
 /// POSIX single-quoted shell word for a UTF-8 path free of control characters.
 pub(crate) fn quote_posix(path: &Path) -> Result<String> {
     let text = path

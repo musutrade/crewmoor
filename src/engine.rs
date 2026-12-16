@@ -4,7 +4,7 @@ use crate::{
     core,
     native::{Native, Runner},
     process,
-    record::Record,
+    record::{Phase, Record},
     tui,
 };
 use std::{fs, path::Path};
@@ -48,11 +48,10 @@ pub fn launched_executable(record: &Record) -> std::path::PathBuf {
 }
 fn connect_instance(record: &mut Record, runner: &impl Runner) -> Result<()> {
     record.phase = if record.server_owned {
-        "server-request-intent"
+        Phase::ServerRequestIntent
     } else {
-        "host-connect-intent"
-    }
-    .into();
+        Phase::HostConnectIntent
+    };
     record.save()?;
     // An external TUI host is located by its socket only; CrewMoor never boots or owns it.
     if record.config.host.is_none() {
@@ -61,11 +60,10 @@ fn connect_instance(record: &mut Record, runner: &impl Runner) -> Result<()> {
     }
     capture_endpoint(record)?;
     record.phase = if record.server_owned {
-        "server-started"
+        Phase::ServerStarted
     } else {
-        "host-connected"
-    }
-    .into();
+        Phase::HostConnected
+    };
     record.save()
 }
 fn capture_endpoint(record: &mut Record) -> Result<()> {
@@ -92,7 +90,7 @@ pub fn inspect(record: &mut Record, runner: &impl Runner) -> Result<()> {
             tui::observe(record, runner)?;
         }
     }
-    record.phase = "observed".into();
+    record.phase = Phase::Observed;
     record.agent_status = "unknown".into();
     record.save()
 }
@@ -101,7 +99,7 @@ pub fn stop(record: &mut Record, runner: &impl Runner) -> Result<()> {
         return stop_unstarted(record);
     }
     record.guard()?;
-    record.phase = "stop-intent".into();
+    record.phase = Phase::StopIntent;
     record.save()?;
     let empty = match record.config.runtime {
         Runtime::Core => core::stop(record, runner)?,
@@ -112,29 +110,28 @@ pub fn stop(record: &mut Record, runner: &impl Runner) -> Result<()> {
 fn stop_unstarted(record: &mut Record) -> Result<()> {
     record.process_verified = false;
     record.phase = if record.server_owned {
-        "stopped"
+        Phase::Stopped
     } else {
-        "target-stopped-host-retained"
-    }
-    .into();
+        Phase::TargetStoppedHostRetained
+    };
     record.save()?;
     record.release()
 }
 fn finish_stop(record: &mut Record, empty: bool) -> Result<()> {
     if !record.server_owned {
         record.process_verified = false;
-        record.phase = "target-stopped-host-retained".into();
+        record.phase = Phase::TargetStoppedHostRetained;
         record.save()?;
         return record.release();
     }
     if !empty {
-        record.phase = "partial-stop".into();
+        record.phase = Phase::PartialStop;
         record.process_verified = false;
         return record.save();
     }
     confirm_exit(record)?;
     record.process_verified = false;
-    record.phase = "stopped".into();
+    record.phase = Phase::Stopped;
     record.save()?;
     record.release()
 }
@@ -181,7 +178,7 @@ fn socket_absent(record: &Record) -> Result<()> {
 }
 pub fn preserve(record: &mut Record, result: Result<()>) -> Result<()> {
     if let Err(error) = result {
-        record.phase = "unknown-outcome".into();
+        record.phase = Phase::UnknownOutcome;
         record.process_verified = false;
         if let Err(save_error) = record.save() {
             return Err(
@@ -216,6 +213,17 @@ fn operation(command: &str, record: &mut Record) -> Result<()> {
         _ => Err("unknown command".into()),
     }
 }
+const TOP_USAGE: &str = "usage: crewmoor <command> [args]\n\ncommands:\n  launch CONFIG STATE    launch one Agent container\n  inspect STATE          observe a recorded launch\n  stop STATE             stop a recorded launch\n  team ...               generate/start/bind/stop/constraint/rename-tabs\n  message ...            bind/send/source team messages\n  feedback ...           register/hook/show/report/report-to/hooks\n  issue ...              assign/next/current/done GitHub issues\n  app-target ...         generate an App/core target file\n  tool-policy ...        verify role tool-rule-hook context\n  --version              print version\n  --help, -h             print this help";
+
+pub(crate) fn print_help(args: &[String], usage: &str) -> bool {
+    if let [flag] = args
+        && matches!(flag.as_str(), "--help" | "-h")
+    {
+        println!("{usage}");
+        return true;
+    }
+    false
+}
 pub fn cli(args: &[String]) -> Result<()> {
     let Some((cmd, rest)) = args.split_first() else {
         return lifecycle_cli(args);
@@ -238,14 +246,15 @@ fn lifecycle_cli(args: &[String]) -> Result<()> {
             Path::new(root),
         )?),
         [cmd, root] => print(&operate(cmd, Path::new(root))?),
-        _ => Err("usage: crewmoor launch CONFIG STATE | inspect STATE | stop STATE".into()),
+        _ => Err(TOP_USAGE.into()),
     }
 }
 fn single(command: &str) -> Result<()> {
-    if command != "--version" {
-        return Err("unknown command".into());
+    match command {
+        "--version" => println!("crewmoor {}", env!("CARGO_PKG_VERSION")),
+        "--help" | "-h" => println!("{TOP_USAGE}"),
+        _ => return Err("unknown command".into()),
     }
-    println!("crewmoor {}", env!("CARGO_PKG_VERSION"));
     Ok(())
 }
 fn print(record: &Record) -> Result<()> {

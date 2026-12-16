@@ -61,7 +61,7 @@ pub struct Receipt<'a> {
     pub native_prompt: Option<crate::opencode::api::PromptReceipt>,
 }
 impl Message {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         identifier(&self.id)?;
         crate::config::name(&self.from)?;
         crate::config::name(&self.to)?;

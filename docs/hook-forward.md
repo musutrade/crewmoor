@@ -1,8 +1,7 @@
-# Issue #6, step 3: Hook Stop forwarding
+# Hook Stop forwarding
 
-This step automatically forwards a bound worker's `Stop`, `SessionEnd` and session-rejected
-events to the fixed dispatcher via the existing message channel. Issue #6 remains **OPEN**
-until the dispatcher's handling of forwarded halt events is covered by a live acceptance.
+This path automatically forwards a bound worker's idle `Stop`, `SessionEnd` and session-rejected
+events to the fixed dispatcher via the existing message channel.
 
 ---
 
@@ -82,7 +81,7 @@ Every forwarded message has `from = worker_role`, `to = dispatcher_role`,
 {
   "feedback_instance": "<worker-uuid>",
   "task": "<task-id>",
-  "agent": "codex|claude",
+  "agent": "codex|claude|antigravity",
   "evidence": "native|synthetic",
   "record": { /* the journal Event that was written */ },
   "system_halt_notification": false

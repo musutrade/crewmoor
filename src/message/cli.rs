@@ -2,12 +2,17 @@ use super::{Binding, Message, Native};
 use crate::{Result, feedback::model::write_new};
 use std::{fs, path::Path};
 
+const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send BINDING MESSAGE | source BINDING TEAM_DIR";
+
 pub fn cli(args: &[String]) -> Result<()> {
+    if crate::engine::print_help(args, USAGE) {
+        return Ok(());
+    }
     match args {
         [cmd, config, binding] if cmd == "bind" => bind(config, binding),
         [cmd, binding, message] if cmd == "send" => send(binding, message),
         [cmd, binding, dir] if cmd == "source" => source(binding, dir),
-        _ => Err("usage: crewmoor message bind CONFIG NEW_BINDING | send BINDING MESSAGE | source BINDING TEAM_DIR".into()),
+        _ => Err(USAGE.into()),
     }
 }
 fn bind(config: &str, binding: &str) -> Result<()> {

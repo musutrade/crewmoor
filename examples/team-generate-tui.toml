@@ -11,7 +11,7 @@ dispatcher = "lead"
 
 [host]
 # Select the already-running server explicitly; version comes from its status JSON.
-socket = "/home/gem/.config/herdr/herdr.sock"
+socket = "/absolute/herdr/herdr.sock"
 # Optional: add role tabs to this existing workspace; CrewMoor never closes it.
 # workspace_id = "w3"
 

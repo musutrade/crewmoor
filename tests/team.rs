@@ -699,7 +699,7 @@ fn host_mode_never_stops_the_server_while_private_tui_is_unchanged() {
     let mut r = engine::launch(cfg.clone(), &root, &fake).unwrap();
     assert_eq!(r.session, "host");
     engine::stop(&mut r, &fake).unwrap();
-    assert_eq!(r.phase, "target-stopped-host-retained");
+    assert_eq!(r.phase, crewmoor::record::Phase::TargetStoppedHostRetained);
     assert!(!*fake.stopped.borrow());
     let mut wrong = cfg.clone();
     wrong.host = Some(Host {

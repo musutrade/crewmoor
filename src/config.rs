@@ -160,8 +160,7 @@ impl Config {
         if self.app.is_some() {
             return Err("choose app or app_target, not both".into());
         }
-        absolute(&path)?;
-        self.app = Some(toml::from_str(&std::fs::read_to_string(path)?)?);
+        self.app = Some(crate::app::Binding::load(&path, &self.runtime)?);
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {

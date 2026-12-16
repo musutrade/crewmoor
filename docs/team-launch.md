@@ -168,28 +168,28 @@ creation; App/core uses its existing socket and `terminal.run` with per-role env
 team = "issue15-smoke"
 task = "issue-15-smoke"
 runtime = "tui"
-runtime_binary = "/home/gem/.local/bin/herdr"
+runtime_binary = "/absolute/bin/herdr"
 runtime_version = "herdr 0.9.5"
-feedback_registry = "/home/gem/.local/state/crewmoor/feedback"
+feedback_registry = "/absolute/state/crewmoor/feedback"
 evidence = "native"
 dispatcher = "lead"
 
 [host]
-socket = "/home/gem/.config/herdr/herdr.sock"
+socket = "/absolute/herdr/herdr.sock"
 server_version = "0.9.5"
 
 [[roles]]
 role = "lead"
 cwd = "/absolute/project"
 agent = "claude"
-agent_executable = "/home/gem/.local/bin/claude"
+agent_executable = "/absolute/bin/claude"
 agent_version = "2.1.318 (Claude Code)"
 
 [[roles]]
 role = "worker"
 cwd = "/absolute/project"
 agent = "codex"
-agent_executable = "/home/gem/.local/bin/codex"
+agent_executable = "/absolute/bin/codex"
 agent_version = "codex-cli 0.166.0"
 agent_args = ["--no-alt-screen"]
 # Optional session-only folder trust for new worktree cwds (Antigravity/Codex only; default false).
@@ -234,7 +234,7 @@ workspace (`workspace_owned=false`).
 ```toml
 workspace_label = "FQ 455"      # optional; defaults to the team name
 [host]
-socket = "/home/gem/.config/herdr/herdr.sock"
+socket = "/absolute/herdr/herdr.sock"
 server_version = "0.9.5"
 # workspace_id = "w3"           # optional existing workspace; never closed
 [[roles]]

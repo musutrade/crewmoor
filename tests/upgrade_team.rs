@@ -522,7 +522,7 @@ fn private_core_server_and_agent_replaced_on_disk_keep_inspect_and_stop() {
     engine::inspect(&mut record, &runner).unwrap();
     assert!(record.process_verified);
     engine::stop(&mut record, &runner).unwrap();
-    assert_eq!(record.phase, "stopped");
+    assert_eq!(record.phase, crewmoor::record::Phase::Stopped);
 }
 
 #[test]

@@ -60,7 +60,10 @@ fn both_agents_use_target_profile_and_persist_project_before_one_native_request(
         let saved = Record::load(&first.root).unwrap();
         assert_eq!(saved.project, Some(project.clone()));
         engine::stop(&mut first, &fake).unwrap();
-        assert_eq!(first.phase, "target-stopped-host-retained");
+        assert_eq!(
+            first.phase,
+            crewmoor::record::Phase::TargetStoppedHostRetained
+        );
         let mut target = auto_target(dir.path());
         target.socket = dir.path().join("second.sock");
         target.machine = "same-core-new-alias".into();

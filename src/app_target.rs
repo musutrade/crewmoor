@@ -10,6 +10,9 @@ use std::{
 const USAGE: &str = "usage: crewmoor app-target generate [--socket PATH] [--output PATH]";
 
 pub fn cli(args: &[String]) -> Result<()> {
+    if crate::engine::print_help(args, USAGE) {
+        return Ok(());
+    }
     match args.split_first() {
         Some((cmd, rest)) if cmd == "generate" => generate(rest),
         _ => Err(USAGE.into()),

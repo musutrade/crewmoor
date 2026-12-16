@@ -58,7 +58,7 @@ fn native_launches_use_owned_handles_and_keep_hook_status_unknown() {
             engine::inspect(&mut r, &fake).unwrap();
             assert_eq!(r.agent_status, "unknown");
             engine::stop(&mut r, &fake).unwrap();
-            assert_eq!(r.phase, "stopped");
+            assert_eq!(r.phase, crewmoor::record::Phase::Stopped);
             assert!(r.binding().is_err());
             assert!(*fake.stopped.borrow());
             assert!(process::exited(r.agent_process.as_ref().unwrap()).unwrap());
@@ -253,7 +253,7 @@ fn uncertain_initial_prompt(runtime: Runtime, agent: AgentKind) {
     if runtime == Runtime::Tui {
         assert_eq!(r.request_error.as_deref(), Some("timeout"));
     } else {
-        assert_eq!(r.phase, "unknown-outcome");
+        assert_eq!(r.phase, crewmoor::record::Phase::UnknownOutcome);
         assert!(r.handle.is_none());
     }
     let calls = fake.calls.borrow().len();
@@ -295,7 +295,7 @@ fn missing_agent_process_is_not_launch_success_but_owned_native_pane_can_end() {
         assert!(r.agent_process.is_none());
         assert_eq!(r.agent_status, "unknown");
         engine::stop(&mut r, &fake).unwrap();
-        assert_eq!(r.phase, "stopped");
+        assert_eq!(r.phase, crewmoor::record::Phase::Stopped);
     }
 }
 #[test]
@@ -304,7 +304,7 @@ fn extra_user_resources_survive_and_prevent_instance_stop_and_binding_release() 
         let (_dir, mut r, fake) = common::launch(runtime);
         *fake.extra.borrow_mut() = true;
         engine::stop(&mut r, &fake).unwrap();
-        assert_eq!(r.phase, "partial-stop");
+        assert_eq!(r.phase, crewmoor::record::Phase::PartialStop);
         assert!(r.binding().is_ok());
         assert!(!*fake.stopped.borrow());
         assert!(process::exited(r.agent_process.as_ref().unwrap()).unwrap());
@@ -364,7 +364,10 @@ fn actual_exit_and_socket_guards_preserve_binding_on_failed_native_cleanup() {
         let result = engine::stop(&mut r, &fake);
         assert!(engine::preserve(&mut r, result).is_err());
         assert!(r.binding().is_ok());
-        assert_eq!(Record::load(&r.root).unwrap().phase, "unknown-outcome");
+        assert_eq!(
+            Record::load(&r.root).unwrap().phase,
+            crewmoor::record::Phase::UnknownOutcome
+        );
     }
 }
 #[test]
@@ -535,7 +538,7 @@ fn public_cli_rejects_version_and_transport_failures_without_relaunch() {
         assert!(engine::cli(&[command.into(), r.root.display().to_string()]).is_err());
     }
     let saved = Record::load(&r.root).unwrap();
-    assert_eq!(saved.phase, "unknown-outcome");
+    assert_eq!(saved.phase, crewmoor::record::Phase::UnknownOutcome);
     assert!(saved.binding().is_ok());
 }
 
@@ -587,7 +590,7 @@ fn tui_closes_its_retained_empty_workspace_before_stopping_the_private_session()
     engine::stop(&mut r, &fake).unwrap();
     assert!(*fake.workspace_closed.borrow());
     assert!(*fake.stopped.borrow());
-    assert_eq!(r.phase, "stopped");
+    assert_eq!(r.phase, crewmoor::record::Phase::Stopped);
     let calls = fake.calls.borrow();
     let pane = calls
         .iter()
@@ -619,7 +622,7 @@ fn tui_keeps_user_panes_tabs_and_unconfirmed_workspace_removal_partial() {
         assert!(!*fake.workspace_closed.borrow());
         assert!(!*fake.stopped.borrow());
         assert!(r.binding().is_ok());
-        assert_eq!(r.phase, "partial-stop");
+        assert_eq!(r.phase, crewmoor::record::Phase::PartialStop);
     }
 }
 
@@ -632,6 +635,6 @@ fn config_name_rejects_leading_or_trailing_hyphen_and_unstarted_record_releases_
     assert!(!record.request_issued);
     assert!(record.server.is_none());
     engine::stop(&mut record, &fake).unwrap();
-    assert_eq!(record.phase, "stopped");
+    assert_eq!(record.phase, crewmoor::record::Phase::Stopped);
     assert!(record.binding().is_err());
 }

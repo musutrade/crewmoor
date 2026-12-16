@@ -7,6 +7,9 @@ const USAGE: &str = "usage: crewmoor issue assign REGISTRY REPO NUMBER INSTANCE 
     | next REPO [--label LABEL] | current REGISTRY INSTANCE | done REGISTRY INSTANCE";
 
 pub fn cli(args: &[String]) -> Result<()> {
+    if crate::engine::print_help(args, USAGE) {
+        return Ok(());
+    }
     let encoded = serde_json::to_string_pretty(&run(args, &gh::Cli::default())?)?;
     println!("{encoded}");
     Ok(())

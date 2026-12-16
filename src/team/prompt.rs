@@ -39,10 +39,7 @@ pub fn delay() -> Duration {
 }
 
 pub fn parse_delay(raw: Option<&str>) -> Duration {
-    let ms = raw
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_ANTIGRAVITY_PROMPT_DELAY_MS);
-    Duration::from_millis(ms)
+    super::parse_ms(raw, DEFAULT_ANTIGRAVITY_PROMPT_DELAY_MS)
 }
 
 pub fn should_defer(agent: &AgentKind, initial_prompt: Option<&str>, delay: Duration) -> bool {

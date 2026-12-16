@@ -20,6 +20,12 @@ pub struct Binding {
     pub tab_id: Option<String>,
 }
 impl Binding {
+    pub fn load(path: &std::path::Path, runtime: &Runtime) -> Result<Self> {
+        crate::config::absolute(path)?;
+        let binding: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
+        binding.validate(runtime)?;
+        Ok(binding)
+    }
     pub fn validate(&self, runtime: &Runtime) -> Result<()> {
         if *runtime != Runtime::Core {
             return Err("App binding requires core".into());
