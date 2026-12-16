@@ -641,4 +641,5 @@ fn antigravity_subagent_hooks_never_enroll_or_halt_bound_root_session() {
         view["latest_session_rejection"]["source"],
         feedback::REJECTED
     );
+    assert!(feedback::cli(&["report-to".into()]).is_err());
 }

@@ -122,15 +122,15 @@ Allowed report types are `ready`, `progress`, `complete`, `blocked`; sources are
 
 Issue #6's [first-step report forwarding entry](feedback-forward.md) explicitly
 records one new authored report and transfers that exact fact to the bound
-dispatcher. Ordinary reports stay local. A bound worker's native Stop/SessionEnd
-and session rejection use the separate [Hook forwarding](hook-forward.md) path;
-unbound roles and the dispatcher's own events stay local. Neither path infers
-business completion from a native event.
+Business reports written via `feedback report` stay local; worker→dispatcher business
+handoffs use `crewmoor message send`. A bound worker's native `SessionEnd` and
+session-rejected halt events use the separate [Hook forwarding](hook-forward.md) path;
+all `Stop` events, unbound roles and the dispatcher's own events stay local. Neither
+path infers business completion from a native event.
 
-Explicit native Stop notifications use compact single-line JSON, preserving the
-full fact, machine feedback_view and legacy String content. Report-to and other
-Hook/halt formatting remain unchanged; ordinary JSON-looking content is never
-used to select this presentation.
+All forwarded system notices use slim compact single-line JSON with `feedback_view`,
+a short label in `message.content`, and no repeated `recipient_constraints`. Ordinary
+JSON-looking content is never used to select this presentation.
 
 ## OpenCode v2 native API facts
 

@@ -13,6 +13,10 @@ fn every_example_file_deserializes_with_current_schema_and_has_no_personal_paths
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if path.is_dir() {
+            seen.insert(name);
+            continue;
+        }
         let text = fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains("/home/gem"),
@@ -63,10 +67,30 @@ fn every_example_file_deserializes_with_current_schema_and_has_no_personal_paths
         serde_json::from_slice(&fs::read(dir.join("message.json")).unwrap()).unwrap();
     msg.validate().unwrap();
     assert!(seen.remove("message.json"));
+    verify_issue_team_skill(&dir.join("crewmoor-issue-team"));
+    assert!(seen.remove("crewmoor-issue-team"));
     assert!(
         seen.is_empty(),
         "untested example files in examples/: {seen:?}"
     );
+}
+
+fn verify_issue_team_skill(skill: &Path) {
+    for rel in [
+        "SKILL.md",
+        "scripts/team-status.py",
+        "references/roles.json",
+        "assets/audit-rules.json",
+        "assets/dev-rules.json",
+        "assets/dispatcher-rules.json",
+        "assets/release-rules.json",
+    ] {
+        let text = fs::read_to_string(skill.join(rel)).unwrap();
+        assert!(!text.contains("/home/gem"), "{rel} contains personal path");
+        if rel.ends_with(".json") {
+            let _: serde_json::Value = serde_json::from_str(&text).unwrap();
+        }
+    }
 }
 
 #[test]

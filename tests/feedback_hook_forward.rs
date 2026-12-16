@@ -229,11 +229,25 @@ impl Fixture {
     }
 
     fn last_message_content(&self) -> Value {
+        let text = self.last_text();
+        assert!(!text.contains('\n'), "system notice must be single-line");
         let envelope = self.last_envelope();
-        let fact: Value =
-            serde_json::from_str(envelope["message"]["content"].as_str().unwrap()).unwrap();
+        assert!(
+            envelope.get("recipient_constraints").is_none(),
+            "system notice must omit recipient_constraints"
+        );
+        assert!(envelope["message"].get("reply_to").is_none());
         assert_eq!(envelope["feedback_view"]["version"], 1);
-        assert_eq!(envelope["feedback_view"]["fact"], fact);
+        let fact = envelope["feedback_view"]["fact"].clone();
+        assert!(fact.get("task").is_none());
+        assert!(fact.get("evidence").is_none());
+        let expected_content = if fact["system_halt_notification"] == true {
+            format!("halt: {}", fact["record"]["event"].as_str().unwrap())
+        } else {
+            assert!(fact.get("system_halt_notification").is_none());
+            fact["record"]["event"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(envelope["message"]["content"], expected_content);
         fact
     }
 
@@ -306,58 +320,60 @@ fn only_bound_worker_events_are_forwarded_unbound_instance_is_skipped() {
     assert!(outcome.forward_error.is_none());
     assert_eq!(fixture.submissions(), 0, "unbound worker must not forward");
 
-    // Bound worker Stop fires transport.
-    assert!(fixture.worker_hook("Stop"));
-    assert_eq!(fixture.submissions(), 1, "bound worker Stop must forward");
+    // Bound worker SessionEnd fires transport.
+    assert!(fixture.worker_hook("SessionEnd"));
+    assert_eq!(
+        fixture.submissions(),
+        1,
+        "bound worker SessionEnd must forward"
+    );
 }
 
 #[test]
-fn event_filter_stop_and_sessionend_forwarded_others_are_not() {
+fn event_filter_only_sessionend_forwarded_stop_and_others_stay_local() {
     let fixture = Fixture::new();
-    // SessionStart and UserPromptSubmit are collected but not forwarded.
-    for event in ["SessionStart", "UserPromptSubmit"] {
+    // SessionStart, UserPromptSubmit, and Stop are collected locally but never forwarded.
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
         assert!(fixture.worker_hook(event));
     }
     assert_eq!(
         fixture.submissions(),
         0,
-        "SessionStart/UserPromptSubmit must not forward"
+        "SessionStart/UserPromptSubmit/Stop must stay local-only"
     );
 
-    // Stop and SessionEnd are forwarded.
-    for event in ["Stop", "SessionEnd"] {
-        assert!(fixture.worker_hook(event));
-    }
-    assert_eq!(fixture.submissions(), 2, "Stop and SessionEnd must forward");
+    // SessionEnd is forwarded.
+    assert!(fixture.worker_hook("SessionEnd"));
+    assert_eq!(fixture.submissions(), 1, "SessionEnd must forward");
 }
 
 #[test]
-fn only_explicit_native_stop_uses_compact_wire_with_the_complete_same_fact() {
+fn forwarded_system_notices_use_slim_compact_wire_without_constraints_or_duplicate_json() {
     let fixture = Fixture::new();
-    assert!(fixture.worker_hook("Stop"));
+    assert!(fixture.worker_hook("SessionEnd"));
     let text = fixture.last_text();
     assert!(!text.contains('\n'));
     assert!(!text.contains("\"feedback_view\": {"));
     let fact = fixture.last_message_content();
     assert_eq!(fact["record"]["source"], "native-hook");
-    assert_eq!(fact["record"]["event"], "Stop");
+    assert_eq!(fact["record"]["event"], "SessionEnd");
     assert_eq!(fact["record"], fixture.events()[0]);
     let wire = fixture.last_envelope();
     assert_eq!(wire["message"]["from"], "worker");
     assert_eq!(wire["message"]["to"], "dispatcher");
-    assert_eq!(wire["message"]["reply_to"], Value::Null);
-    assert!(fixture.worker_hook("SessionEnd"));
-    assert!(fixture.last_text().contains("\"feedback_view\": {\n"));
+    assert_eq!(wire["message"]["content"], "SessionEnd");
+    assert!(wire["message"].get("reply_to").is_none());
+    assert!(wire.get("recipient_constraints").is_none());
 }
 
 #[test]
 fn halt_exception_session_rejected_forwarded_as_system_halt_notification() {
     let fixture = Fixture::new();
-    // Normal Stop first.
+    // Normal Stop stays local-only.
     assert!(fixture.worker_hook("Stop"));
-    assert_eq!(fixture.submissions(), 1);
+    assert_eq!(fixture.submissions(), 0);
 
-    // Simulate /clear: a new session arrives. Ingest fails; rejection written.
+    // Simulate /clear: a new session arrives. Ingest fails; rejection written and forwarded.
     let rejected = fixture.hook_event("worker", "after-clear", "Stop");
     assert!(
         !rejected.recorded,
@@ -366,7 +382,7 @@ fn halt_exception_session_rejected_forwarded_as_system_halt_notification() {
     assert!(rejected.forward_error.is_none());
     assert_eq!(
         fixture.submissions(),
-        2,
+        1,
         "session-rejected must still forward as halt"
     );
 
@@ -380,8 +396,8 @@ fn halt_exception_session_rejected_forwarded_as_system_halt_notification() {
 fn forwarding_transport_failure_marks_result_unknown_but_record_exists_and_hook_returns_empty() {
     let fixture = Fixture::new();
     fixture.trace.fail_prompt.set(true);
-    let outcome = fixture.hook_event("worker", "worker-session", "Stop");
-    assert!(outcome.recorded, "the Stop itself is recorded");
+    let outcome = fixture.hook_event("worker", "worker-session", "SessionEnd");
+    assert!(outcome.recorded, "the SessionEnd itself is recorded");
     let error = outcome.forward_error.expect("failed forward is reported");
     assert!(error.contains("unconfirmed"), "{error}");
     assert_eq!(
@@ -390,23 +406,26 @@ fn forwarding_transport_failure_marks_result_unknown_but_record_exists_and_hook_
         "exactly one attempt, never resent"
     );
     let events = fixture.events();
-    let [stop, note] = events.as_slice() else {
-        panic!("expected the Stop and one unconfirmed note: {events:?}");
+    let [ended, note] = events.as_slice() else {
+        panic!("expected the SessionEnd and one unconfirmed note: {events:?}");
     };
     assert_eq!(
-        (&stop["source"], &stop["event"]),
-        (&json!("native-hook"), &json!("Stop"))
+        (&ended["source"], &ended["event"]),
+        (&json!("native-hook"), &json!("SessionEnd"))
     );
     assert_eq!(note["source"], feedback::UNCONFIRMED);
-    assert_eq!(note["event"], "Stop");
+    assert_eq!(note["event"], "SessionEnd");
     assert_eq!(note["native"]["error"], "submission-unconfirmed");
-    assert_eq!(note["native"]["forwarded_received_ms"], stop["received_ms"]);
+    assert_eq!(
+        note["native"]["forwarded_received_ms"],
+        ended["received_ms"]
+    );
     assert_eq!(note["native"]["halt"], false);
     // The note is not a session change: a later normal send still passes the sender check.
     fixture.trace.fail_prompt.set(false);
     assert!(
         fixture
-            .hook_event("worker", "worker-session", "Stop")
+            .hook_event("worker", "worker-session", "SessionEnd")
             .forward_error
             .is_none()
     );
@@ -416,11 +435,11 @@ fn forwarding_transport_failure_marks_result_unknown_but_record_exists_and_hook_
 #[test]
 fn dispatcher_events_are_never_forwarded() {
     let fixture = Fixture::new();
-    // Send Stop on the dispatcher instance. No binding-ref exists for it.
+    // Send SessionEnd on the dispatcher instance. No binding-ref exists for it.
     let payload = json!({
         "session_id": "dispatcher-session",
         "cwd": fixture.dir.path(),
-        "hook_event_name": "Stop",
+        "hook_event_name": "SessionEnd",
     });
     let outcome = feedback::process_hook_event(
         "codex",
@@ -434,7 +453,7 @@ fn dispatcher_events_are_never_forwarded() {
     assert_eq!(
         fixture.submissions(),
         0,
-        "dispatcher Stop must never be forwarded"
+        "dispatcher SessionEnd must never be forwarded"
     );
 }
 
@@ -444,7 +463,7 @@ fn hook_forward_subprocess_returns_empty_json_records_and_forwards() {
     let payload = json!({
         "session_id": "worker-session",
         "cwd": fixture.dir.path(),
-        "hook_event_name": "Stop",
+        "hook_event_name": "SessionEnd",
     });
     let input = serde_json::to_vec(&payload).unwrap();
     let output = hook::run(
@@ -457,8 +476,11 @@ fn hook_forward_subprocess_returns_empty_json_records_and_forwards() {
     assert_eq!(output.stdout, b"{}\n");
     let last = fixture.last_event();
     assert_eq!(last["source"], "native-hook");
-    assert_eq!(last["event"], "Stop");
-    assert_eq!(fixture.last_message_content()["record"]["event"], "Stop");
+    assert_eq!(last["event"], "SessionEnd");
+    assert_eq!(
+        fixture.last_message_content()["record"]["event"],
+        "SessionEnd"
+    );
 }
 
 #[test]
@@ -467,7 +489,7 @@ fn exhausted_forward_budget_starts_no_native_call_and_keeps_the_record() {
     let payload = json!({
         "session_id": "worker-session",
         "cwd": fixture.dir.path(),
-        "hook_event_name": "Stop",
+        "hook_event_name": "SessionEnd",
     });
     let outcome = feedback::process_hook_event(
         "codex",
@@ -481,7 +503,7 @@ fn exhausted_forward_budget_starts_no_native_call_and_keeps_the_record() {
     let socket = &fixture.binding.config.socket;
     assert!(!socket.with_extension("submitted").exists());
     let events = fixture.events();
-    assert_eq!(events[0]["event"], "Stop");
+    assert_eq!(events[0]["event"], "SessionEnd");
     assert_eq!(events[1]["source"], feedback::UNCONFIRMED);
     assert_eq!(events[1]["native"]["error"], "not-submitted");
 }
@@ -546,7 +568,7 @@ fn a_hook_appended_while_the_binding_is_read_does_not_replace_the_forwarded_stop
         .unwrap();
         std::io::Write::write_all(&mut pipe, &binding).unwrap();
     });
-    let outcome = fixture.hook_event("worker", "worker-session", "Stop");
+    let outcome = fixture.hook_event("worker", "worker-session", "SessionEnd");
     writer.join().unwrap();
     assert!(outcome.recorded);
     assert!(outcome.forward_error.is_none());
@@ -557,7 +579,10 @@ fn a_hook_appended_while_the_binding_is_read_does_not_replace_the_forwarded_stop
         "the insert happened"
     );
     assert_eq!(fixture.submissions(), 1);
-    assert_eq!(fixture.last_message_content()["record"]["event"], "Stop");
+    assert_eq!(
+        fixture.last_message_content()["record"]["event"],
+        "SessionEnd"
+    );
     assert_eq!(
         fixture.last_message_content()["record"],
         events[events.len() - 2]
@@ -602,7 +627,7 @@ fn an_agent_report_rejection_is_never_forwarded_as_a_hook_halt() {
 }
 
 #[test]
-fn bound_parent_and_child_cwd_stops_forward_but_foreign_session_still_halts() {
+fn bound_parent_and_child_cwd_session_ends_forward_but_foreign_session_still_halts() {
     let fixture = Fixture::new();
     let child = fixture.dir.path().join("child");
     fs::create_dir(&child).unwrap();
@@ -610,7 +635,8 @@ fn bound_parent_and_child_cwd_stops_forward_but_foreign_session_still_halts() {
         .into_iter()
         .enumerate()
     {
-        let payload = json!({"session_id":"worker-session","cwd":cwd,"hook_event_name":"Stop"});
+        let payload =
+            json!({"session_id":"worker-session","cwd":cwd,"hook_event_name":"SessionEnd"});
         let outcome = feedback::process_hook_event(
             "codex",
             fixture.dir.path(),
@@ -623,8 +649,8 @@ fn bound_parent_and_child_cwd_stops_forward_but_foreign_session_still_halts() {
         assert_eq!(fixture.submissions(), index + 1);
         let content = fixture.last_message_content();
         assert_eq!(content["record"]["source"], "native-hook");
-        assert_eq!(content["record"]["event"], "Stop");
-        assert_eq!(content["system_halt_notification"], false);
+        assert_eq!(content["record"]["event"], "SessionEnd");
+        assert!(content.get("system_halt_notification").is_none());
     }
     let payload = json!({"session_id":"foreign-session","cwd":"/","hook_event_name":"Stop"});
     let outcome = feedback::process_hook_event(
@@ -652,7 +678,7 @@ fn a_subprocess_forward_failure_is_noted_once_and_reported_on_stderr() {
     let fixture = Fixture::new();
     fixture.set_state("prompt_failure", json!(true));
     let payload = json!({"session_id":"worker-session","cwd":fixture.dir.path(),
-        "hook_event_name":"Stop"});
+        "hook_event_name":"SessionEnd"});
     let output = hook::run(
         "codex",
         fixture.dir.path(),
@@ -817,7 +843,7 @@ fn a_worker_forward_exhausted_at_the_prompt_is_noted_not_submitted() {
     let fixture = Fixture::new();
     fixture.trace.exhaust_at_prompt.set(true);
     let error = fixture
-        .hook_event("worker", "worker-session", "Stop")
+        .hook_event("worker", "worker-session", "SessionEnd")
         .forward_error
         .expect("noted");
     assert!(error.contains("call not started"), "{error}");
@@ -835,17 +861,13 @@ fn a_worker_forward_exhausted_at_the_prompt_is_noted_not_submitted() {
 }
 
 #[test]
-fn non_idle_antigravity_stop_is_recorded_locally_without_forwarding() {
+fn all_antigravity_stops_are_recorded_locally_without_forwarding() {
     let fixture = Fixture::new_antigravity_worker();
 
     let not_idle = fixture.antigravity_worker_stop("worker-session", Some(false), Some(false));
     assert!(not_idle.recorded);
     assert!(not_idle.forward_error.is_none());
-    assert_eq!(
-        fixture.submissions(),
-        0,
-        "fully_idle=false must not forward"
-    );
+    assert_eq!(fixture.submissions(), 0);
     assert_eq!(fixture.events().len(), 1);
     assert_eq!(
         fixture.last_event()["native"],
@@ -855,19 +877,15 @@ fn non_idle_antigravity_stop_is_recorded_locally_without_forwarding() {
     let continuing = fixture.antigravity_worker_stop("worker-session", Some(true), Some(true));
     assert!(continuing.recorded);
     assert!(continuing.forward_error.is_none());
-    assert_eq!(
-        fixture.submissions(),
-        0,
-        "continuation_active=true must not forward"
-    );
+    assert_eq!(fixture.submissions(), 0);
     assert_eq!(fixture.events().len(), 2);
 
     let idle = fixture.antigravity_worker_stop("worker-session", Some(true), Some(false));
     assert!(idle.recorded);
     assert!(idle.forward_error.is_none());
-    assert_eq!(fixture.submissions(), 1, "fully_idle=true must forward");
+    assert_eq!(fixture.submissions(), 0, "idle Stop must also stay local");
     assert_eq!(
-        fixture.last_message_content()["record"]["native"],
+        fixture.last_event()["native"],
         json!({"fully_idle": true, "continuation_active": false})
     );
 
@@ -876,9 +894,10 @@ fn non_idle_antigravity_stop_is_recorded_locally_without_forwarding() {
     assert!(unspecified.forward_error.is_none());
     assert_eq!(
         fixture.submissions(),
-        2,
-        "unspecified Stop metadata must still forward"
+        0,
+        "unspecified Stop must also stay local"
     );
+    assert_eq!(fixture.events().len(), 4);
 }
 
 #[test]

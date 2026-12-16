@@ -316,13 +316,34 @@ fn working_receiver_keeps_the_ticket_past_the_window_until_its_turn_ends() {
 }
 
 #[test]
-fn stop_hook_forward_accepts_a_queued_ticket() {
+fn session_end_hook_forward_accepts_a_queued_ticket() {
     let fixture = Fixture::new("working");
     let path = fixture.registry().join("binding.json");
     fs::write(&path, serde_json::to_vec(&fixture.binding).unwrap()).unwrap();
     feedback::write_binding_ref(fixture.registry(), &fixture.worker, &path).unwrap();
-    let payload = json!({"session_id":"worker-session","cwd":fixture.registry(),
+    // Stop stays local-only and creates no Antigravity ticket.
+    let stop_payload = json!({"session_id":"worker-session","cwd":fixture.registry(),
         "hook_event_name":"Stop"});
+    let stop_outcome = feedback::process_hook_event(
+        "codex",
+        fixture.registry(),
+        &fixture.worker,
+        &serde_json::to_vec(&stop_payload).unwrap(),
+        &Clock::new(30, 600_000),
+    );
+    assert!(stop_outcome.recorded);
+    assert!(stop_outcome.forward_error.is_none());
+    assert!(
+        !fixture
+            .binding
+            .config
+            .socket
+            .with_extension("submitted")
+            .exists()
+    );
+    // SessionEnd forwards through a queued ticket.
+    let payload = json!({"session_id":"worker-session","cwd":fixture.registry(),
+        "hook_event_name":"SessionEnd"});
     let outcome = feedback::process_hook_event(
         "codex",
         fixture.registry(),
@@ -339,8 +360,12 @@ fn stop_hook_forward_accepts_a_queued_ticket() {
     let ticket = fixture.last_ticket();
     let output = fixture.claim(CONVERSATION, &ticket);
     let envelope = &envelopes(&output)[0];
-    assert_eq!(envelope["feedback_view"]["fact"]["record"]["event"], "Stop");
-    // The Stop claim wait is capped at 6 s and never outruns the remaining forwarding budget.
+    assert_eq!(
+        envelope["feedback_view"]["fact"]["record"]["event"],
+        "SessionEnd"
+    );
+    assert!(envelope.get("recipient_constraints").is_none());
+    // The forward claim wait is capped at 6 s and never outruns the remaining forwarding budget.
     let generous = Bounded::new(Duration::from_secs(8));
     assert_eq!(generous.claim_window(), Duration::from_secs(6));
     let spent = Bounded::new(Duration::ZERO);

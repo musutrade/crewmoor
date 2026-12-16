@@ -2,7 +2,7 @@ use super::{INSTANCE_ENV, event, model};
 use crate::{Result, config::AgentKind};
 use std::{fs, io::Read, path::Path, time::Duration};
 
-const USAGE: &str = "usage: crewmoor feedback register REGISTRY CONFIG | hook AGENT REGISTRY [--stop|--deliver] | show REGISTRY INSTANCE | report REGISTRY INSTANCE SESSION agent|skill TYPE SUMMARY | report-to BINDING SESSION agent|skill TYPE SUMMARY | hooks plan|apply|rollback ...";
+const USAGE: &str = "usage: crewmoor feedback register REGISTRY CONFIG | hook AGENT REGISTRY [--stop|--deliver] | show REGISTRY INSTANCE | report REGISTRY INSTANCE SESSION agent|skill TYPE SUMMARY | hooks plan|apply|rollback ...";
 
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
@@ -20,23 +20,8 @@ fn records(args: &[String]) -> Result<()> {
         "hook" => receive_command(rest),
         "show" => show(rest),
         "report" => report(rest),
-        "report-to" => report_to(rest),
         _ => Err("unknown feedback command".into()),
     }
-}
-fn report_to(args: &[String]) -> Result<()> {
-    let [binding, session, source, kind, summary] = args else {
-        return Err("usage: feedback report-to BINDING SESSION agent|skill TYPE SUMMARY".into());
-    };
-    let binding = serde_json::from_slice(&fs::read(binding)?)?;
-    print(&super::report_to(
-        &binding,
-        session,
-        source,
-        kind,
-        summary,
-        &crate::message::Native,
-    )?)
 }
 fn register(args: &[String]) -> Result<()> {
     match args {

@@ -7,7 +7,6 @@ pub(crate) mod journal;
 pub(crate) mod model;
 pub use cli::cli;
 pub use event::{ingest, report};
-pub use forward::report_to;
 pub use journal::{HOOK_REJECTED, REJECTED, registered_session, require_unchanged, show};
 pub use model::{
     BindingRef, Context, Evidence, Registration, load_binding_ref, register, write_binding_ref,
@@ -53,11 +52,14 @@ pub(crate) fn record_native(
     registry: &Path,
     context: &Context,
     event: &Event,
+    forward: bool,
     transport: &impl Transport,
 ) -> Result<()> {
     match journal::record(registry, context, event, false)? {
         Appended::Recorded(record) => {
-            if let Err(error) = try_forward(registry, &context.instance, &record, false, transport)
+            if forward
+                && let Err(error) =
+                    try_forward(registry, &context.instance, &record, false, transport)
             {
                 note_unconfirmed(
                     registry,
@@ -82,8 +84,7 @@ pub struct HookOutcome {
 }
 
 /// Record one Hook event, then forward exactly what that append wrote when this is a bound
-/// worker: a recorded `Stop` (unless native metadata reports `fully_idle: false` or
-/// `continuation_active: true`), `SessionEnd`, or this call's own session rejection as a halt.
+/// worker: `SessionEnd` or this call's own session rejection as a halt. `Stop` stays local-only.
 pub fn process_hook_event(
     agent: &str,
     registry: &Path,
@@ -154,11 +155,7 @@ fn forward_written(
     Some(error)
 }
 fn should_forward_recorded(event: &Event) -> bool {
-    match event.event.as_str() {
-        "SessionEnd" => true,
-        "Stop" => !is_non_idle_stop(event),
-        _ => false,
-    }
+    event.event == "SessionEnd"
 }
 /// Native Stop facts that explicitly report ongoing work or continuation stay local-only.
 pub(super) fn is_non_idle_stop(event: &Event) -> bool {

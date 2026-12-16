@@ -205,32 +205,47 @@ fn core_forwards_readable_hook_and_authored_report_with_unchanged_send_parameter
         &binding_path,
     )
     .unwrap();
-    let report = crewmoor::feedback::report_to(
-        &binding,
-        "native-worker",
-        "skill",
-        "progress",
-        "中文 \"引号\" \\path\n下一行",
-        &Native,
-    )
-    .unwrap();
-    let payload =
+    // Stop stays local-only; SessionEnd and session-rejected halt forward slim compact envelopes.
+    let stop =
         json!({"session_id":"native-worker","hook_event_name":"Stop","cwd":fixture.dir.path()});
+    let stop_outcome = crewmoor::feedback::process_hook_event(
+        "claude",
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        &serde_json::to_vec(&stop).unwrap(),
+        &Native,
+    );
+    assert!(stop_outcome.recorded);
+    assert!(stop_outcome.forward_error.is_none());
+    assert!(fixture.sends().is_empty(), "Stop must stay local-only");
+
+    let ended = json!({"session_id":"native-worker","hook_event_name":"SessionEnd","cwd":fixture.dir.path()});
     let outcome = crewmoor::feedback::process_hook_event(
         "claude",
         fixture.dir.path(),
         &binding.worker.context.instance,
-        &serde_json::to_vec(&payload).unwrap(),
+        &serde_json::to_vec(&ended).unwrap(),
         &Native,
     );
     assert!(outcome.recorded);
     assert!(outcome.forward_error.is_none());
+
+    let rejected =
+        json!({"session_id":"after-clear","hook_event_name":"Stop","cwd":fixture.dir.path()});
+    let halt_outcome = crewmoor::feedback::process_hook_event(
+        "claude",
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        &serde_json::to_vec(&rejected).unwrap(),
+        &Native,
+    );
+    assert!(!halt_outcome.recorded);
+    assert!(halt_outcome.forward_error.is_none());
+
     let sends = fixture.sends();
     assert_eq!(sends.len(), 2);
-    assert_readable_core_feedback(&sends[0], "progress");
-    assert_readable_core_feedback(&sends[1], "Stop");
-    let wire: serde_json::Value = serde_json::from_str(sends[0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(wire, report["delivery"]["envelope"]);
+    assert_readable_core_feedback(&sends[0], "SessionEnd", false);
+    assert_readable_core_feedback(&sends[1], "Stop", true);
 }
 
 #[test]
@@ -277,27 +292,31 @@ fn core_custom_receiver_roles_use_current_constraints_for_codex_and_claude() {
         assert_eq!(fixture.sends().len(), 1);
     }
 }
-fn assert_readable_core_feedback(send: &serde_json::Value, event: &str) {
+fn assert_readable_core_feedback(send: &serde_json::Value, event: &str, halt: bool) {
     assert_eq!(send["terminal"], "t0");
     assert_eq!(send["force"], false);
     assert_eq!(send["wait"], false);
     assert!(send.get("if").is_none());
     let text = send["text"].as_str().unwrap();
-    if event == "Stop" {
-        assert!(!text.contains('\n'));
-    } else {
-        assert!(text.contains("\"feedback_view\": {\n"));
-    }
+    assert!(!text.contains('\n'), "all system notices must be compact");
     let wire: serde_json::Value = serde_json::from_str(text).unwrap();
-    let legacy: serde_json::Value =
-        serde_json::from_str(wire["message"]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        wire["recipient_constraints"],
-        "dispatcher feedback constraint"
+    assert!(
+        wire.get("recipient_constraints").is_none(),
+        "system notices must omit recipient_constraints"
     );
+    assert!(wire["message"].get("reply_to").is_none());
     assert_eq!(wire["feedback_view"]["version"], 1);
-    assert_eq!(wire["feedback_view"]["fact"], legacy);
-    assert_eq!(legacy["record"]["event"], event);
+    let fact = &wire["feedback_view"]["fact"];
+    assert_eq!(fact["record"]["event"], event);
+    assert!(fact.get("task").is_none());
+    assert!(fact.get("evidence").is_none());
+    if halt {
+        assert_eq!(fact["system_halt_notification"], true);
+        assert_eq!(wire["message"]["content"], format!("halt: {event}"));
+    } else {
+        assert!(fact.get("system_halt_notification").is_none());
+        assert_eq!(wire["message"]["content"], event);
+    }
 }
 #[test]
 fn changed_native_terminal_or_core_identity_refuses_before_send() {

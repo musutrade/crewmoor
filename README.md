@@ -66,7 +66,7 @@ crewmoor feedback hooks apply PLAN_DIR
 
 Repeat for each Agent kind used (`claude`, `codex` or `antigravity`), preserving existing
 handlers and completing any native Hook review. Only registered task instances
-are collected; worker Stop / SessionEnd forwarding starts after `team bind`.
+are collected; worker `SessionEnd` and session-rejection halt forwarding starts after `team bind` (`Stop` stays in the local journal).
 See [Hook installation](docs/agent-feedback.md) and the versioned
 [crewmoor-team-flow skill](skills/crewmoor-team-flow/SKILL.md).
 

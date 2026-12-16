@@ -1,0 +1,106 @@
+{
+  "base_dir": "{{ROLE_CWD}}",
+  "entries": [
+    {
+      "argv": [
+        "cargo",
+        "clean"
+      ],
+      "label": "禁止清理 target"
+    },
+    {
+      "argv": [
+        "cargo",
+        "test"
+      ],
+      "label": "Cargo 测试入口"
+    },
+    {
+      "argv": [
+        "cargo",
+        "nextest"
+      ],
+      "label": "Cargo nextest 测试入口"
+    },
+    {
+      "argv": [
+        "cargo",
+        "llvm-cov"
+      ],
+      "label": "Cargo 覆盖率入口"
+    },
+    {
+      "argv": [
+        "mbx",
+        "clean"
+      ],
+      "label": "禁止清理 mbx 缓存"
+    },
+    {
+      "argv": [
+        "mbx",
+        "edit"
+      ],
+      "label": "禁止修改全局 MBX 配置"
+    },
+    {
+      "argv": [
+        "mbx",
+        "setup"
+      ],
+      "label": "禁止修改全局 MBX 配置"
+    },
+    {
+      "argv": [
+        "mbx",
+        "gc"
+      ],
+      "label": "禁止手动触发 mbx GC"
+    },
+    {
+      "argv": [
+        "mbx",
+        "cargo",
+        "clean"
+      ],
+      "label": "禁止经 mbx 清理 target"
+    },
+    {
+      "argv": [
+        "mbx",
+        "cargo",
+        "test"
+      ],
+      "label": "禁止经 mbx 执行 Cargo 测试"
+    },
+    {
+      "argv": [
+        "mbx",
+        "test"
+      ],
+      "label": "禁止经 mbx 执行 Cargo 测试"
+    },
+    {
+      "argv": [
+        "npm",
+        "test"
+      ],
+      "label": "工作树 Web 测试入口"
+    },
+    {
+      "argv": [
+        "npm",
+        "--prefix",
+        "{{ROLE_WEB}}",
+        "test"
+      ],
+      "label": "Web 目录测试入口"
+    }
+  ],
+  "allow": [],
+  "feedback": {
+    "reason": "按角色职责限制全量测试及清理构建产物/全局 MBX 配置。",
+    "responsibility": "完整门禁由提交阶段负责。",
+    "next": "仅使用明确允许的必要定向命令；缺少例外时报告调度，由启动配置方处理。"
+  }
+}

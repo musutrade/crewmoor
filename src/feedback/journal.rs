@@ -17,6 +17,7 @@ pub struct Event {
     pub event: String,
     pub native_session_id: String,
     pub native: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
 }
 pub const REJECTED: &str = "session-rejected";

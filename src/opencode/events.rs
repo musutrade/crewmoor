@@ -109,7 +109,13 @@ fn record(registry: &Path, context: &Context, value: &Value) -> Result<()> {
         native: value.clone(),
         summary: None,
     };
-    feedback::record_native(registry, context, &event, &crate::message::Native)
+    feedback::record_native(
+        registry,
+        context,
+        &event,
+        should_forward(kind),
+        &crate::message::Native,
+    )
 }
 fn session_id(value: &Value) -> Option<&str> {
     if value["type"] == "form.created" {
@@ -126,6 +132,11 @@ fn collected(kind: &str) -> bool {
     ]
     .iter()
     .any(|prefix| kind.starts_with(prefix))
+}
+/// Only intervention events (permission prompts and forms) interrupt the dispatcher;
+/// execution/retry progress stays in the local journal.
+fn should_forward(kind: &str) -> bool {
+    kind.starts_with("permission.") || kind.starts_with("form.")
 }
 fn gap(registry: &Path, context: &Context) -> Result<()> {
     let session = feedback::registered_session(registry, context)?
@@ -189,6 +200,10 @@ mod tests {
         assert_eq!(shown["events"][0]["native"], fact);
         assert_eq!(shown["events"][1]["native"], events[0]);
         assert_eq!(shown["latest_native_event"]["native"], events[1]);
+        assert!(!should_forward("session.execution.interrupted"));
+        assert!(!should_forward("session.retry.scheduled"));
+        assert!(should_forward("permission.asked"));
+        assert!(should_forward("form.created"));
         assert_eq!(shown["agent_state"], "unknown");
         gap(root.path(), &context).unwrap();
         let ended = feedback::show(root.path(), &context.instance).unwrap();

@@ -24,13 +24,15 @@ pub struct Message {
     pub id: String,
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     pub content: String,
 }
 #[derive(Debug, Serialize)]
 pub struct Envelope<'a> {
     pub team: &'a str,
-    /// Current running-team configuration for the bound receiving role.
+    /// Current running-team configuration for the bound receiving role (omitted on system notices).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub recipient_constraints: String,
     /// Explicit feedback presentation; ordinary text is never inspected or decoded.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,12 +40,8 @@ pub struct Envelope<'a> {
     pub message: &'a Message,
 }
 impl Envelope<'_> {
-    fn encode(&self, compact: bool) -> Result<String> {
-        if self.feedback_view.is_some() && !compact {
-            Ok(serde_json::to_string_pretty(self)?)
-        } else {
-            Ok(serde_json::to_string(self)?)
-        }
+    fn encode(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
     }
 }
 #[derive(Debug, Serialize)]
@@ -84,7 +82,7 @@ pub fn send<'a>(
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     let recipient = route(binding, message, transport)?;
-    do_send(binding, recipient, message, None, true, false, transport)
+    do_send(binding, recipient, message, None, false, transport)
 }
 /// Send a halt notification to the dispatcher only.
 /// Skips the sender session check because the worker has a rejected session after `/clear`.
@@ -94,16 +92,15 @@ pub fn send_halt_to_dispatcher<'a>(
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     let recipient = route_halt(binding, message, transport)?;
-    do_send(binding, recipient, message, None, true, true, transport)
+    do_send(binding, recipient, message, None, true, transport)
 }
 /// Add a readable copy only for the feedback producer's explicitly supplied fact.
-/// The legacy message content and all routing checks keep their existing semantics.
+/// System notices omit `recipient_constraints` and always serialize as compact single-line JSON.
 pub(crate) fn send_feedback<'a>(
     binding: &'a Binding,
     message: &'a Message,
     fact: &impl Serialize,
     is_halt: bool,
-    compact_stop: bool,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     let recipient = if is_halt {
@@ -115,15 +112,7 @@ pub(crate) fn send_feedback<'a>(
         version: 1,
         fact: serde_json::to_value(fact)?,
     };
-    do_send(
-        binding,
-        recipient,
-        message,
-        Some(view),
-        compact_stop,
-        is_halt,
-        transport,
-    )
+    do_send(binding, recipient, message, Some(view), is_halt, transport)
 }
 fn route<'a>(
     binding: &'a Binding,
@@ -172,17 +161,21 @@ fn do_send<'a>(
     recipient: &'a Member,
     message: &'a Message,
     feedback_view: Option<FeedbackView>,
-    compact: bool,
     is_halt: bool,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
+    let recipient_constraints = if feedback_view.is_some() || is_halt {
+        String::new()
+    } else {
+        constraint::recipient(binding, &message.to)?
+    };
     let envelope = Envelope {
         team: &binding.team,
-        recipient_constraints: constraint::recipient(binding, &message.to)?,
+        recipient_constraints,
         feedback_view,
         message,
     };
-    let text = envelope.encode(compact)?;
+    let text = envelope.encode()?;
     match recipient.context.registration.agent {
         crate::config::AgentKind::OpenCode => {
             return send_opencode(binding, recipient, envelope, &text, is_halt, transport);

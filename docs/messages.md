@@ -111,12 +111,12 @@ binding/binary paths from the task instructions. CrewMoor never generates the
 business answer. Callers may also use the public Rust `message::send` function.
 
 Ordinary messages keep this exact compact envelope and String content, including
-JSON-looking text. Only explicit Hook/report-to forwarding adds a versioned
-[`feedback_view`](feedback-view.md) alongside `message`, with the complete fact
-as a readable object and the legacy content preserved. That feedback envelope
-is expanded except for explicit native Stop Hook notices, which use the ordinary
-compact single-line format while retaining the full view/content. Consumers rejecting unknown envelope fields need the
-documented additive-field migration. No content-based type detection occurs.
+JSON-looking text (blank `recipient_constraints` and `reply_to: null` are omitted).
+Only native system forwarding (`SessionEnd`, `session-rejected` halt, and OpenCode
+`permission.*`/`form.*` SSE notices) adds a versioned [`feedback_view`](feedback-view.md)
+alongside `message`, using compact single-line JSON without repeating `recipient_constraints`
+or duplicating the JSON fact inside `message.content`. Consumers rejecting unknown envelope
+fields need the documented additive-field migration. No content-based type detection occurs.
 
 Before prompting, the entry checks the same socket instance and both fixed
 identities. It uses literal argv, with inherited Agent/container routing markers
@@ -254,9 +254,8 @@ This field is ordinary prompt data, not a system message or a Hook rule.
 
 Startup `initial_prompt` remains a once-only startup input (native launch argument, or deferred single submission for Antigravity `team start`). It is never
 replayed by bind, update or send. First and later messages use the same rules.
-Hook/report feedback and halt notifications preserve their `feedback_view`,
-compact Stop presentation, routing and session checks while receiving the same
-recipient field from the common envelope entry.
+Native system forwarding (`SessionEnd`, halt, OpenCode intervention) carries
+`feedback_view` in compact single-line JSON and omits `recipient_constraints`.
 
 ### Existing binding source
 

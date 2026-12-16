@@ -118,8 +118,10 @@ Facts that cannot be associated with the bound session stay unknown. No fake
 Herdr environment or screen/process-based Agent-state detector is introduced.
 
 The session API's native SSE preserves execution/retry/permission/form event names
-and raw data for the exact associated main session, using the existing journal
-and explicit feedback_view forwarding. Foreign session events are not assigned
+and raw data in the local journal for the exact associated main session, and forwards
+only intervention events (`permission.*` and `form.*`) via slim `feedback_view` notices
+so high-frequency `session.execution.*`/`session.retry.*` updates never spam the
+dispatcher. Foreign session events are not assigned
 to it. The stream is volatile: missing events during disconnection are not
 replayed, unlike core's missed+snapshot contract. A gap is recorded as unknown;
 there is no recovery framework, synthesized Stop or automatic Issue progression.

@@ -310,16 +310,6 @@ pub fn report(
     summary: &str,
 ) -> Result<()> {
     let context = model::load(registry, instance)?;
-    recorded_report(registry, context, session, source, kind, summary).map(|_| ())
-}
-pub(super) fn recorded_report(
-    registry: &Path,
-    context: super::Context,
-    session: &str,
-    source: &str,
-    kind: &str,
-    summary: &str,
-) -> Result<(super::Context, Event)> {
     if !["agent", "skill"].contains(&source)
         || !["ready", "progress", "complete", "blocked"].contains(&kind)
     {
@@ -336,6 +326,5 @@ pub(super) fn recorded_report(
         native: json!({}),
         summary: Some(summary.into()),
     };
-    journal::append(registry, &context, &event, false)?;
-    Ok((context, event))
+    journal::append(registry, &context, &event, false)
 }

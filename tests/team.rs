@@ -540,9 +540,14 @@ fn clear_after_binding_is_rejected_recorded_and_never_adopted() {
     let context: feedback::Context = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let session = feedback::registered_session(&registry, &context).unwrap();
     assert_eq!(session.as_deref(), Some("worker-session"));
-    let path = setup.team_dir().join("roles/worker/binding.json");
-    let binding: Binding = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    let report = feedback::report_to(&binding, "after-clear", "agent", "progress", "x", &Native);
+    let report = feedback::report(
+        &registry,
+        &setup.instance("worker"),
+        "after-clear",
+        "agent",
+        "progress",
+        "x",
+    );
     assert!(report.is_err());
     assert!(!setup.socket.with_extension("submitted").exists());
     let view = feedback::show(&registry, &setup.instance("worker")).unwrap();
@@ -950,7 +955,14 @@ fn hook_session_change_halts_messages_without_a_container_session() {
         content: "must not reach the new session".into(),
     };
     // A rejected explicit report alone is not a Hook session fact.
-    let report = feedback::report_to(&binding, "other", "agent", "progress", "x", &Native);
+    let report = feedback::report(
+        &binding.config.feedback_registry,
+        &setup.instance("worker"),
+        "other",
+        "agent",
+        "progress",
+        "x",
+    );
     assert!(report.is_err());
     assert!(message::send(&binding, &request, &Native).is_ok());
     fs::remove_file(setup.socket.with_extension("submitted")).unwrap();
