@@ -152,7 +152,7 @@ claims the ticket and returns the envelope as a native injected user message.
 so a sender in a command sandbox with a private `/tmp` still shares them with
 the host `agy`. Each send creates `<token>.pending` (mode `0600`) with
 `recipient_instance`, `expected_conversation_id`, `message_id`, `envelope`,
-`created_ms` and `expires_ms` (10 minutes), plus a short-lived `<token>.sock`
+`created_ms` and `expires_ms` (24 hours, aligned with ticket retention), plus a short-lived `<token>.sock`
 the Hook connects to only to wake the sender. When the registry path is too
 long for a Unix socket address, the socket is reached through the open
 directory descriptor under `/proc/self/fd`.
@@ -167,9 +167,14 @@ the input is a ticket batch. Live tickets are claimed in order and injected
 together as `injectSteps:[{userMessage:env1},{userMessage:env2}]`. A different
 instance or conversation, or a rejected session, refuses the whole batch
 (`<token>.refused`) with `terminationBehavior: "terminate"`. A batch whose
-tickets are all expired, revoked or unknown also terminates. A ticket batch
-never falls through to the model as text. Ordinary prompts still record a
-resumed conversation so it cannot send as the bound role.
+tickets are all expired, revoked or unknown terminates once and records that
+batch so subsequent non-user wakeups (such as background task completion
+`<SYSTEM_MESSAGE>` turns or follow-up `invocationNum > 0` model calls while
+`lastUserInput` still holds the stale ticket) pass through cleanly instead of
+re-terminating in a loop. Ordinary prompts and newly claimed tickets clear that
+record. A ticket batch never falls through to the model on its initial turn.
+Ordinary prompts still record a resumed conversation so it cannot send as the
+bound role.
 
 **Outcome.** Before submission the sender asks whether a native report shows
 the receiver `working`; only that may keep an unclaimed ticket, and it is

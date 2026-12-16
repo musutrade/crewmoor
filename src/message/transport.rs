@@ -16,7 +16,9 @@ impl std::error::Error for NotStarted {}
 /// further bounded by the shared forwarding deadline so cleanup finishes inside 10s.
 const BOUNDED_CLAIM_WINDOW: Duration = Duration::from_secs(6);
 /// Lifetime of an Antigravity ticket queued behind the receiver's working turn.
-const TICKET_TTL: Duration = Duration::from_secs(600);
+/// Aligned with settled ticket retention (24 h) so long turns do not drop valid
+/// queued deliveries; `team stop` still revokes unclaimed tickets immediately.
+const TICKET_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub trait Transport {
     fn call(&self, config: &Config, args: &[String]) -> Result<Value>;
     fn remaining(&self) -> Duration {

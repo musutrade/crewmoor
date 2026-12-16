@@ -575,3 +575,73 @@ fn antigravity_subagent_pre_invocation_never_halts_or_claims_root_tickets() {
             .is_err()
     );
 }
+
+#[test]
+fn stale_terminated_ticket_allows_followup_wakeups_without_looping() {
+    let fixture = Fixture::new("working");
+    assert_eq!(Native.ticket_ttl(), Duration::from_secs(24 * 60 * 60));
+    let expired = fixture.send("loop-expired-1", &Clock::new(10, 1)).unwrap();
+    assert_eq!(expired.transport, "ticket-queued");
+    let stale = fixture.last_ticket();
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Initial arrival of the expired ticket terminates once.
+    terminated(&fixture.claim(CONVERSATION, &stale));
+
+    // Subsequent <SYSTEM_MESSAGE> wakeups reuse the same stale lastUserInput:
+    // they must pass through cleanly instead of terminating in a spin loop.
+    assert_eq!(fixture.claim(CONVERSATION, &stale), json!({}));
+    assert_eq!(fixture.claim(CONVERSATION, &stale), json!({}));
+
+    // A subagent still cannot bypass with the same stale ticket.
+    let subagent_stale = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "subagent-conv-stale",
+        "parentConversationId": CONVERSATION,
+        "lastUserInput": stale
+    });
+    terminated(&subagent_callback(
+        fixture.registry(),
+        fixture.instance(),
+        &subagent_stale,
+    ));
+
+    // Mid-turn follow-up calls (invocationNum > 0) also pass through on a dead ticket.
+    let mid_turn = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": CONVERSATION,
+        "lastUserInput": format!("CM-{}", "f".repeat(32)),
+        "invocationNum": 1
+    });
+    assert_eq!(
+        subagent_callback(fixture.registry(), fixture.instance(), &mid_turn),
+        json!({})
+    );
+
+    // An ordinary prompt clears the terminated-batch marker, so a fresh arrival terminates once.
+    assert_eq!(fixture.claim(CONVERSATION, "ordinary prompt"), json!({}));
+    terminated(&fixture.claim(CONVERSATION, &stale));
+    assert_eq!(fixture.claim(CONVERSATION, &stale), json!({}));
+
+    // Claiming a new ticket also clears the terminated-batch marker.
+    let live = fixture
+        .send("loop-live-1", &Clock::new(10, 600_000))
+        .unwrap();
+    let live_ticket = fixture.last_ticket();
+    let injected = fixture.claim(CONVERSATION, &live_ticket);
+    assert_eq!(envelopes(&injected), [live.envelope]);
+    terminated(&fixture.claim(CONVERSATION, &stale));
+
+    // A changed root conversation still refuses the stale batch.
+    let switched = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "switched-conv",
+        "rootConversationId": "switched-conv",
+        "lastUserInput": "after /new"
+    });
+    assert_eq!(
+        subagent_callback(fixture.registry(), fixture.instance(), &switched),
+        json!({})
+    );
+    terminated(&fixture.claim("switched-conv", &stale));
+}
