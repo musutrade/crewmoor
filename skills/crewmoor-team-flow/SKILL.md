@@ -84,8 +84,9 @@ Agent 实际收到、guard 调用及配置生效；不能确认的事实报 unkn
 回复使用新 `id`，`reply_to` 保持原请求 ID。CLI 检查标识符格式及其不等于自己的
 `id`，不维护消息历史或自动核实关联；正确关联由 Agent/本技能负责。
 
-接收 Envelope 的 `recipient_constraints` 与 `team`、`message` 同级，是 CrewMoor
-本次从运行 `TEAM_DIR/team.json` 按接收角色读取的约束原文；未配置时为空字符串。
+接收 Envelope 的 `recipient_constraints` 与 `team`、`message` 同级，在普通业务消息中由
+CrewMoor 本次从运行 `TEAM_DIR/team.json` 按接收角色读取约束原文（未配置时省略）；
+系统通知（`SessionEnd`、halt、OpenCode `permission.*`/`form.*`）不重复附带该字段。
 正文和约束只有一次原生提交，不再另发约束 B。发送文件仍只填写业务 Message，
 不自行填写该字段。纠正配置使用 `crewmoor team constraint TEAM_DIR ROLE TEXT_FILE`
 原子保存；修改初始化 TOML 不影响运行团队。旧 binding 缺来源时使用
@@ -99,12 +100,9 @@ Agent 实际收到、guard 调用及配置生效；不能确认的事实报 unkn
 
 ## 3. 主动交接与证据
 
-显式 Hook/report-to 反馈的信封可带 `feedback_view.version = 1`，其中 `fact`
-直接提供完整反馈对象；消息 ID、角色和 `reply_to` 仍读原 `message`。原 String
-`message.content` 保留兼容，旧信封或未知视图版本沿用原消息路径；普通文本不按
-JSON 外观自动解包。原生 Stop Hook 通知使用与普通消息相同的紧凑单行 JSON，
-完整 fact/view/content 仍保留；report-to、SessionEnd 与 halt 保持原展示。
-Stop 的语义和下述交接要求不因此改变。
+系统通知信封（`SessionEnd`、halt、OpenCode `permission.*`/`form.*`）统一使用紧凑单行 JSON，
+带 `feedback_view.version = 1` 承载结构化 `fact`，`message.content` 为简短摘要（不再重复转义整份 JSON），
+且不重复附带 `recipient_constraints` 与空字段；普通业务消息不带 `feedback_view`，不按 JSON 外观自动解包。
 
 dispatcher 是唯一派工者。worker 等待有效任务后执行，只按已授权范围推进；长任务
 主动报告发现、限制和下一步，不把等待变成反复读取对方文件或状态。
@@ -120,8 +118,9 @@ Agent 状态仅以实际版本原生 hooks 提供的事实为准。未提供时�
 回报，Stop、SessionEnd、模型轮次结束或进程退出均不等于业务完成。
 
 已安装的用户级 callback 收集已注册实例的原生事实。`team bind` 为 worker 写入
-`binding-ref.json`，其 Stop / SessionEnd 和 session rejection 通过固定协议转交
-dispatcher。无需手动伪造 Hook 或重复发送已自动转发的通知。
+`binding-ref.json`，仅其 `SessionEnd` 和 `session-rejected` halt 通过固定协议转交
+dispatcher；所有 `Stop` 事件仅记本地 journal，不再打断调度。无需手动伪造 Hook 或
+重复发送已自动转发的通知。业务汇报统一走 `crewmoor message send`。
 
 dispatcher 没有 worker `binding-ref.json`，自己的事件保留在本地，不向不存在的
 上游 Agent 转发。`team bind` 不再写入专用于自动交付的
@@ -144,8 +143,8 @@ A，是明确采用的规则，不记 session-rejected/halt、不换 binding。H
 的 agent_session 是根/归属 subtree 报告，home 可能保留旧值，不能称严格当前页面
 或精确子 session 证明。core 不伪造 Herdr 标记；OSC 多 tab 汇总关联不明则 unknown。
 真实 endpoint/server/instance/session 归属缺失或不符、session 不存在仍拒发；提交
-不明不重发。原生 SSE 的 execution/retry/permission/form 名称及错误保持原样，
-断连缺口不重放，不伪造 Stop/SessionStart。详见 [OpenCode 契约](../../docs/opencode.md)。
+不明不重发。原生 SSE 的 execution/retry/permission/form 名称及数据保持原样记入本地 journal，
+仅需介入的 `permission.*` / `form.*` 转发给调度，断连缺口不重放，不伪造 Stop/SessionStart。详见 [OpenCode 契约](../../docs/opencode.md)。
 OpenCode 使用调用者原生 OPENCODE_DB（含 unset）保留既有认证；私有 API/lease
 不等于独占 DB。只操作本次 session.create 返回的新 session/owned cwd，不枚举或
 读取用户既有 session/history/memory，不导入/复制凭据，不删除原生 DB 或改 provider。

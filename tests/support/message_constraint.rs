@@ -50,7 +50,11 @@ fn assert_single(control: &Controlled, original: &Message, text: &str) {
         prompts[0]["message"],
         serde_json::to_value(original).unwrap()
     );
-    assert_eq!(prompts[0]["recipient_constraints"], text);
+    if text.is_empty() {
+        assert!(prompts[0].get("recipient_constraints").is_none());
+    } else {
+        assert_eq!(prompts[0]["recipient_constraints"], text);
+    }
     assert!(prompts[0].get("feedback_view").is_none());
 }
 

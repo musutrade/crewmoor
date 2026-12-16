@@ -164,10 +164,11 @@ fn ordinary_content_is_never_interpreted_as_a_feedback_view() {
         let wire: Value = serde_json::from_str(submitted["args"][4].as_str().unwrap()).unwrap();
         assert_eq!(wire["message"]["content"], content);
         assert!(wire.get("feedback_view").is_none());
+        assert!(wire.get("recipient_constraints").is_none());
         assert_eq!(
             submitted["args"][4],
             format!(
-                "{{\"team\":\"message-test\",\"recipient_constraints\":\"\",\"message\":{}}}",
+                "{{\"team\":\"message-test\",\"message\":{}}}",
                 serde_json::to_string(&message).unwrap()
             )
         );

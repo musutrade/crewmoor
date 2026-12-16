@@ -1,7 +1,8 @@
-# Hook Stop forwarding
+# Hook forwarding
 
-This path automatically forwards a bound worker's idle `Stop`, `SessionEnd` and session-rejected
-events to the fixed dispatcher via the existing message channel.
+This path automatically forwards a bound worker's `SessionEnd` and session-rejected halt
+events to the fixed dispatcher via the existing message channel. `Stop` events stay in the
+local journal so normal turn endings do not interrupt the dispatcher twice.
 
 ---
 
@@ -13,10 +14,9 @@ are forwarded; the dispatcher's own events are never forwarded.
 
 | Event | Local record | Forward? | Path |
 |---|---|---|---|
-| `Stop` (idle or unspecified) | native-hook | Yes | Normal: full sender + recipient check |
-| `Stop` (`fully_idle: false` or `continuation_active: true`) | native-hook | No | Local journal only (non-idle intermediate stop) |
 | `SessionEnd` | native-hook | Yes | Normal: full sender + recipient check |
 | `session-rejected` | session-rejected | Yes | Halt: recipient (dispatcher) check only |
+| `Stop` (all) | native-hook | No | Local journal only |
 | `SessionStart` | native-hook | No | — |
 | `UserPromptSubmit` | native-hook | No | — |
 | All others | native-hook | No | — |
@@ -32,7 +32,7 @@ facts in `feedback show` and never forward an old record.
 **Record-first, forward-after.** The callback forwards exactly the record that its own
 append wrote while holding the journal lock. It never re-reads the latest journal line. If
 this call wrote nothing (for example the lock was held or the input was refused), nothing is
-forwarded. A session rejection written by an explicit `report`/`report-to` is never forwarded
+forwarded. A session rejection written by an explicit `report` is never forwarded
 as a Hook halt.
 
 **Unconfirmed forward.** If forwarding fails or times out, the callback still returns `{}`,
@@ -80,25 +80,18 @@ Every forwarded message has `from = worker_role`, `to = dispatcher_role`,
 ```json
 {
   "feedback_instance": "<worker-uuid>",
-  "task": "<task-id>",
   "agent": "codex|claude|antigravity",
-  "evidence": "native|synthetic",
   "record": { /* the journal Event that was written */ },
-  "system_halt_notification": false
+  "system_halt_notification": true /* present only on halt */
 }
 ```
 
 For halt notifications `system_halt_notification` is `true` and `record.source` is
 `"session-rejected"`.
 
-The delivered envelope also includes a [version 1 `feedback_view`](feedback-view.md)
-with this same complete fact as an object. Explicit native Stop notices use
-compact single-line JSON like ordinary messages; SessionEnd and halt notices
-retain their expanded formatting. Read the object
-directly; the legacy String content remains below it for existing consumers.
-This explicit view also covers halt notifications, preserves all message
-correlation fields, and never interprets ordinary JSON-looking message text.
-Strict envelope consumers must accept the additive view field before migration.
+The delivered envelope is compact single-line JSON with [version 1 `feedback_view`](feedback-view.md),
+omits `recipient_constraints` and `reply_to: null`, and puts a short summary (such as
+`"SessionEnd"` or `"halt: Stop"`) in `message.content` instead of duplicating the full JSON fact.
 
 ### Binding-ref
 

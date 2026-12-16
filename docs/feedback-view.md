@@ -1,12 +1,12 @@
 # Readable forwarded feedback
 
-Hook forwarding and `feedback report-to` deliver a JSON envelope with an explicit
-`feedback_view`. Native Stop Hook notifications use compact single-line JSON,
-matching ordinary message formatting while retaining the complete view and String
-content. Authored report-to, SessionEnd and halt forwarding keep their expanded
-format. Only the explicit native Stop producer selects the compact form; ordinary
-content that mentions Stop is never inspected. Read `feedback_view.fact` for the
-complete feedback, and `message` for its id, roles and reply correlation:
+Native system forwarding (`SessionEnd`, `session-rejected` halt, and OpenCode
+`permission.*`/`form.*` SSE events) delivers a slim compact single-line JSON envelope
+with an explicit `feedback_view`. System notices omit `recipient_constraints`, omit
+empty/default fields (`reply_to`, `summary`, `system_halt_notification: false`), and
+place a brief label (`"SessionEnd"`, `"halt: Stop"`, `"permission.asked"`) in
+`message.content` instead of duplicating the structured fact as escaped JSON.
+Read `feedback_view.fact` for the structured record, and `message` for its id and roles:
 
 ```json
 {
@@ -15,39 +15,32 @@ complete feedback, and `message` for its id, roles and reply correlation:
     "version": 1,
     "fact": {
       "feedback_instance": "worker-instance",
-      "task": "example-task",
       "agent": "codex",
-      "evidence": "native",
       "record": {
         "received_ms": 1793836800000,
         "source": "native-hook",
-        "event": "Stop",
+        "event": "SessionEnd",
         "native_session_id": "worker-session",
-        "native": { "stop_hook_active": false },
-        "summary": null
-      },
-      "system_halt_notification": false
+        "native": {}
+      }
     }
   },
   "message": {
     "id": "example-notice",
     "from": "worker",
     "to": "lead",
-    "reply_to": null,
-    "content": "{\"feedback_instance\":\"worker-instance\",\"task\":\"example-task\",\"agent\":\"codex\",\"evidence\":\"native\",\"record\":{\"received_ms\":1793836800000,\"source\":\"native-hook\",\"event\":\"Stop\",\"native_session_id\":\"worker-session\",\"native\":{\"stop_hook_active\":false},\"summary\":null},\"system_halt_notification\":false}"
+    "content": "SessionEnd"
   }
 }
 ```
 
-This is an expanded shape example for documentation, not literal Stop wire or a
-real receipt. Actual Stop wire has no formatting newlines. The fact and the legacy
-content are serialized from the same exact record returned by this append, not
-from the latest journal entry. The view preserves the full existing fact:
-instance, task, Agent, evidence and all recorded event fields. It does not expose
-the original unfiltered Hook input. Hook facts retain
-`system_halt_notification`; authored reports retain their original shape without
-that field. `Stop` means a response turn ended, not business completion. This
-view adds no dispatch, completion decision or recovery behavior.
+This is an expanded shape example for documentation, not literal wire or a
+real receipt. Actual wire has no formatting newlines. The fact is serialized from
+the exact record returned by this append, not from the latest journal entry. It does
+not expose the original unfiltered Hook input. Halt notices include
+`"system_halt_notification": true`; non-halt notices omit that field. `Stop` events
+stay in the local journal (`feedback show`) and are not forwarded. This view adds no
+dispatch, completion decision or recovery behavior.
 
 ## Version and compatibility
 

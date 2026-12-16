@@ -64,8 +64,8 @@ crewmoor feedback hooks apply PLAN_DIR
 ```
 
 对团队使用的每种 Agent（`claude`、`codex`、`antigravity`）分别安装，保留其他处理器并完成原生
-Hook 审阅。仅收集已注册的任务实例；`team bind` 后，worker 的 Stop / SessionEnd
-才会自动转发给 dispatcher。详见 [Hook 安装](agent-feedback.md) 和版本化的
+Hook 审阅。仅收集已注册的任务实例；`team bind` 后，worker 的 `SessionEnd` 与会话变更 halt
+才会自动转发给 dispatcher（`Stop` 仅记本地日志，不打断调度）。详见 [Hook 安装](agent-feedback.md) 和版本化的
 [crewmoor-team-flow 技能](../skills/crewmoor-team-flow/SKILL.md)。
 
 ### 3. 启动团队
