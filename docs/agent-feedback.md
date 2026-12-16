@@ -55,7 +55,9 @@ For a TUI or App/core standalone launch, set `feedback_instance` to the ID
 returned by `feedback register`. CrewMoor records `SessionStart` and `Stop`
 from Antigravity's native `conversationId`. The new conversation's first
 `SessionStart` associates the instance. A `Stop` may record `fullyIdle` and
-`continuationActive`, and does not mark the task complete. The Stop callback
+`continuationActive`, and does not mark the task complete; intermediate `Stop`
+events with `fully_idle: false` or `continuation_active: true` are recorded in
+the local journal only and are not forwarded to the dispatcher. The Stop callback
 returns the native `stop` decision, which lets the execution loop end.
 [Google Hooks reference](https://antigravity.google/docs/hooks#antigravity-cli).
 

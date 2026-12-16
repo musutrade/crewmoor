@@ -55,11 +55,25 @@ impl Transport for Trace {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_worker_agent(AgentKind::Codex)
+    }
+
+    fn new_antigravity_worker() -> Self {
+        Self::with_worker_agent(AgentKind::Antigravity)
+    }
+
+    fn with_worker_agent(worker_agent: AgentKind) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("herdr.sock");
         let listener = UnixListener::bind(&socket).unwrap();
-        let dispatcher_instance = register(dir.path(), "dispatcher", "dispatcher-session");
-        let worker_instance = register(dir.path(), "worker", "worker-session");
+        let dispatcher_instance = register_agent(
+            dir.path(),
+            "dispatcher",
+            AgentKind::Codex,
+            "dispatcher-session",
+        );
+        let worker_instance =
+            register_agent(dir.path(), "worker", worker_agent.clone(), "worker-session");
         let mut config = Config {
             runtime: Runtime::Tui,
             core_id: None,
@@ -83,10 +97,26 @@ impl Fixture {
             },
         };
         running_team::configure(&mut config, "hook-forward-test", "dispatcher", "worker");
-        let spawned = agents::Agents::spawn(dir.path(), &[("w1:p1", "codex"), ("w1:p2", "codex")]);
+        let worker_proc = match worker_agent {
+            AgentKind::Antigravity => "agy",
+            _ => "codex",
+        };
+        let spawned =
+            agents::Agents::spawn(dir.path(), &[("w1:p1", "codex"), ("w1:p2", worker_proc)]);
+        let worker_state = match worker_agent {
+            AgentKind::Antigravity => json!({
+                "agent": "agy",
+                "pane_id": "w1:p2",
+                "terminal_id": "two",
+                "workspace_id": "w1",
+                "agent_status": "working",
+                "screen_detection_skipped": true,
+            }),
+            _ => agent("w1:p2", "two", "worker-session"),
+        };
         let state = json!({
             "w1:p1": agent("w1:p1", "one", "dispatcher-session"),
-            "w1:p2": agent("w1:p2", "two", "worker-session"),
+            "w1:p2": worker_state,
             "processes": spawned.processes(),
         });
         fs::write(
@@ -108,6 +138,32 @@ impl Fixture {
             dispatcher_instance,
             dir,
         }
+    }
+
+    fn antigravity_worker_stop(
+        &self,
+        session: &str,
+        fully_idle: Option<bool>,
+        continuation_active: Option<bool>,
+    ) -> feedback::HookOutcome {
+        let mut payload = json!({
+            "conversationId": session,
+            "cwd": self.dir.path(),
+            "hookEventName": "Stop",
+        });
+        if let Some(idle) = fully_idle {
+            payload["fullyIdle"] = json!(idle);
+        }
+        if let Some(active) = continuation_active {
+            payload["continuationActive"] = json!(active);
+        }
+        feedback::process_hook_event(
+            "antigravity",
+            self.dir.path(),
+            &self.worker_instance,
+            &serde_json::to_vec(&payload).unwrap(),
+            &self.trace,
+        )
     }
 
     fn hook_event(&self, role: &str, session: &str, event: &str) -> feedback::HookOutcome {
@@ -193,6 +249,10 @@ impl Fixture {
 }
 
 fn register(dir: &Path, role: &str, session: &str) -> String {
+    register_agent(dir, role, AgentKind::Codex, session)
+}
+
+fn register_agent(dir: &Path, role: &str, agent: AgentKind, session: &str) -> String {
     feedback::register(
         dir,
         Registration {
@@ -200,7 +260,7 @@ fn register(dir: &Path, role: &str, session: &str) -> String {
             role: role.into(),
             task: "issue6-step3".into(),
             cwd: dir.to_path_buf(),
-            agent: AgentKind::Codex,
+            agent,
             agent_version: "synthetic".into(),
             evidence: Evidence::Synthetic,
             native_session_id: Some(session.into()),
@@ -773,4 +833,67 @@ fn a_worker_forward_exhausted_at_the_prompt_is_noted_not_submitted() {
     let note = fixture.events().last().cloned().unwrap();
     assert_eq!(note["source"], feedback::UNCONFIRMED);
     assert_eq!(note["native"]["error"], "not-submitted");
+}
+
+#[test]
+fn non_idle_antigravity_stop_is_recorded_locally_without_forwarding() {
+    let fixture = Fixture::new_antigravity_worker();
+
+    let not_idle = fixture.antigravity_worker_stop("worker-session", Some(false), Some(false));
+    assert!(not_idle.recorded);
+    assert!(not_idle.forward_error.is_none());
+    assert_eq!(
+        fixture.submissions(),
+        0,
+        "fully_idle=false must not forward"
+    );
+    assert_eq!(fixture.events().len(), 1);
+    assert_eq!(
+        fixture.last_event()["native"],
+        json!({"fully_idle": false, "continuation_active": false})
+    );
+
+    let continuing = fixture.antigravity_worker_stop("worker-session", Some(true), Some(true));
+    assert!(continuing.recorded);
+    assert!(continuing.forward_error.is_none());
+    assert_eq!(
+        fixture.submissions(),
+        0,
+        "continuation_active=true must not forward"
+    );
+    assert_eq!(fixture.events().len(), 2);
+
+    let idle = fixture.antigravity_worker_stop("worker-session", Some(true), Some(false));
+    assert!(idle.recorded);
+    assert!(idle.forward_error.is_none());
+    assert_eq!(fixture.submissions(), 1, "fully_idle=true must forward");
+    assert_eq!(
+        fixture.last_message_content()["record"]["native"],
+        json!({"fully_idle": true, "continuation_active": false})
+    );
+
+    let unspecified = fixture.antigravity_worker_stop("worker-session", None, None);
+    assert!(unspecified.recorded);
+    assert!(unspecified.forward_error.is_none());
+    assert_eq!(
+        fixture.submissions(),
+        2,
+        "unspecified Stop metadata must still forward"
+    );
+}
+
+#[test]
+fn session_rejected_with_non_idle_stop_still_forwards_as_halt() {
+    let fixture = Fixture::new_antigravity_worker();
+    let rejected = fixture.antigravity_worker_stop("after-clear", Some(false), Some(true));
+    assert!(!rejected.recorded);
+    assert!(rejected.forward_error.is_none());
+    assert_eq!(
+        fixture.submissions(),
+        1,
+        "session mismatch must still forward as halt even when fully_idle=false"
+    );
+    let fact = fixture.last_message_content();
+    assert_eq!(fact["system_halt_notification"], true);
+    assert_eq!(fact["record"]["source"], feedback::REJECTED);
 }

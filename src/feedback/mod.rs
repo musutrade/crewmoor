@@ -82,7 +82,8 @@ pub struct HookOutcome {
 }
 
 /// Record one Hook event, then forward exactly what that append wrote when this is a bound
-/// worker: a recorded `Stop`/`SessionEnd`, or this call's own session rejection as a halt.
+/// worker: a recorded `Stop` (unless native metadata reports `fully_idle: false` or
+/// `continuation_active: true`), `SessionEnd`, or this call's own session rejection as a halt.
 pub fn process_hook_event(
     agent: &str,
     registry: &Path,
@@ -128,9 +129,7 @@ fn forward_written(
     transport: &impl Transport,
 ) -> Option<String> {
     let (record, is_halt) = match written {
-        Appended::Recorded(event) if matches!(event.event.as_str(), "Stop" | "SessionEnd") => {
-            (event, false)
-        }
+        Appended::Recorded(event) if should_forward_recorded(event) => (event, false),
         Appended::Recorded(_) | Appended::Refused => return None,
         Appended::Rejected(event) => (event, true),
     };
@@ -141,6 +140,26 @@ fn forward_written(
         error.push_str("; unconfirmed note not written");
     }
     Some(error)
+}
+fn should_forward_recorded(event: &Event) -> bool {
+    match event.event.as_str() {
+        "SessionEnd" => true,
+        "Stop" => !is_non_idle_stop(event),
+        _ => false,
+    }
+}
+/// Native Stop facts that explicitly report ongoing work or continuation stay local-only.
+fn is_non_idle_stop(event: &Event) -> bool {
+    event
+        .native
+        .get("fully_idle")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+        || event
+            .native
+            .get("continuation_active")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
 }
 fn try_forward(
     registry: &Path,
