@@ -14,7 +14,8 @@ are forwarded; the dispatcher's own events are never forwarded.
 
 | Event | Local record | Forward? | Path |
 |---|---|---|---|
-| `Stop` | native-hook | Yes | Normal: full sender + recipient check |
+| `Stop` (idle or unspecified) | native-hook | Yes | Normal: full sender + recipient check |
+| `Stop` (`fully_idle: false` or `continuation_active: true`) | native-hook | No | Local journal only (non-idle intermediate stop) |
 | `SessionEnd` | native-hook | Yes | Normal: full sender + recipient check |
 | `session-rejected` | session-rejected | Yes | Halt: recipient (dispatcher) check only |
 | `SessionStart` | native-hook | No | — |
@@ -170,7 +171,9 @@ The following are **outside** this step:
 `tests/feedback_hook_forward.rs` covers:
 
 - Only bound workers forwarded; unbound instance is skipped.
-- Event filter: Stop and SessionEnd forwarded; SessionStart/UserPromptSubmit not.
+- Event filter: idle/unspecified Stop and SessionEnd forwarded; non-idle Stop
+  (`fully_idle: false` or `continuation_active: true`), SessionStart, and UserPromptSubmit
+  recorded locally without forwarding (session-rejected still forwards as halt).
 - Halt exception: session-rejected forwarded with `system_halt_notification: true`.
 - Transport failure: the Stop is recorded, one `native-hook-unconfirmed` record is added,
   exactly one attempt is made, and a later normal send still works.
