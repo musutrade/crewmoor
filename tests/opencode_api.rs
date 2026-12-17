@@ -210,17 +210,7 @@ impl VerifyServer {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&behavior);
         let done = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            for incoming in listener.incoming() {
-                if done.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(stream) = incoming else {
-                    break;
-                };
-                serve_verify_request(stream, &shared);
-            }
-        });
+        let handle = thread::spawn(move || run_verify_server(listener, done, shared));
         Ok(Self {
             address,
             behavior,
@@ -242,6 +232,21 @@ impl VerifyServer {
     }
 }
 
+fn run_verify_server(
+    listener: TcpListener,
+    done: Arc<AtomicBool>,
+    shared: Arc<Mutex<VerifyBehavior>>,
+) {
+    for incoming in listener.incoming() {
+        if done.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Ok(stream) = incoming {
+            serve_verify_request(stream, &shared);
+        }
+    }
+}
+
 impl Drop for VerifyServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -254,17 +259,35 @@ impl Drop for VerifyServer {
 
 fn serve_verify_request(mut stream: TcpStream, behavior: &Arc<Mutex<VerifyBehavior>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let Ok(cloned) = stream.try_clone() else {
+    let Some((method, path)) = read_http_request(&stream) else {
         return;
     };
-    let mut reader = BufReader::new(cloned);
+    let (delay, status, body) = verify_reply(behavior, &method, &path);
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
+    let text = body.to_string();
+    let response = format!(
+        "HTTP/1.1 {status} test\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",
+        text.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
+fn read_http_request(stream: &TcpStream) -> Option<(String, String)> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
+        return None;
     }
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    drain_http_body(&mut reader);
+    Some((method, path))
+}
+
+fn drain_http_body(reader: &mut BufReader<TcpStream>) {
     let mut size = 0usize;
     loop {
         let mut line = String::new();
@@ -279,37 +302,35 @@ fn serve_verify_request(mut stream: TcpStream, behavior: &Arc<Mutex<VerifyBehavi
         let mut body = vec![0; size];
         let _ = reader.read_exact(&mut body);
     }
-    let (delay, status, body) = {
-        let mut state = behavior.lock().unwrap();
-        state.requests.push(format!("{method} {path}"));
-        match (method, path) {
-            ("GET", "/api/info") => (state.info_delay, 200, state.info_body.clone()),
-            ("GET", "/api/session/ses_bound_A") => {
-                (state.session_delay, 200, state.session_body.clone())
-            }
-            ("POST", "/api/session/ses_bound_A/prompt") => {
-                if let Some(slow) = state.slow_after_prompt {
-                    state.info_delay = slow;
-                    state.session_delay = slow;
-                }
-                (
-                    Duration::ZERO,
-                    200,
-                    json!({"data": {"id": "msg_native_1", "sessionID": "ses_bound_A", "delivery": "queue"}}),
-                )
-            }
-            _ => (Duration::ZERO, 404, json!({"error": "unexpected path"})),
+}
+
+fn verify_reply(
+    behavior: &Mutex<VerifyBehavior>,
+    method: &str,
+    path: &str,
+) -> (Duration, u16, Value) {
+    let mut state = behavior.lock().unwrap();
+    state.requests.push(format!("{method} {path}"));
+    match (method, path) {
+        ("GET", "/api/info") => (state.info_delay, 200, state.info_body.clone()),
+        ("GET", "/api/session/ses_bound_A") => {
+            (state.session_delay, 200, state.session_body.clone())
         }
-    };
-    if !delay.is_zero() {
-        thread::sleep(delay);
+        ("POST", "/api/session/ses_bound_A/prompt") => prompt_reply(&mut state),
+        _ => (Duration::ZERO, 404, json!({"error": "unexpected path"})),
     }
-    let text = body.to_string();
-    let response = format!(
-        "HTTP/1.1 {status} test\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",
-        text.len()
-    );
-    let _ = stream.write_all(response.as_bytes());
+}
+
+fn prompt_reply(state: &mut VerifyBehavior) -> (Duration, u16, Value) {
+    if let Some(slow) = state.slow_after_prompt {
+        state.info_delay = slow;
+        state.session_delay = slow;
+    }
+    (
+        Duration::ZERO,
+        200,
+        json!({"data": {"id": "msg_native_1", "sessionID": "ses_bound_A", "delivery": "queue"}}),
+    )
 }
 
 fn synthetic_endpoint(url: String) -> Result<Endpoint> {
@@ -429,35 +450,10 @@ impl Transport for DeadlineTransport {
         if self.remaining().is_zero() {
             return Err(NotStarted.into());
         }
-        match args {
-            [agent, get, pane] if agent == "agent" && get == "get" => {
-                let kind = if pane == "pW" { "opencode" } else { "codex" };
-                let session = if pane == "pW" {
-                    json!({"kind": "id", "value": "ses_bound_A", "source": "herdr:opencode", "agent": "opencode"})
-                } else {
-                    json!({"kind": "id", "value": "ses_dispatcher", "source": "herdr:codex", "agent": "codex"})
-                };
-                Ok(json!({
-                    "agent": {
-                        "agent": kind,
-                        "pane_id": pane,
-                        "terminal_id": format!("{pane}-terminal"),
-                        "workspace_id": "owned-workspace",
-                        "agent_session": session
-                    }
-                }))
-            }
-            [pane, process_info, flag, id]
-                if pane == "pane" && process_info == "process-info" && flag == "--pane" =>
-            {
-                let name = if id == "pW" { "opencode" } else { "codex" };
-                Ok(json!({
-                    "process_info": {
-                        "pane_id": id,
-                        "foreground_processes": [{"name": name, "pid": std::process::id()}]
-                    }
-                }))
-            }
+        let slices: Vec<&str> = args.iter().map(String::as_str).collect();
+        match slices.as_slice() {
+            ["agent", "get", pane] => Ok(fake_tui_agent(pane)),
+            ["pane", "process-info", "--pane", id] => Ok(fake_tui_processes(id)),
             _ => Err("OpenCode send must not invoke terminal prompt".into()),
         }
     }
@@ -475,6 +471,39 @@ impl Transport for DeadlineTransport {
         };
         crewmoor::opencode::binding::prompt(config, member, text, budget)
     }
+}
+
+fn fake_tui_agent(pane: &str) -> Value {
+    let (kind, session) = if pane == "pW" {
+        (
+            "opencode",
+            json!({"kind": "id", "value": "ses_bound_A", "source": "herdr:opencode", "agent": "opencode"}),
+        )
+    } else {
+        (
+            "codex",
+            json!({"kind": "id", "value": "ses_dispatcher", "source": "herdr:codex", "agent": "codex"}),
+        )
+    };
+    json!({
+        "agent": {
+            "agent": kind,
+            "pane_id": pane,
+            "terminal_id": format!("{pane}-terminal"),
+            "workspace_id": "owned-workspace",
+            "agent_session": session
+        }
+    })
+}
+
+fn fake_tui_processes(pane: &str) -> Value {
+    let name = if pane == "pW" { "opencode" } else { "codex" };
+    json!({
+        "process_info": {
+            "pane_id": pane,
+            "foreground_processes": [{"name": name, "pid": std::process::id()}]
+        }
+    })
 }
 
 fn register_member(
@@ -499,33 +528,42 @@ fn register_member(
     )
 }
 
-#[test]
-fn opencode_send_distinguishes_not_submitted_and_unconfirmed_on_deadline() -> Result<()> {
-    let root = tempfile::tempdir()?;
+struct SendFixture {
+    _root: tempfile::TempDir,
+    _listener: UnixListener,
+    server: VerifyServer,
+    binding: Binding,
+    msg: Message,
+}
+
+fn send_fixture() -> SendFixture {
+    let root = tempfile::tempdir().unwrap();
     let registry = root.path().join("registry");
-    let cwd = std::env::current_dir()?;
-    let current_exe = std::env::current_exe()?;
+    let cwd = std::env::current_dir().unwrap();
+    let current_exe = std::env::current_exe().unwrap();
     let dispatcher = register_member(
         &registry,
         &cwd,
         "dispatcher",
         AgentKind::Codex,
         "ses_dispatcher",
-    )?;
+    )
+    .unwrap();
     let worker = register_member(
         &registry,
         &cwd,
         "worker",
         AgentKind::OpenCode,
         "ses_bound_A",
-    )?;
-    let server = VerifyServer::start(Duration::ZERO, Duration::ZERO)?;
-    let mut endpoint = synthetic_endpoint(server.url())?;
+    )
+    .unwrap();
+    let server = VerifyServer::start(Duration::ZERO, Duration::ZERO).unwrap();
+    let mut endpoint = synthetic_endpoint(server.url()).unwrap();
     endpoint.instance = worker.instance.clone();
-    endpoint.save(&registry)?;
+    endpoint.save(&registry).unwrap();
 
     let socket = root.path().join("container.sock");
-    let _listener = UnixListener::bind(&socket)?;
+    let listener = UnixListener::bind(&socket).unwrap();
     let mut config = Config {
         team_config: None,
         worker_constraint: None,
@@ -534,15 +572,15 @@ fn opencode_send_distinguishes_not_submitted_and_unconfirmed_on_deadline() -> Re
         core_version: None,
         runtime_binary: "/unused/herdr".into(),
         socket,
-        feedback_registry: registry.clone(),
+        feedback_registry: registry,
         dispatcher: Peer {
-            instance: dispatcher.instance.clone(),
+            instance: dispatcher.instance,
             handle: "pD".into(),
             agent_executable: Some(current_exe.clone()),
             launch: None,
         },
         worker: Peer {
-            instance: worker.instance.clone(),
+            instance: worker.instance,
             handle: "pW".into(),
             agent_executable: Some(current_exe),
             launch: None,
@@ -554,7 +592,7 @@ fn opencode_send_distinguishes_not_submitted_and_unconfirmed_on_deadline() -> Re
         "dispatcher",
         "worker",
     );
-    let binding = Binding::bind(config, &DeadlineTransport::new(Duration::from_secs(5)))?;
+    let binding = Binding::bind(config, &DeadlineTransport::new(Duration::from_secs(5))).unwrap();
     let msg = Message {
         id: "msg-deadline-1".into(),
         from: "dispatcher".into(),
@@ -562,17 +600,29 @@ fn opencode_send_distinguishes_not_submitted_and_unconfirmed_on_deadline() -> Re
         reply_to: None,
         content: "hello".into(),
     };
+    SendFixture {
+        _root: root,
+        _listener: listener,
+        server,
+        binding,
+        msg,
+    }
+}
+
+#[test]
+fn opencode_send_distinguishes_not_submitted_and_unconfirmed_on_deadline() {
+    let fixture = send_fixture();
 
     // 1. Pre-submit Endpoint::verify combined timeout -> not-submitted, zero POSTs.
-    server.clear_requests();
+    fixture.server.clear_requests();
     {
-        let mut state = server.behavior.lock().unwrap();
+        let mut state = fixture.server.behavior.lock().unwrap();
         state.info_delay = Duration::from_millis(450);
         state.session_delay = Duration::from_millis(450);
     }
     let pre_err = message::send(
-        &binding,
-        &msg,
+        &fixture.binding,
+        &fixture.msg,
         &DeadlineTransport::new(Duration::from_millis(700)),
     )
     .unwrap_err();
@@ -581,39 +631,49 @@ fn opencode_send_distinguishes_not_submitted_and_unconfirmed_on_deadline() -> Re
         "pre-submit verify timeout must stay not-submitted: {pre_err}"
     );
     assert!(
-        !server.requests().iter().any(|r| r.starts_with("POST ")),
+        !fixture
+            .server
+            .requests()
+            .iter()
+            .any(|r| r.starts_with("POST ")),
         "pre-submit timeout must never POST prompt: {:?}",
-        server.requests()
+        fixture.server.requests()
     );
 
     // 2. Zero budget right before session_prompt -> NotStarted, not-submitted, zero POSTs.
-    server.clear_requests();
+    fixture.server.clear_requests();
     {
-        let mut state = server.behavior.lock().unwrap();
+        let mut state = fixture.server.behavior.lock().unwrap();
         state.info_delay = Duration::ZERO;
         state.session_delay = Duration::ZERO;
     }
     let zero_transport = DeadlineTransport::new(Duration::from_secs(5));
     zero_transport.expire_on_prompt.set(true);
-    let zero_err = message::send(&binding, &msg, &zero_transport).unwrap_err();
+    let zero_err = message::send(&fixture.binding, &fixture.msg, &zero_transport).unwrap_err();
     assert!(
         zero_err.is::<NotStarted>(),
         "expected NotStarted: {zero_err}"
     );
     assert!(!zero_err.to_string().starts_with(SUBMISSION_UNCONFIRMED));
-    assert!(!server.requests().iter().any(|r| r.starts_with("POST ")));
+    assert!(
+        !fixture
+            .server
+            .requests()
+            .iter()
+            .any(|r| r.starts_with("POST "))
+    );
 
     // 3. Post-submit Endpoint::verify combined timeout -> SUBMISSION_UNCONFIRMED, exactly 1 POST.
-    server.clear_requests();
+    fixture.server.clear_requests();
     {
-        let mut state = server.behavior.lock().unwrap();
+        let mut state = fixture.server.behavior.lock().unwrap();
         state.info_delay = Duration::ZERO;
         state.session_delay = Duration::ZERO;
         state.slow_after_prompt = Some(Duration::from_millis(450));
     }
     let post_err = message::send(
-        &binding,
-        &msg,
+        &fixture.binding,
+        &fixture.msg,
         &DeadlineTransport::new(Duration::from_millis(750)),
     )
     .unwrap_err();
@@ -626,11 +686,11 @@ fn opencode_send_distinguishes_not_submitted_and_unconfirmed_on_deadline() -> Re
         post_text.contains("do not automatically resend"),
         "post-submit error must forbid automatic resend: {post_text}"
     );
-    let post_count = server
+    let post_count = fixture
+        .server
         .requests()
         .iter()
         .filter(|r| r.as_str() == "POST /api/session/ses_bound_A/prompt")
         .count();
     assert_eq!(post_count, 1, "prompt must be submitted once without retry");
-    Ok(())
 }
