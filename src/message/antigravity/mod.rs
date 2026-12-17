@@ -170,7 +170,8 @@ fn hook_working(registry: &Path, instance: &str, session: &str) -> bool {
         && stopped.is_ok_and(|stop| stop.is_none_or(|stop| invocation.received_ms > stop))
 }
 
-/// Whether this Antigravity instance recorded a `PreInvocation` turn start newer than `stop_ms`.
+/// Whether this Antigravity instance recorded a `PreInvocation` turn start newer than `stop_ms`
+/// or belonging to a different conversation (foreign activity must never be treated as bound idle).
 pub(crate) fn has_active_invocation(
     registry: &Path,
     instance: &str,
@@ -182,7 +183,7 @@ pub(crate) fn has_active_invocation(
         return Ok(false);
     };
     let invocation: Invocation = serde_json::from_slice(&bytes)?;
-    Ok(invocation.conversation_id == session && invocation.received_ms > stop_ms)
+    Ok(invocation.received_ms > stop_ms || invocation.conversation_id != session)
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {

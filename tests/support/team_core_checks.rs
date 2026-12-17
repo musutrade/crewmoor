@@ -653,32 +653,81 @@ struct CoreCompactProxy<'a> {
     inner: &'a Core<'a>,
     status_state: Option<&'static str>,
     fail_send: bool,
+    reject_if_mismatch: bool,
+    halt_on_get: Option<(usize, PathBuf, String, PathBuf)>,
+    gets: std::cell::Cell<usize>,
     sends: std::cell::Cell<usize>,
+    recorded_sends: RefCell<Vec<Vec<String>>>,
 }
 impl Transport for CoreCompactProxy<'_> {
     fn call(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
         match args.first().map(String::as_str) {
             Some("get") => self.get_with_status(config, args),
-            Some("send") if self.fail_send => {
-                self.sends.set(self.sends.get() + 1);
-                Err("synthetic core send lost".into())
-            }
+            Some("send") => self.handle_send(config, args),
             _ => self.inner.call(config, args),
         }
     }
 }
-impl CoreCompactProxy<'_> {
+impl<'a> CoreCompactProxy<'a> {
+    fn new(inner: &'a Core<'a>) -> Self {
+        Self {
+            inner,
+            status_state: None,
+            fail_send: false,
+            reject_if_mismatch: false,
+            halt_on_get: None,
+            gets: std::cell::Cell::new(0),
+            sends: std::cell::Cell::new(0),
+            recorded_sends: RefCell::new(Vec::new()),
+        }
+    }
     fn get_with_status(
         &self,
         config: &message::Config,
         args: &[String],
     ) -> crewmoor::Result<Value> {
+        let index = self.gets.get() + 1;
+        self.gets.set(index);
+        self.maybe_inject_halt(index);
         let mut value = self.inner.call(config, args)?;
         if let Some(state) = self.status_state {
             value["reported"] = json!(true);
             value["status"] = json!({"state": state});
         }
         Ok(value)
+    }
+    fn handle_send(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+        self.sends.set(self.sends.get() + 1);
+        self.recorded_sends.borrow_mut().push(args.to_vec());
+        if self.fail_send {
+            return Err("synthetic core send lost".into());
+        }
+        if self.reject_if_mismatch {
+            return Err(
+                "native condition_not_met: terminal state is working, expected idle".into(),
+            );
+        }
+        self.inner.call(config, args)
+    }
+    fn maybe_inject_halt(&self, index: usize) {
+        let Some((target, registry, instance, cwd)) = &self.halt_on_get else {
+            return;
+        };
+        if index != *target {
+            return;
+        }
+        let switched = json!({
+            "session_id": format!("switched-{index}"),
+            "cwd": cwd,
+            "hook_event_name": "SessionStart",
+            "source": "clear"
+        });
+        let _ = feedback::ingest(
+            registry,
+            instance,
+            &AgentKind::Codex,
+            &serde_json::to_vec(&switched).unwrap(),
+        );
     }
 }
 
@@ -714,12 +763,8 @@ fn core_team_compact_accepts_idle_role_and_rejects_busy_or_unconfirmed() {
     assert_eq!(core.sends.borrow()[0][2], "/compact");
 
     // Native core status showing `working` rejects even after an earlier Stop.
-    let busy = CoreCompactProxy {
-        inner: &core,
-        status_state: Some("working"),
-        fail_send: false,
-        sends: std::cell::Cell::new(0),
-    };
+    let mut busy = CoreCompactProxy::new(&core);
+    busy.status_state = Some("working");
     let err = team::compact(&setup.team_dir(), "worker", &busy)
         .unwrap_err()
         .to_string();
@@ -727,16 +772,122 @@ fn core_team_compact_accepts_idle_role_and_rejects_busy_or_unconfirmed() {
     assert_eq!(core.sends.borrow().len(), 1);
 
     // Core send failure reports SUBMISSION_UNCONFIRMED and never resends.
-    let fail = CoreCompactProxy {
-        inner: &core,
-        status_state: None,
-        fail_send: true,
-        sends: std::cell::Cell::new(0),
-    };
+    let mut fail = CoreCompactProxy::new(&core);
+    fail.fail_send = true;
     let err = team::compact(&setup.team_dir(), "worker", &fail)
         .unwrap_err()
         .to_string();
     assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
     assert!(err.contains("do not automatically resend"), "{err}");
     assert_eq!(fail.sends.get(), 1);
+}
+
+#[test]
+fn core_team_compact_rechecks_session_after_first_and_final_container_get() {
+    // Window 1: session switches during the first terminal.get -> zero sends.
+    let setup1 = Setup::new();
+    setup1.start().unwrap();
+    setup1.session_start("lead", AgentKind::Claude, "lead-session");
+    setup1.session_start("worker", AgentKind::Codex, "worker-session");
+    let stop1 = json!({"session_id":"worker-session","cwd":setup1.base(),"hook_event_name":"Stop"});
+    feedback::ingest(
+        &setup1.base().join("registry"),
+        &setup1.instance("worker"),
+        &AgentKind::Codex,
+        &serde_json::to_vec(&stop1).unwrap(),
+    )
+    .unwrap();
+    let core1 = Core::new(&setup1);
+    let mut proxy1 = CoreCompactProxy::new(&core1);
+    proxy1.halt_on_get = Some((
+        1,
+        setup1.base().join("registry"),
+        setup1.instance("worker"),
+        setup1.base(),
+    ));
+    let err = team::compact(&setup1.team_dir(), "worker", &proxy1)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("changed native session"), "{err}");
+    assert_eq!(proxy1.sends.get(), 0);
+    assert!(core1.sends.borrow().is_empty());
+
+    // Window 2: session switches during the final recheck terminal.get -> one send, unconfirmed.
+    let setup2 = Setup::new();
+    setup2.start().unwrap();
+    setup2.session_start("lead", AgentKind::Claude, "lead-session");
+    setup2.session_start("worker", AgentKind::Codex, "worker-session");
+    let stop2 = json!({"session_id":"worker-session","cwd":setup2.base(),"hook_event_name":"Stop"});
+    feedback::ingest(
+        &setup2.base().join("registry"),
+        &setup2.instance("worker"),
+        &AgentKind::Codex,
+        &serde_json::to_vec(&stop2).unwrap(),
+    )
+    .unwrap();
+    let core2 = Core::new(&setup2);
+    let mut proxy2 = CoreCompactProxy::new(&core2);
+    proxy2.halt_on_get = Some((
+        2,
+        setup2.base().join("registry"),
+        setup2.instance("worker"),
+        setup2.base(),
+    ));
+    let err = team::compact(&setup2.team_dir(), "worker", &proxy2)
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+    assert!(err.contains("do not automatically resend"), "{err}");
+    assert_eq!(proxy2.sends.get(), 1);
+    assert_eq!(core2.sends.borrow().len(), 1);
+}
+
+#[test]
+fn core_team_compact_uses_if_idle_when_core_reports_idle_and_never_resends_on_mismatch() {
+    let setup = Setup::new();
+    setup.start().unwrap();
+    setup.session_start("lead", AgentKind::Claude, "lead-session");
+    setup.session_start("worker", AgentKind::Codex, "worker-session");
+    let stop = json!({"session_id":"worker-session","cwd":setup.base(),"hook_event_name":"Stop"});
+    feedback::ingest(
+        &setup.base().join("registry"),
+        &setup.instance("worker"),
+        &AgentKind::Codex,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap();
+    let core = Core::new(&setup);
+
+    // Core reporting `idle` passes `--if idle` to terminal.send.
+    let mut idle_proxy = CoreCompactProxy::new(&core);
+    idle_proxy.status_state = Some("idle");
+    let res = team::compact(&setup.team_dir(), "worker", &idle_proxy).unwrap();
+    assert_eq!(res["transport"], "accepted");
+    let idle_args = idle_proxy.recorded_sends.borrow();
+    assert_eq!(idle_args.len(), 1);
+    assert_eq!(idle_args[0][2], "/compact");
+    assert_eq!(idle_args[0][3], "--if");
+    assert_eq!(idle_args[0][4], "idle");
+
+    // If Core rejects `--if idle` because state changed to working, never resend.
+    let mut mismatch_proxy = CoreCompactProxy::new(&core);
+    mismatch_proxy.status_state = Some("idle");
+    mismatch_proxy.reject_if_mismatch = true;
+    let err = team::compact(&setup.team_dir(), "worker", &mismatch_proxy)
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+    assert!(err.contains("condition_not_met"), "{err}");
+    assert!(err.contains("do not automatically resend"), "{err}");
+    assert_eq!(mismatch_proxy.sends.get(), 1);
+
+    // Core reporting `done` (e.g. live agy 1.5.32 after turn) keeps unconditional send.
+    let mut done_proxy = CoreCompactProxy::new(&core);
+    done_proxy.status_state = Some("done");
+    let done_res = team::compact(&setup.team_dir(), "worker", &done_proxy).unwrap();
+    assert_eq!(done_res["transport"], "accepted");
+    let done_args = done_proxy.recorded_sends.borrow();
+    assert_eq!(done_args.len(), 1);
+    assert_eq!(done_args[0].len(), 3);
+    assert_eq!(done_args[0][2], "/compact");
 }

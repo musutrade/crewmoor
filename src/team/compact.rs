@@ -1,5 +1,5 @@
 //! Controlled `/compact` submission for an idle team role through official container APIs.
-use super::{Team, bind, context, launch_root, load};
+use super::{Role, Team, bind, context, launch_root, load};
 use crate::{
     Result,
     config::{AgentKind, Runtime},
@@ -17,6 +17,7 @@ use std::{fs, os::unix::fs::MetadataExt, path::Path};
 const COMPACT_COMMAND: &str = "/compact";
 
 struct Target {
+    record: Record,
     config: Config,
     socket_device: u64,
     socket_inode: u64,
@@ -43,8 +44,11 @@ fn prepare_target(
 ) -> Result<Target> {
     let spec = team.role(role)?;
     require_supported(&spec.agent)?;
-    let target = capture_target(team, dir, role, &spec.agent, transport)?;
-    verify_launched_live(dir, role, &target.member)?;
+    let record = load_live_record(dir, role)?;
+    let context = context(dir, role)?;
+    verify_role_consistency(team, spec, &record, &context)?;
+    let target = capture_target(team, dir, role, record, context, transport)?;
+    bind::launched(dir, &target.member)?;
     Ok(target)
 }
 
@@ -58,47 +62,130 @@ fn require_supported(agent: &AgentKind) -> Result<()> {
     }
 }
 
+fn load_live_record(dir: &Path, role: &str) -> Result<Record> {
+    let record = Record::load(&launch_root(dir, role))?;
+    if record.phase.is_stopped() {
+        return Err("role is already stopped; refusing /compact".into());
+    }
+    record.guard()?;
+    Ok(record)
+}
+
+fn verify_role_consistency(
+    team: &Team,
+    spec: &Role,
+    record: &Record,
+    context: &feedback::Context,
+) -> Result<()> {
+    verify_record_matches(team, spec, record, context)?;
+    verify_registered_context(team, spec, context)
+}
+
+fn verify_record_matches(
+    team: &Team,
+    spec: &Role,
+    record: &Record,
+    context: &feedback::Context,
+) -> Result<()> {
+    let actual = (
+        record.config.team.as_str(),
+        record.config.role.as_str(),
+        &record.config.runtime,
+        &record.config.agent,
+        record.config.feedback_instance.as_deref(),
+        record.config.feedback_registry.as_deref(),
+    );
+    let expected = (
+        team.team.as_str(),
+        spec.role.as_str(),
+        &team.runtime,
+        &spec.agent,
+        Some(context.instance.as_str()),
+        Some(team.feedback_registry.as_path()),
+    );
+    if actual != expected {
+        return Err(
+            "launch record disagrees with team configuration or role context; refusing /compact"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn verify_registered_context(team: &Team, spec: &Role, context: &feedback::Context) -> Result<()> {
+    let registered = feedback::model::load(&team.feedback_registry, &context.instance)?;
+    let actual = (
+        &registered,
+        context.registration.team.as_str(),
+        context.registration.role.as_str(),
+        &context.registration.agent,
+    );
+    let expected = (context, team.team.as_str(), spec.role.as_str(), &spec.agent);
+    if actual != expected {
+        return Err(
+            "role context disagrees with feedback registration or team configuration; refusing /compact"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn capture_target(
     team: &Team,
     dir: &Path,
     role: &str,
-    agent: &AgentKind,
+    record: Record,
+    context: feedback::Context,
     transport: &impl Transport,
 ) -> Result<Target> {
     let peer = bind::peer(dir, role)?;
-    let (config, socket_device, socket_inode) = build_config(team, dir, &peer)?;
-    let (member, session, snapshot) = resolve_member(team, dir, role, &config, &peer, transport)?;
+    let (config, socket_device, socket_inode) = build_config(team, dir, &record, &peer)?;
+    let agent = record.config.agent.clone();
+    let (member, session, snapshot) = resolve_member(team, context, &config, &peer, transport)?;
+    record.guard()?;
     socket_guard(&config.socket, socket_device, socket_inode)?;
     Ok(Target {
+        record,
         config,
         socket_device,
         socket_inode,
         member,
         session,
-        agent: agent.clone(),
+        agent,
         snapshot,
     })
 }
 
 fn resolve_member(
     team: &Team,
-    dir: &Path,
-    role: &str,
+    context: feedback::Context,
     config: &Config,
     peer: &Peer,
     transport: &impl Transport,
 ) -> Result<(Member, String, Value)> {
     core::instance(config, transport)?;
-    let (context, session) = capture_session(team, dir, role)?;
+    let session = capture_session(team, &context)?;
     let snapshot = binding::get(config, &peer.handle, transport)?;
     let member = capture_member(config, context, &session, peer, &snapshot, transport)?;
+    verify_session_still_unchanged(&config.feedback_registry, &member.context, &session)?;
     Ok((member, session, snapshot))
 }
 
-fn build_config(team: &Team, dir: &Path, peer: &Peer) -> Result<(Config, u64, u64)> {
+fn build_config(
+    team: &Team,
+    dir: &Path,
+    record: &Record,
+    peer: &Peer,
+) -> Result<(Config, u64, u64)> {
     let (socket, core_id, core_version) = bind::endpoint(team)?;
     let socket = socket.canonicalize()?;
+    if socket != record.socket().canonicalize()? {
+        return Err("team endpoint socket differs from launched record; refusing /compact".into());
+    }
     let metadata = fs::metadata(&socket)?;
+    if Some(metadata.ino()) != record.socket_inode {
+        return Err("container socket instance changed; refusing /compact".into());
+    }
     let config = Config {
         runtime: team.runtime.clone(),
         core_id,
@@ -114,12 +201,24 @@ fn build_config(team: &Team, dir: &Path, peer: &Peer) -> Result<(Config, u64, u6
     Ok((config, metadata.dev(), metadata.ino()))
 }
 
-fn capture_session(team: &Team, dir: &Path, role: &str) -> Result<(feedback::Context, String)> {
-    let context = context(dir, role)?;
-    let session = feedback::registered_session(&team.feedback_registry, &context)?
+fn capture_session(team: &Team, context: &feedback::Context) -> Result<String> {
+    let session = feedback::registered_session(&team.feedback_registry, context)?
         .ok_or("native session not registered yet; role state is unknown, refusing /compact")?;
-    feedback::require_unchanged(&team.feedback_registry, &context)?;
-    Ok((context, session))
+    feedback::require_unchanged(&team.feedback_registry, context)?;
+    Ok(session)
+}
+
+fn verify_session_still_unchanged(
+    registry: &Path,
+    context: &feedback::Context,
+    expected: &str,
+) -> Result<()> {
+    feedback::require_unchanged(registry, context)?;
+    let actual = feedback::registered_session(registry, context)?;
+    if actual.as_deref() != Some(expected) {
+        return Err("native session changed during /compact check; refusing /compact".into());
+    }
+    Ok(())
 }
 
 fn capture_member(
@@ -146,14 +245,6 @@ fn capture_member(
     )
 }
 
-fn verify_launched_live(dir: &Path, role: &str, member: &Member) -> Result<()> {
-    let record = Record::load(&launch_root(dir, role))?;
-    if record.phase.is_stopped() {
-        return Err("role is already stopped; refusing /compact".into());
-    }
-    bind::launched(dir, member)
-}
-
 fn require_native_idle(team: &Team, target: &Target) -> Result<()> {
     require_container_not_busy(&target.config.runtime, &target.snapshot)?;
     let event = feedback::journal::latest_native_event(
@@ -170,7 +261,16 @@ fn require_native_idle(team: &Team, target: &Target) -> Result<()> {
 }
 
 fn require_container_not_busy(runtime: &Runtime, snapshot: &Value) -> Result<()> {
-    let busy = match runtime {
+    if is_container_busy(runtime, snapshot) {
+        return Err(
+            "native container status reports agent is busy or blocked; refusing /compact".into(),
+        );
+    }
+    Ok(())
+}
+
+fn is_container_busy(runtime: &Runtime, snapshot: &Value) -> bool {
+    match runtime {
         Runtime::Core => {
             snapshot["reported"] == true
                 && matches!(
@@ -185,13 +285,7 @@ fn require_container_not_busy(runtime: &Runtime, snapshot: &Value) -> Result<()>
                     Some("working" | "blocked")
                 )
         }
-    };
-    if busy {
-        return Err(
-            "native container status reports agent is busy or blocked; refusing /compact".into(),
-        );
     }
-    Ok(())
 }
 
 fn require_stop_event(agent: &AgentKind, event: &Event) -> Result<()> {
@@ -202,8 +296,24 @@ fn require_stop_event(agent: &AgentKind, event: &Event) -> Result<()> {
         )
         .into());
     }
-    if *agent == AgentKind::Antigravity {
-        return require_antigravity_stop_idle(event);
+    match agent {
+        AgentKind::Antigravity => require_antigravity_stop_idle(event),
+        AgentKind::Claude => require_claude_stop_idle(event),
+        _ => Ok(()),
+    }
+}
+
+fn require_claude_stop_idle(event: &Event) -> Result<()> {
+    let count = event
+        .native
+        .get("background_tasks_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if count > 0 {
+        return Err(format!(
+            "claude native Stop reports {count} running background task(s); refusing /compact"
+        )
+        .into());
     }
     Ok(())
 }
@@ -222,6 +332,9 @@ fn require_antigravity_stop_idle(event: &Event) -> Result<()> {
 
 fn require_antigravity_idle(team: &Team, target: &Target, stop_ms: u64) -> Result<()> {
     let instance = &target.member.context.instance;
+    if antigravity::has_pending_tickets(&team.feedback_registry, instance)? {
+        return Err("antigravity role has unclaimed pending ticket(s); refusing /compact".into());
+    }
     if antigravity::has_active_invocation(
         &team.feedback_registry,
         instance,
@@ -229,28 +342,41 @@ fn require_antigravity_idle(team: &Team, target: &Target, stop_ms: u64) -> Resul
         stop_ms,
     )? {
         return Err(
-            "antigravity role is working (PreInvocation newer than latest Stop); refusing /compact"
+            "antigravity role is not idle (PreInvocation newer than latest Stop or different conversation); refusing /compact"
                 .into(),
         );
-    }
-    if antigravity::has_pending_tickets(&team.feedback_registry, instance)? {
-        return Err("antigravity role has unclaimed pending ticket(s); refusing /compact".into());
     }
     Ok(())
 }
 
 fn submit_compact(target: &Target, transport: &impl Transport) -> Result<Option<u64>> {
-    socket_guard(
-        &target.config.socket,
-        target.socket_device,
-        target.socket_inode,
+    guard_ownership(target)?;
+    verify_session_still_unchanged(
+        &target.config.feedback_registry,
+        &target.member.context,
+        &target.session,
     )?;
-    let args = match target.config.runtime {
-        Runtime::Tui => strings(&["agent", "prompt", &target.member.handle, COMPACT_COMMAND]),
-        Runtime::Core => strings(&["send", &target.member.handle, COMPACT_COMMAND]),
-    };
+    let args = compact_args(
+        &target.config.runtime,
+        &target.member.handle,
+        &target.snapshot,
+    );
     let result = transport.call(&target.config, &args);
     confirm_submission(target, result, transport)
+}
+
+fn core_reports_idle(snapshot: &Value) -> bool {
+    snapshot["reported"] == true && snapshot["status"]["state"].as_str() == Some("idle")
+}
+
+fn compact_args(runtime: &Runtime, handle: &str, snapshot: &Value) -> Vec<String> {
+    match runtime {
+        Runtime::Tui => strings(&["agent", "prompt", handle, COMPACT_COMMAND]),
+        Runtime::Core if core_reports_idle(snapshot) => {
+            strings(&["send", handle, COMPACT_COMMAND, "--if", "idle"])
+        }
+        Runtime::Core => strings(&["send", handle, COMPACT_COMMAND]),
+    }
 }
 
 fn confirm_submission(
@@ -297,15 +423,21 @@ fn verify_acceptance(target: &Target, value: &Value) -> Result<Option<u64>> {
 }
 
 fn recheck_target(target: &Target, transport: &impl Transport) -> Result<()> {
-    socket_guard(
-        &target.config.socket,
-        target.socket_device,
-        target.socket_inode,
-    )?;
+    guard_ownership(target)?;
     core::instance(&target.config, transport)?;
-    feedback::require_unchanged(&target.config.feedback_registry, &target.member.context)?;
+    verify_session_still_unchanged(
+        &target.config.feedback_registry,
+        &target.member.context,
+        &target.session,
+    )?;
     let snapshot = binding::get(&target.config, &target.member.handle, transport)?;
-    verify_member_snapshot(&target.config, &target.member, &snapshot, transport)
+    verify_member_snapshot(&target.config, &target.member, &snapshot, transport)?;
+    verify_session_still_unchanged(
+        &target.config.feedback_registry,
+        &target.member.context,
+        &target.session,
+    )?;
+    guard_ownership(target)
 }
 
 fn verify_member_snapshot(
@@ -336,6 +468,15 @@ fn tui_location_matches(member: &Member, value: &Value) -> bool {
     value["pane_id"].as_str() == Some(member.handle.as_str())
         && value["terminal_id"].as_str() == member.terminal_id.as_deref()
         && value["workspace_id"].as_str() == member.workspace_id.as_deref()
+}
+
+fn guard_ownership(target: &Target) -> Result<()> {
+    target.record.guard()?;
+    socket_guard(
+        &target.config.socket,
+        target.socket_device,
+        target.socket_inode,
+    )
 }
 
 fn socket_guard(socket: &Path, device: u64, inode: u64) -> Result<()> {
