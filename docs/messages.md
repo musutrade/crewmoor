@@ -329,15 +329,16 @@ Missing facts mean unknown, which revokes.
 
 If the Hook confirms injection during revocation, the injection wins and the
 result is `hook-injected`; if it claimed the ticket without confirmed write+flush,
-the result is `message submission unconfirmed`. A Hook forward accepts
-`ticket-queued` like any other delivery. `team stop` withdraws the role's
-unclaimed tickets through `antigravity::revoke_instance`, which distinguishes
-other instances' tickets, concurrently claimed/revoked tickets (`NotFound`), and
-actual I/O/parse/delete failures; when revocation is incomplete `team stop`
-reports the failure while still stopping the role's owned container resource and
-remaining roles. Settled ticket files are removed opportunistically after one
-day. Actual processing and task completion still come from an authored reply or
-report. Role context compaction (`crewmoor team compact TEAM_DIR ROLE`, see
+the result is `message submission unconfirmed`. A Hook forward (`SessionEnd` or
+`session-rejected` halt) accepts `ticket-queued` like any other delivery.
+`team stop` withdraws the role's unclaimed tickets through
+`antigravity::revoke_instance`, which distinguishes other instances' tickets,
+concurrently claimed/revoked tickets (`NotFound`), and actual I/O/parse/delete
+failures; when revocation is incomplete `team stop` reports the failure while
+still stopping the role's owned container resource and remaining roles. Settled
+ticket files are removed opportunistically after one day. Actual processing and
+task completion still come from an authored reply or report. Role context
+compaction (`crewmoor team compact TEAM_DIR ROLE`, see
 [team launch](team-launch.md#role-context-compaction-team-compact)) refuses to
 run while any unclaimed `.pending` ticket exists for that instance, leaves the
 fixed `binding.json` and `conversationId` intact, and never treats `accepted` as
@@ -552,14 +553,18 @@ switched conversations inside that process. A new Claude test can use its
 native `--session-id` and actual Issue #4 SessionStart to establish that
 association without inventing fields, hooks or semantic state.
 
-`terminal.send` receives the rendered message text (or the one-shot `CM-` ticket
-for Antigravity) as `text`, with `force: false` and `wait: false`. `if` and
+For ordinary Codex/Claude terminal messages, `terminal.send` receives the
+rendered message text as `text`, with `force: false` and `wait: false`. `if` and
 `caller` are omitted: no lifecycle gate is added and native blocked-dialog
-protection is retained. Unlike the
-CLI, this direct call does not derive a caller from HC_TERMINAL_ID or a parent;
-there is no send/turn wait to associate. `SendResult.turn` is preserved as
-`native_turn` in the receipt. The optional `status`, `started` and `wait` fields
-are not used to infer receipt, readiness or business completion. After any
+protection is retained. Unlike the CLI, this direct call does not derive a caller
+from `HC_TERMINAL_ID` or a parent; there is no send/turn wait to associate.
+`SendResult.turn` is preserved as `native_turn` in the receipt. For Antigravity
+CLI, see [Antigravity CLI](#antigravity-cli): `terminal.send` carries only the
+one-shot `CM-` ticket (passing `if: "idle"` or `if: "working"` when native OSC
+7501 reports those states, and omitting `if` for `done`), validates the returned
+turn without exposing `native_turn` in `Receipt`, and reports delivery as
+`hook-injected` or `ticket-queued`. The optional `status`, `started` and `wait`
+fields are not used to infer receipt, readiness or business completion. After any
 post-submit error (including malformed response, timeout, EOF or identity
 change), delivery remains unconfirmed and no resend occurs. Core errors retain
 their native kind and message for diagnosis.

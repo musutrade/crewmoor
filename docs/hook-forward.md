@@ -24,9 +24,10 @@ are forwarded; the dispatcher's own events are never forwarded.
 
 The registered instance marker, Agent kind and established native session associate
 each Hook. The launch cwd corroborates only the first unknown-session main
-SessionStart. Later same-session Stop events from a parent or child cwd are
-recorded and forwarded normally. Foreign native sessions still write and forward
-session-rejected halt facts; other refused inputs leave sanitized hook-rejected
+SessionStart. Later same-session `SessionEnd` events from a parent or child cwd are
+recorded and forwarded normally (same-session `Stop` events stay local). Foreign
+native sessions on `Stop` or other Hook events still write and forward
+`session-rejected` halt facts; other refused inputs leave sanitized `hook-rejected`
 facts in `feedback show` and never forward an old record.
 
 **Record-first, forward-after.** The callback forwards exactly the record that its own
@@ -39,7 +40,7 @@ as a Hook halt.
 does not retry, writes one line to stderr, and appends one journal record:
 
 ```json
-{"source":"native-hook-unconfirmed","event":"Stop","native_session_id":"<record session>",
+{"source":"native-hook-unconfirmed","event":"SessionEnd","native_session_id":"<record session>",
  "native":{"forwarded_source":"native-hook","forwarded_received_ms":1793585462096,
            "halt":false,"error":"submission-unconfirmed"}}
 ```
