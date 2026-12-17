@@ -53,12 +53,7 @@ pub fn handler(agent: &AgentKind, registry: &Path, binary: &Path) -> Value {
         agent.name(),
         crate::fs_util::quote_path(registry)
     );
-    let timeout = if *agent == AgentKind::Antigravity {
-        2
-    } else {
-        FORWARD_TIMEOUT_SECS
-    };
-    let mut entry = json!({"type":"command","command":command,"timeout":timeout});
+    let mut entry = json!({"type":"command","command":command,"timeout":FORWARD_TIMEOUT_SECS});
     if *agent != AgentKind::Antigravity {
         entry["statusMessage"] = json!(LABEL);
     }
@@ -147,10 +142,8 @@ fn antigravity_block(entry: &Value) -> Result<Value> {
         .ok_or("missing Antigravity hook command")?;
     let mut stop = entry.clone();
     stop["command"] = json!(format!("{command} --stop"));
-    stop["timeout"] = json!(FORWARD_TIMEOUT_SECS);
     let mut delivery = entry.clone();
     delivery["command"] = json!(format!("{command} --deliver"));
-    delivery["timeout"] = json!(6);
     Ok(json!({"SessionStart":[entry], "Stop":[stop], "PreInvocation":[delivery]}))
 }
 fn owns_antigravity_block(block: &Value) -> bool {
@@ -358,25 +351,60 @@ fn verify_proposal(plan: &Plan, before: &[u8], after: &[u8]) -> Result<()> {
     let actual: Value = serde_json::from_slice(after)?;
     verify_hook_document(plan, expected, actual)
 }
-fn verify_hook_document(plan: &Plan, mut expected: Value, actual: Value) -> Result<()> {
-    if plan.agent == AgentKind::Antigravity
-        && plan.action == "install"
-        && actual[ANTIGRAVITY_BLOCK].get("PreInvocation").is_none()
-    {
-        prior_antigravity_install(&mut expected)?;
+fn verify_hook_document(plan: &Plan, expected: Value, actual: Value) -> Result<()> {
+    if actual == expected || matches_prior_antigravity(plan, &expected, &actual) {
+        return Ok(());
     }
-    if actual != expected {
-        return Err("proposal differs from owned-handler edit; no write".into());
-    }
-    Ok(())
+    Err("proposal differs from owned-handler edit; no write".into())
 }
-fn prior_antigravity_install(expected: &mut Value) -> Result<()> {
-    let block = expected[ANTIGRAVITY_BLOCK]
-        .as_object_mut()
-        .ok_or("missing Antigravity hook block")?;
-    block.remove("PreInvocation");
-    block["Stop"][0]["timeout"] = json!(2);
-    Ok(())
+fn matches_prior_antigravity(plan: &Plan, expected: &Value, actual: &Value) -> bool {
+    if plan.agent != AgentKind::Antigravity || plan.action != "install" {
+        return false;
+    }
+    prior_antigravity_variants(expected)
+        .into_iter()
+        .any(|variant| variant == *actual)
+}
+fn prior_antigravity_variants(expected: &Value) -> Vec<Value> {
+    let mut variants = Vec::new();
+    for (session_timeout, stop_timeout, pre_timeout) in [
+        (FORWARD_TIMEOUT_SECS, 2, None),
+        (2, 2, None),
+        (2, FORWARD_TIMEOUT_SECS, Some(6)),
+    ] {
+        if let Some(variant) =
+            antigravity_variant(expected, session_timeout, stop_timeout, pre_timeout)
+        {
+            variants.push(variant);
+        }
+    }
+    variants
+}
+fn antigravity_variant(
+    expected: &Value,
+    session_timeout: u64,
+    stop_timeout: u64,
+    pre_timeout: Option<u64>,
+) -> Option<Value> {
+    let mut candidate = expected.clone();
+    let block = candidate[ANTIGRAVITY_BLOCK].as_object_mut()?;
+    set_timeout(block, "SessionStart", session_timeout)?;
+    set_timeout(block, "Stop", stop_timeout)?;
+    match pre_timeout {
+        Some(timeout) => set_timeout(block, "PreInvocation", timeout)?,
+        None => {
+            block.remove("PreInvocation");
+        }
+    }
+    Some(candidate)
+}
+fn set_timeout(
+    block: &mut serde_json::Map<String, Value>,
+    event: &str,
+    timeout: u64,
+) -> Option<()> {
+    block.get_mut(event)?[0]["timeout"] = json!(timeout);
+    Some(())
 }
 fn replace(plan: &Plan, desired: Option<&[u8]>) -> Result<()> {
     let Some(bytes) = desired else {

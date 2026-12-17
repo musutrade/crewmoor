@@ -1,12 +1,17 @@
 use super::{
     INPUT_LIMIT, clear_terminated_batch, note_terminated_batch, now_ms, same_terminated_batch,
     ticket::{
-        CLAIMED, PENDING, PROMPT_PREFIX, Pending, REFUSED, TICKET_DIRECTORY, TOKEN_LENGTH, Ticket,
-        private,
+        CLAIMED, FAILED, INJECTED, PENDING, PROMPT_PREFIX, Pending, REFUSED, TICKET_DIRECTORY,
+        TOKEN_LENGTH, Ticket, private,
     },
     turn_starts,
 };
-use crate::{Result, config::AgentKind, feedback};
+use crate::{
+    Result,
+    config::AgentKind,
+    feedback,
+    message::{Bounded, Transport},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -52,7 +57,8 @@ pub(crate) fn hook(registry: &Path) -> Result<()> {
     let Some(input) = invocation(&bytes) else {
         return reply(&mut output, &json!({}));
     };
-    handle_hook(registry, &context, input, &mut output)
+    let transport = Bounded::new(feedback::forward_budget());
+    handle_hook(registry, &context, input, &mut output, &transport)
 }
 
 fn handle_hook(
@@ -60,35 +66,83 @@ fn handle_hook(
     context: &feedback::Context,
     input: PreInvocation,
     output: &mut impl Write,
+    transport: &impl Transport,
 ) -> Result<()> {
     let Some(tokens) = input.last_user_input.as_deref().and_then(ticket_batch) else {
-        observe_root_invocation(registry, context, &input);
+        observe_ordinary(registry, context, &input, transport);
         return reply(output, &json!({}));
     };
     // A pure ticket batch never reaches the model as text.
-    let tickets = open_batch(registry, &tokens);
-    let refused = tickets
+    handle_ticket_batch(registry, context, &input, &tokens, output, transport)
+}
+
+fn handle_ticket_batch(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    tokens: &[String],
+    output: &mut impl Write,
+    transport: &impl Transport,
+) -> Result<()> {
+    let tickets = open_batch(registry, tokens);
+    if tickets.is_empty() {
+        return handle_unavailable(registry, context, input, tokens, output, transport);
+    }
+    observe_root_session(registry, context, input, transport);
+    if batch_refused(registry, context, input, &tickets) {
+        return refuse_batch(registry, context, input, tokens, &tickets, output);
+    }
+    claim_and_inject(registry, context, input, tokens, tickets, output)
+}
+
+fn batch_refused(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    tickets: &[(Ticket, Pending)],
+) -> bool {
+    tickets
         .iter()
         .any(|(_, pending)| !pending.matches(&context.instance, &input.conversation_id))
-        || feedback::require_unchanged(registry, context).is_err();
-    if refused {
-        settle_all(&tickets, REFUSED);
-        return reject(
-            output,
-            "CrewMoor task refused because the Antigravity conversation changed.",
-        );
-    }
+        || feedback::require_unchanged(registry, context).is_err()
+}
+
+fn refuse_batch(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    tokens: &[String],
+    tickets: &[(Ticket, Pending)],
+    output: &mut impl Write,
+) -> Result<()> {
+    settle_all(tickets, REFUSED);
+    remember_terminated(registry, context, input, tokens);
+    reject(
+        output,
+        "CrewMoor task refused because the Antigravity conversation changed.",
+    )
+}
+
+fn claim_and_inject(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    tokens: &[String],
+    tickets: Vec<(Ticket, Pending)>,
+    output: &mut impl Write,
+) -> Result<()> {
     let claimed: Vec<_> = tickets
         .into_iter()
         .filter(|(ticket, _)| ticket.finish(CLAIMED))
         .collect();
     if claimed.is_empty() {
-        return handle_unavailable(registry, context, &input, &tokens, output);
+        remember_terminated(registry, context, input, tokens);
+        return reject(
+            output,
+            "CrewMoor task unavailable. The delivery can no longer be claimed.",
+        );
     }
-    // A terminated invocation runs no turn, so only an injection is a turn start.
-    clear_terminated_batch(registry, &context.instance);
-    turn_starts(registry, context, &input.conversation_id);
-    inject(output, &claimed)
+    inject(registry, context, &input.conversation_id, output, &claimed)
 }
 
 fn handle_unavailable(
@@ -97,18 +151,33 @@ fn handle_unavailable(
     input: &PreInvocation,
     tokens: &[String],
     output: &mut impl Write,
+    transport: &impl Transport,
 ) -> Result<()> {
     if allow_stale_batch(registry, context, input, tokens) {
-        turn_starts(registry, context, &input.conversation_id);
-        return reply(output, &json!({}));
+        return pass_stale_batch(registry, context, input, output, transport);
     }
-    if !input.is_subagent() {
-        note_terminated_batch(registry, &context.instance, &input.conversation_id, tokens);
-    }
+    observe_root_session(registry, context, input, transport);
+    remember_terminated(registry, context, input, tokens);
     reject(
         output,
         "CrewMoor task unavailable. The delivery can no longer be claimed.",
     )
+}
+
+fn pass_stale_batch(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    output: &mut impl Write,
+    transport: &impl Transport,
+) -> Result<()> {
+    if feedback::require_unchanged(registry, context).is_ok() {
+        observe_root_session(registry, context, input, transport);
+    }
+    if feedback::require_unchanged(registry, context).is_ok() {
+        turn_starts(registry, context, &input.conversation_id);
+    }
+    reply(output, &json!({}))
 }
 
 fn allow_stale_batch(
@@ -124,17 +193,45 @@ fn allow_stale_batch(
         || same_terminated_batch(registry, &context.instance, &input.conversation_id, tokens)
 }
 
-fn observe_root_invocation(registry: &Path, context: &feedback::Context, input: &PreInvocation) {
+fn remember_terminated(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    tokens: &[String],
+) {
+    if !input.is_subagent() {
+        note_terminated_batch(registry, &context.instance, &input.conversation_id, tokens);
+    }
+}
+
+fn observe_ordinary(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    transport: &impl Transport,
+) {
     if input.is_subagent() {
         return;
     }
     clear_terminated_batch(registry, &context.instance);
+    observe_root_session(registry, context, input, transport);
+    turn_starts(registry, context, &input.conversation_id);
+}
+
+fn observe_root_session(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    transport: &impl Transport,
+) {
+    if input.is_subagent() {
+        return;
+    }
     if let Err(error) =
-        feedback::note_antigravity_invocation(registry, context, &input.conversation_id)
+        feedback::note_antigravity_invocation(registry, context, &input.conversation_id, transport)
     {
         eprintln!("CrewMoor could not record the Antigravity session observation: {error}");
     }
-    turn_starts(registry, context, &input.conversation_id);
 }
 
 fn open_batch(registry: &Path, tokens: &[String]) -> Vec<(Ticket, Pending)> {
@@ -198,16 +295,33 @@ fn invocation(bytes: &[u8]) -> Option<PreInvocation> {
     (input.hook_event_name == "PreInvocation").then_some(input)
 }
 
-fn inject(output: &mut impl Write, claimed: &[(Ticket, Pending)]) -> Result<()> {
+fn inject(
+    registry: &Path,
+    context: &feedback::Context,
+    conversation: &str,
+    output: &mut impl Write,
+    claimed: &[(Ticket, Pending)],
+) -> Result<()> {
     let steps: Vec<Value> = claimed
         .iter()
         .map(|(_, pending)| json!({"userMessage":pending.envelope}))
         .collect();
-    reply(output, &json!({"injectSteps":steps}))?;
+    if let Err(error) = reply(output, &json!({"injectSteps":steps})) {
+        finalize_claimed(claimed, FAILED);
+        return Err(error);
+    }
+    // Only a written and flushed response confirms injection and starts a turn.
+    finalize_claimed(claimed, INJECTED);
+    clear_terminated_batch(registry, &context.instance);
+    turn_starts(registry, context, conversation);
+    Ok(())
+}
+
+fn finalize_claimed(claimed: &[(Ticket, Pending)], kind: &str) {
     for (ticket, _) in claimed {
+        let _ = ticket.confirm(kind);
         ticket.wake();
     }
-    Ok(())
 }
 
 fn reject(output: &mut impl Write, reason: &str) -> Result<()> {

@@ -121,7 +121,7 @@ fn hook(agent: &str, registry: &Path, stop: bool) {
 /// Forwarding budget env var; value in milliseconds. Falls back to `DEFAULT_FORWARD_BUDGET_MS`.
 pub const FORWARD_BUDGET_ENV: &str = "CREWMOOR_FORWARD_BUDGET_MS";
 const DEFAULT_FORWARD_BUDGET_MS: u64 = 8000;
-fn forward_budget() -> Duration {
+pub(crate) fn forward_budget() -> Duration {
     std::env::var(FORWARD_BUDGET_ENV)
         .ok()
         .and_then(|v| v.parse::<u64>().ok())

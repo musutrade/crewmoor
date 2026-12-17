@@ -55,16 +55,25 @@ For a TUI or App/core standalone launch, set `feedback_instance` to the ID
 returned by `feedback register`. CrewMoor records `SessionStart` and `Stop`
 from Antigravity's native `conversationId`. The new conversation's first
 `SessionStart` associates the instance. A `Stop` may record `fullyIdle` and
-`continuationActive`, and does not mark the task complete; intermediate `Stop`
-events with `fully_idle: false` or `continuation_active: true` are recorded in
-the local journal only and are not forwarded to the dispatcher. The Stop callback
-returns the native `stop` decision, which lets the execution loop end.
+`continuationActive`, and does not mark the task complete; all `Stop` events
+stay in the local journal and are not forwarded unless the session changed.
+Only an explicit `fullyIdle: false` indicates ongoing work for Antigravity TUI
+working-state tracking (`continuationActive: true` only indicates the turn was
+triggered by an earlier Stop Hook, so `fullyIdle: true` or missing `fullyIdle`
+ends the prior working state). The Stop callback returns the native `stop`
+decision, which lets the execution loop end.
 [Google Hooks reference](https://antigravity.google/docs/hooks#antigravity-cli).
 
-Team roles also use `PreInvocation` to claim the envelope for an explicit
-`crewmoor message send` ticket. Apply a fresh `antigravity install` plan if the
-existing CrewMoor block only contains `SessionStart` and `Stop`. Run that plan
-with the `feedback_registry` used by the team.
+Team roles also use `PreInvocation` to verify root session identity (recording
+`session-rejected` and forwarding worker halts on any root session change,
+including when the first input is a ticket) and to claim the envelope for an
+explicit `crewmoor message send` ticket. All three installed Antigravity Hook
+entries (`SessionStart`, `Stop`, `PreInvocation`) specify a 10 s outer timeout
+so halt notifications (8 s default shared forwarding deadline, 6 s claim wait
+cap) have headroom to revoke unclaimed tickets, record unconfirmed notes and
+return their native JSON response. Apply a fresh `antigravity install` plan if
+an older CrewMoor block lacks `PreInvocation` or still uses shorter 2 s / 6 s
+timeouts. Run that plan with the `feedback_registry` used by the team.
 
 ## Task and instance ownership
 

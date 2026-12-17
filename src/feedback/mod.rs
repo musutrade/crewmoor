@@ -6,6 +6,7 @@ pub mod install;
 pub(crate) mod journal;
 pub(crate) mod model;
 pub use cli::cli;
+pub(crate) use cli::forward_budget;
 pub use event::{ingest, report};
 pub use journal::{HOOK_REJECTED, REJECTED, registered_session, require_unchanged, show};
 pub use model::{
@@ -25,25 +26,30 @@ pub(crate) fn note_antigravity_invocation(
     registry: &Path,
     context: &Context,
     conversation: &str,
+    transport: &impl Transport,
 ) -> Result<()> {
     let bound = journal::registered_session(registry, context)?;
-    if bound
+    if !bound
         .as_deref()
         .is_some_and(|session| session != conversation)
     {
-        journal::record(
-            registry,
-            context,
-            &Event {
-                received_ms: journal::now()?,
-                source: "native-hook".into(),
-                event: "PreInvocation".into(),
-                native_session_id: conversation.into(),
-                native: serde_json::json!({}),
-                summary: None,
-            },
-            false,
-        )?;
+        return Ok(());
+    }
+    let written = journal::record(
+        registry,
+        context,
+        &Event {
+            received_ms: journal::now()?,
+            source: "native-hook".into(),
+            event: "PreInvocation".into(),
+            native_session_id: conversation.into(),
+            native: serde_json::json!({}),
+            summary: None,
+        },
+        false,
+    )?;
+    if let Some(error) = forward_written(registry, &context.instance, &written, transport) {
+        eprintln!("CrewMoor forward unconfirmed; not resent: {error}");
     }
     Ok(())
 }
@@ -157,18 +163,14 @@ fn forward_written(
 fn should_forward_recorded(event: &Event) -> bool {
     event.event == "SessionEnd"
 }
-/// Native Stop facts that explicitly report ongoing work or continuation stay local-only.
+/// Only an explicit `fully_idle: false` proves work continues after a native Stop.
+/// `continuation_active` records that this turn was triggered by an earlier Stop Hook.
 pub(super) fn is_non_idle_stop(event: &Event) -> bool {
     event
         .native
         .get("fully_idle")
         .and_then(serde_json::Value::as_bool)
         == Some(false)
-        || event
-            .native
-            .get("continuation_active")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
 }
 fn try_forward(
     registry: &Path,

@@ -136,9 +136,22 @@ rule selection, so use a dedicated workspace when unrelated agy sessions should
 use their normal permissions. No user Hook file or startup flag is changed.
 
 The checker reads the native `toolCall.args.CommandLine` and event `cwd` from agy
-`run_command`. It returns a denial only on a match or checker error. For a
-no-match it defers to Antigravity's normal tool permissions. Verify actual Hook
-loading and denial separately from the launch-time protocol check.
+`run_command`. When launched and able to answer within the 10 s timeout, the
+checker fails closed internally: it exits `0` with `{"decision":"deny",...}` on
+a rule match, invalid rules, or verifier error, and defers to Antigravity's
+normal tool permissions on a no-match.
+
+**Host fail-open boundary (Antigravity CLI 1.5.32).** Per Google's
+[Hooks timeouts and failure behavior](https://antigravity.google/docs/hooks/#timeouts-and-failure-behavior),
+user and workspace `PreToolUse` hooks fail open at the host layer: if the checker
+binary is missing or cannot be launched, the hook times out (10 s), exits
+non-zero without a valid decision payload, or outputs invalid JSON, Antigravity
+CLI allows the tool call to proceed (only enterprise/organization governance
+hooks fail closed at the host layer). CrewMoor's launch-time validation catches
+missing workspace declarations and checker protocol mismatches before roles start,
+but workspace `PreToolUse` remains an engineering guardrail rather than a
+fail-closed sandbox. Verify actual Hook loading and denial separately from the
+launch-time protocol check.
 
 ## OpenCode: native session selection
 

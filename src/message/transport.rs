@@ -12,8 +12,10 @@ impl std::fmt::Display for NotStarted {
     }
 }
 impl std::error::Error for NotStarted {}
-/// Maximum post-submit wait of a Stop Hook forward for the Antigravity claim,
-/// further bounded by the shared forwarding deadline so cleanup finishes inside 10s.
+/// Maximum post-submit wait of a Hook forward (`SessionStart`, `Stop`, `SessionEnd`,
+/// `PreInvocation`) for the Antigravity claim, further bounded by the shared forwarding
+/// deadline (8s default) so recheck, revocation, unconfirmed note and native reply finish
+/// inside the 10s outer Hook timeout.
 const BOUNDED_CLAIM_WINDOW: Duration = Duration::from_secs(6);
 /// Lifetime of an Antigravity ticket queued behind the receiver's working turn.
 /// Aligned with settled ticket retention (24 h) so long turns do not drop valid

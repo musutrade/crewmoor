@@ -26,7 +26,15 @@ fn stop_role(
     role: &str,
     operate: &mut impl FnMut(&Path) -> Result<Record>,
 ) -> Result<Value> {
-    revoke_role_tickets(team, dir, role)?;
+    let revoked = revoke_role_tickets(team, dir, role);
+    let stopped = stop_launched(dir, role, operate);
+    combine_stop(revoked, stopped)
+}
+fn stop_launched(
+    dir: &Path,
+    role: &str,
+    operate: &mut impl FnMut(&Path) -> Result<Record>,
+) -> Result<Value> {
     let root = launch_root(dir, role);
     if !root.join("record.json").exists() {
         return Ok(json!("not-launched"));
@@ -37,6 +45,18 @@ fn stop_role(
     }
     let stopped = operate(&root)?;
     Ok(json!(stopped.phase))
+}
+fn combine_stop(revoked: Result<()>, stopped: Result<Value>) -> Result<Value> {
+    match (revoked, stopped) {
+        (Ok(()), Ok(value)) => Ok(value),
+        (Err(revoke), Ok(value)) => {
+            Err(format!("stopped ({value}), but ticket revocation failed: {revoke}").into())
+        }
+        (Ok(()), Err(stop)) => Err(stop),
+        (Err(revoke), Err(stop)) => {
+            Err(format!("stop failed ({stop}); ticket revocation also failed: {revoke}").into())
+        }
+    }
 }
 fn revoke_role_tickets(team: &Team, dir: &Path, role: &str) -> Result<()> {
     let context_path = role_dir(dir, role).join("context.json");

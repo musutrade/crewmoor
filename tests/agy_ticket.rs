@@ -222,17 +222,18 @@ fn private_tmp_isolated_delivery_uses_only_the_registry_ticket_directory() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o700);
-    let claimed = fixture.files(&ticket, "claimed");
+    let injected = fixture.files(&ticket, "injected");
     assert_eq!(
-        fs::metadata(&claimed).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&injected).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let record: Value = serde_json::from_slice(&fs::read(claimed).unwrap()).unwrap();
+    let record: Value = serde_json::from_slice(&fs::read(injected).unwrap()).unwrap();
     assert_eq!(record["recipient_instance"], fixture.instance());
     assert_eq!(record["expected_conversation_id"], CONVERSATION);
     assert_eq!(record["message_id"], "isolated-1");
     assert!(record["expires_ms"].as_u64() > record["created_ms"].as_u64());
     assert!(!fixture.files(&ticket, "pending").exists());
+    assert!(!fixture.files(&ticket, "claimed").exists());
     assert!(!fixture.files(&ticket, "sock").exists());
     // At most once: the same ticket again terminates instead of reaching the model.
     terminated(&fixture.claim(CONVERSATION, &ticket));
@@ -251,18 +252,18 @@ fn coalesced_ticket_lines_are_claimed_in_order_and_injected_together() {
     let output = fixture.claim(CONVERSATION, &format!("{a}\n{b}"));
     assert!(output.get("terminationBehavior").is_none());
     assert_eq!(envelopes(&output), [first.envelope, second.envelope]);
-    assert!(fixture.files(&a, "claimed").exists());
-    assert!(fixture.files(&b, "claimed").exists());
+    assert!(fixture.files(&a, "injected").exists());
+    assert!(fixture.files(&b, "injected").exists());
     terminated(&fixture.claim(CONVERSATION, &format!("{b}\r\n  {a}  \n")));
 }
 
 #[test]
 fn expired_or_unknown_tickets_terminate_and_never_leak_to_the_model() {
     let fixture = Fixture::new("working");
-    let expired = fixture.send("expired-1", &Clock::new(10, 1));
+    let expired = fixture.send("expired-1", &Clock::new(10, 600_000));
     assert_eq!(expired.unwrap().transport, "ticket-queued");
     let stale = fixture.last_ticket();
-    std::thread::sleep(Duration::from_millis(20));
+    expire_ticket(&fixture, &stale);
     terminated(&fixture.claim(CONVERSATION, &stale));
     assert!(!fixture.files(&stale, "pending").exists());
     let unknown = format!("CM-{}", "0".repeat(32));
@@ -308,7 +309,7 @@ fn working_receiver_keeps_the_ticket_past_the_window_until_its_turn_ends() {
     std::thread::sleep(Duration::from_millis(100));
     let output = fixture.claim(CONVERSATION, &ticket);
     assert_eq!(envelopes(&output), [receipt.envelope]);
-    assert!(fixture.files(&ticket, "claimed").exists());
+    assert!(fixture.files(&ticket, "injected").exists());
     assert_eq!(
         antigravity::revoke_instance(fixture.registry(), fixture.instance()).unwrap(),
         0
@@ -384,8 +385,10 @@ fn idle_receiver_timeout_revokes_the_ticket_so_a_late_hook_cannot_release_it() {
     let ticket = fixture.last_ticket();
     assert!(!fixture.files(&ticket, "pending").exists());
     assert!(!fixture.files(&ticket, "claimed").exists());
+    assert!(!fixture.files(&ticket, "injected").exists());
     terminated(&fixture.claim(CONVERSATION, &ticket));
     assert!(!fixture.files(&ticket, "claimed").exists());
+    assert!(!fixture.files(&ticket, "injected").exists());
 }
 
 #[test]
@@ -580,10 +583,12 @@ fn antigravity_subagent_pre_invocation_never_halts_or_claims_root_tickets() {
 fn stale_terminated_ticket_allows_followup_wakeups_without_looping() {
     let fixture = Fixture::new("working");
     assert_eq!(Native.ticket_ttl(), Duration::from_secs(24 * 60 * 60));
-    let expired = fixture.send("loop-expired-1", &Clock::new(10, 1)).unwrap();
+    let expired = fixture
+        .send("loop-expired-1", &Clock::new(10, 600_000))
+        .unwrap();
     assert_eq!(expired.transport, "ticket-queued");
     let stale = fixture.last_ticket();
-    std::thread::sleep(Duration::from_millis(20));
+    expire_ticket(&fixture, &stale);
 
     // Initial arrival of the expired ticket terminates once.
     terminated(&fixture.claim(CONVERSATION, &stale));
@@ -644,4 +649,467 @@ fn stale_terminated_ticket_allows_followup_wakeups_without_looping() {
         json!({})
     );
     terminated(&fixture.claim("switched-conv", &stale));
+}
+
+fn expire_ticket(fixture: &Fixture, ticket: &str) {
+    let path = fixture.files(ticket, "pending");
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["expires_ms"] = json!(1);
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+fn send_stop(
+    fixture: &Fixture,
+    fully_idle: Option<bool>,
+    continuation_active: Option<bool>,
+    execution_num: Option<u64>,
+) {
+    std::thread::sleep(Duration::from_millis(5));
+    let mut payload = json!({
+        "conversationId": CONVERSATION,
+        "cwd": fixture.registry().canonicalize().unwrap(),
+        "hookEventName": "Stop"
+    });
+    if let Some(idle) = fully_idle {
+        payload["fullyIdle"] = json!(idle);
+    }
+    if let Some(active) = continuation_active {
+        payload["continuationActive"] = json!(active);
+    }
+    if let Some(num) = execution_num {
+        payload["executionNum"] = json!(num);
+    }
+    let outcome = feedback::process_hook_event(
+        "antigravity",
+        fixture.registry(),
+        fixture.instance(),
+        &serde_json::to_vec(&payload).unwrap(),
+        &Native,
+    );
+    assert!(outcome.recorded);
+}
+
+fn run_deliver_to_dev_full(registry: &Path, instance: &str, conversation: &str, prompt: &str) {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let dev_full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let mut process = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["feedback", "hook", "antigravity"])
+        .arg(registry)
+        .arg("--deliver")
+        .env(feedback::INSTANCE_ENV, instance)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(dev_full))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = json!({
+        "hookEventName": "PreInvocation",
+        "lastUserInput": prompt,
+        "conversationId": conversation
+    });
+    process
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&input).unwrap())
+        .unwrap();
+    let output = process.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "writing injectSteps to /dev/full must fail"
+    );
+}
+
+struct DevFullHookTransport<'a> {
+    instance: &'a str,
+    conversation: &'a str,
+    ticket: std::cell::RefCell<Option<String>>,
+}
+impl Transport for DevFullHookTransport<'_> {
+    fn call(&self, config: &Config, args: &[String]) -> crewmoor::Result<Value> {
+        let result = Native.call(config, args)?;
+        if let [agent, prompt, _, ticket] = args
+            && agent == "agent"
+            && prompt == "prompt"
+        {
+            run_deliver_to_dev_full(
+                &config.feedback_registry,
+                self.instance,
+                self.conversation,
+                ticket,
+            );
+            self.ticket.replace(Some(ticket.clone()));
+        }
+        Ok(result)
+    }
+}
+
+struct AfterPromptTransport<F> {
+    clock: Clock,
+    after: F,
+}
+impl<F: Fn(&Config)> Transport for AfterPromptTransport<F> {
+    fn call(&self, config: &Config, args: &[String]) -> crewmoor::Result<Value> {
+        let result = self.clock.call(config, args)?;
+        if let [agent, prompt, _, _] = args
+            && agent == "agent"
+            && prompt == "prompt"
+        {
+            (self.after)(config);
+        }
+        Ok(result)
+    }
+    fn claim_window(&self) -> Duration {
+        self.clock.claim_window()
+    }
+    fn ticket_ttl(&self) -> Duration {
+        self.clock.ticket_ttl()
+    }
+}
+
+struct QueryFailAfterPrompt {
+    clock: Clock,
+    prompted: std::cell::Cell<bool>,
+}
+impl Transport for QueryFailAfterPrompt {
+    fn call(&self, config: &Config, args: &[String]) -> crewmoor::Result<Value> {
+        if self.prompted.get() && args.first().map(String::as_str) == Some("agent") {
+            return Err("synthetic post-submit get error".into());
+        }
+        let result = self.clock.call(config, args)?;
+        if args.get(1).map(String::as_str) == Some("prompt") {
+            self.prompted.set(true);
+        }
+        Ok(result)
+    }
+    fn claim_window(&self) -> Duration {
+        self.clock.claim_window()
+    }
+    fn ticket_ttl(&self) -> Duration {
+        self.clock.ticket_ttl()
+    }
+}
+
+#[test]
+fn first_input_ticket_on_switched_root_records_rejection_and_blocks_sends() {
+    let fixture = Fixture::new("working");
+    let queued = fixture
+        .send("first-ticket-1", &Clock::new(10, 600_000))
+        .unwrap();
+    assert_eq!(queued.transport, "ticket-queued");
+    let ticket = fixture.last_ticket();
+
+    // First PreInvocation on switched root conversation B (no SessionStart) carries the ticket.
+    let switched_ticket = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "resumed-conv-b",
+        "rootConversationId": "resumed-conv-b",
+        "lastUserInput": ticket
+    });
+    let refused = subagent_callback(fixture.registry(), fixture.instance(), &switched_ticket);
+    terminated(&refused);
+    assert!(fixture.files(&ticket, "refused").exists());
+    assert!(
+        feedback::require_unchanged(fixture.registry(), &fixture.binding.dispatcher.context)
+            .is_err()
+    );
+    assert_eq!(
+        feedback::registered_session(fixture.registry(), &fixture.binding.dispatcher.context)
+            .unwrap()
+            .as_deref(),
+        Some(CONVERSATION)
+    );
+    let inv_file = fixture
+        .registry()
+        .join("instances")
+        .join(fixture.instance())
+        .join("agy-invocation.json");
+    assert!(
+        !inv_file.exists(),
+        "terminated call must not record turn start"
+    );
+
+    // Bidirectional normal sends involving the halted dispatcher are immediately refused.
+    assert!(
+        fixture
+            .send("blocked-to-disp", &Clock::new(10, 600_000))
+            .is_err()
+    );
+    let outgoing = Message {
+        id: "blocked-from-disp".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "must not send after root switch".into(),
+    };
+    assert!(message::send(&fixture.binding, &outgoing, &Clock::new(10, 600_000)).is_err());
+}
+
+#[test]
+fn hook_stdout_write_failure_reports_unconfirmed_without_confirming_injection() {
+    let fixture = Fixture::new("idle");
+    let transport = DevFullHookTransport {
+        instance: fixture.instance(),
+        conversation: CONVERSATION,
+        ticket: std::cell::RefCell::new(None),
+    };
+    let error = fixture
+        .send("dev-full-1", &transport)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "write failure must be unconfirmed, got: {error}"
+    );
+    assert!(error.contains("do not automatically resend"), "{error}");
+    let ticket = transport.ticket.take().unwrap();
+    assert!(!fixture.files(&ticket, "pending").exists());
+    assert!(!fixture.files(&ticket, "injected").exists());
+    assert!(fixture.files(&ticket, "failed").exists());
+    let inv_file = fixture
+        .registry()
+        .join("instances")
+        .join(fixture.instance())
+        .join("agy-invocation.json");
+    assert!(
+        !inv_file.exists(),
+        "failed write must not record turn start"
+    );
+    // At-most-once: retrying the same ticket later terminates without leaking the body.
+    terminated(&fixture.claim(CONVERSATION, &ticket));
+}
+
+#[test]
+fn halted_session_stops_repeating_terminate_for_same_refused_batch() {
+    let fixture = Fixture::new("working");
+    let queued = fixture
+        .send("halted-batch-1", &Clock::new(10, 600_000))
+        .unwrap();
+    assert_eq!(queued.transport, "ticket-queued");
+    let ticket = fixture.last_ticket();
+
+    // Ordinary input on switched root conv B halts the session.
+    let switched_ordinary = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "halted-conv-b",
+        "rootConversationId": "halted-conv-b",
+        "lastUserInput": "ordinary prompt on B"
+    });
+    assert_eq!(
+        subagent_callback(fixture.registry(), fixture.instance(), &switched_ordinary),
+        json!({})
+    );
+
+    // First arrival of the old ticket in B refuses and terminates once.
+    let first_refusal = fixture.claim("halted-conv-b", &ticket);
+    terminated(&first_refusal);
+    assert!(fixture.files(&ticket, "refused").exists());
+
+    // Subsequent wakeups with the same stale lastUserInput (invocationNum=1 or 0) pass through {}
+    // without injecting any payload and while preserving the halted state.
+    let followup = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "halted-conv-b",
+        "rootConversationId": "halted-conv-b",
+        "lastUserInput": ticket,
+        "invocationNum": 1
+    });
+    assert_eq!(
+        subagent_callback(fixture.registry(), fixture.instance(), &followup),
+        json!({})
+    );
+    assert_eq!(fixture.claim("halted-conv-b", &ticket), json!({}));
+    assert!(
+        feedback::require_unchanged(fixture.registry(), &fixture.binding.dispatcher.context)
+            .is_err()
+    );
+    assert!(
+        fixture
+            .send("still-halted", &Clock::new(10, 600_000))
+            .is_err()
+    );
+}
+
+#[test]
+fn idle_continuation_stop_and_missing_fully_idle_end_working_state() {
+    let fixture = Fixture::screen("idle");
+    let clock = Clock::new(20, 600_000);
+
+    // Start turn -> working.
+    assert_eq!(fixture.claim(CONVERSATION, "turn 1"), json!({}));
+    assert_eq!(
+        fixture.send("cont-1", &clock).unwrap().transport,
+        "ticket-queued"
+    );
+
+    // executionNum=1, fullyIdle=true, continuationActive=true MUST end working state.
+    send_stop(&fixture, Some(true), Some(true), Some(1));
+    let err = fixture.send("cont-2", &clock).unwrap_err().to_string();
+    assert!(err.contains("task not released"), "{err}");
+    assert!(!fixture.files(&fixture.last_ticket(), "pending").exists());
+
+    // New turn + fullyIdle=false keeps working state.
+    assert_eq!(fixture.claim(CONVERSATION, "turn 2"), json!({}));
+    send_stop(&fixture, Some(false), Some(false), Some(0));
+    assert_eq!(
+        fixture.send("cont-3", &clock).unwrap().transport,
+        "ticket-queued"
+    );
+
+    // Missing fullyIdle (even with continuationActive=true) lacks working evidence -> unknown -> revokes.
+    send_stop(&fixture, None, Some(true), Some(1));
+    let err = fixture.send("cont-4", &clock).unwrap_err().to_string();
+    assert!(err.contains("task not released"), "{err}");
+    assert!(!fixture.files(&fixture.last_ticket(), "pending").exists());
+
+    // Missing both fields also revokes.
+    assert_eq!(fixture.claim(CONVERSATION, "turn 3"), json!({}));
+    send_stop(&fixture, None, None, None);
+    let err = fixture.send("cont-5", &clock).unwrap_err().to_string();
+    assert!(err.contains("task not released"), "{err}");
+}
+
+#[test]
+fn revoke_instance_reports_unreadable_pending_and_preserves_other_instances() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("working");
+    let clock = Clock::new(10, 600_000);
+    fixture.send("rev-ok-1", &clock).unwrap();
+    let readable = fixture.last_ticket();
+    fixture.send("rev-bad-1", &clock).unwrap();
+    let unreadable = fixture.last_ticket();
+
+    // Plant another instance's pending ticket to verify it is never touched.
+    let other_path = fixture
+        .tickets()
+        .join(format!("{}.pending", "b".repeat(32)));
+    let other_pending = json!({
+        "recipient_instance": "other-instance",
+        "expected_conversation_id": "other-conv",
+        "message_id": "other-1",
+        "envelope": "{}",
+        "created_ms": 1,
+        "expires_ms": u64::MAX
+    });
+    fs::write(&other_path, serde_json::to_vec(&other_pending).unwrap()).unwrap();
+
+    // Make one ticket unreadable when running non-root; always add a corrupt pending too.
+    let unreadable_path = fixture.files(&unreadable, "pending");
+    fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let error = antigravity::revoke_instance(fixture.registry(), fixture.instance())
+        .unwrap_err()
+        .to_string();
+    fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(error.contains("revocation incomplete"), "{error}");
+    assert!(!fixture.files(&readable, "pending").exists());
+    assert!(other_path.exists());
+}
+
+#[test]
+fn revoked_or_expired_ticket_during_wait_does_not_return_ticket_queued() {
+    let fixture = Fixture::new("working");
+    let registry = fixture.registry().to_path_buf();
+    let instance = fixture.instance().to_string();
+
+    // Case 1: Ticket revoked while sender waits on a working receiver.
+    let revoker = AfterPromptTransport {
+        clock: Clock::new(20, 600_000),
+        after: move |_: &Config| {
+            assert_eq!(
+                antigravity::revoke_instance(&registry, &instance).unwrap(),
+                1
+            );
+        },
+    };
+    let err = fixture
+        .send("wait-revoked-1", &revoker)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("revoked before queuing"), "{err}");
+    assert!(err.contains("task not released"), "{err}");
+
+    // Case 2: Ticket expires before the wait ends.
+    let err = fixture
+        .send("wait-expired-1", &Clock::new(25, 1))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("expired before queuing"), "{err}");
+    assert!(err.contains("task not released"), "{err}");
+    assert!(!fixture.files(&fixture.last_ticket(), "pending").exists());
+
+    // Case 3: Concurrent claim during wait on working receiver still yields hook-injected.
+    let hook = agy_hook::HookTransport::new(fixture.instance(), CONVERSATION);
+    let receipt = fixture.send("wait-claimed-1", &hook).unwrap();
+    assert_eq!(receipt.transport, "hook-injected");
+}
+
+#[test]
+fn receiver_identity_change_after_submit_revokes_ticket_instead_of_queuing() {
+    let fixture = Fixture::new("working");
+    let state = fixture.binding.config.socket.with_extension("json");
+    let switcher = AfterPromptTransport {
+        clock: Clock::new(20, 600_000),
+        after: move |_: &Config| {
+            let mut doc: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+            doc["w1:p1"]["terminal_id"] = json!("replaced-terminal-id");
+            fs::write(&state, serde_json::to_vec(&doc).unwrap()).unwrap();
+        },
+    };
+    let err = fixture
+        .send("id-shift-1", &switcher)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("location changed"), "{err}");
+    assert!(err.contains("ticket revoked; task not released"), "{err}");
+    assert!(err.contains("do not automatically resend"), "{err}");
+    assert!(!fixture.files(&fixture.last_ticket(), "pending").exists());
+}
+
+#[test]
+fn receiver_query_error_after_submit_revokes_ticket_instead_of_queuing() {
+    let fixture = Fixture::new("working");
+    let transport = QueryFailAfterPrompt {
+        clock: Clock::new(20, 600_000),
+        prompted: std::cell::Cell::new(false),
+    };
+    let err = fixture
+        .send("query-err-1", &transport)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("synthetic post-submit get error"), "{err}");
+    assert!(err.contains("ticket revoked; task not released"), "{err}");
+    assert!(err.contains("do not automatically resend"), "{err}");
+    assert!(!fixture.files(&fixture.last_ticket(), "pending").exists());
+}
+
+#[test]
+fn concurrent_injection_wins_even_if_receiver_identity_changes_after_submit() {
+    let fixture = Fixture::new("working");
+    let registry = fixture.registry().to_path_buf();
+    let instance = fixture.instance().to_string();
+    let state = fixture.binding.config.socket.with_extension("json");
+    let racer = AfterPromptTransport {
+        clock: Clock::new(20, 600_000),
+        after: move |config: &Config| {
+            let sent: Value = serde_json::from_slice(
+                &fs::read(config.socket.with_extension("submitted")).unwrap(),
+            )
+            .unwrap();
+            let ticket = sent["args"][4].as_str().unwrap();
+            let reply = agy_hook::callback(&registry, &instance, CONVERSATION, ticket);
+            assert!(reply["injectSteps"].is_array());
+            let mut doc: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+            doc["w1:p1"]["terminal_id"] = json!("replaced-after-inject");
+            fs::write(&state, serde_json::to_vec(&doc).unwrap()).unwrap();
+        },
+    };
+    let receipt = fixture.send("race-inject-1", &racer).unwrap();
+    assert_eq!(receipt.transport, "hook-injected");
 }

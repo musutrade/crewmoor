@@ -21,6 +21,8 @@ pub(super) const TOKEN_LENGTH: usize = 32;
 pub const TICKET_DIRECTORY: &str = "agy-tickets";
 pub(super) const PENDING: &str = "pending";
 pub(super) const CLAIMED: &str = "claimed";
+pub(super) const INJECTED: &str = "injected";
+pub(super) const FAILED: &str = "failed";
 pub(super) const REFUSED: &str = "refused";
 const STAGING: &str = "new";
 pub(super) const SOCKET: &str = "sock";
@@ -29,6 +31,12 @@ pub(super) const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const UNCLAIMED: &str = "Antigravity Hook did not claim the ticket and no native report showed the receiver working; ticket revoked; task not released";
 pub(super) const REFUSED_ERROR: &str =
     "Antigravity Hook reported a different instance or conversation; task not released";
+pub(super) const REVOKED_DURING_WAIT: &str =
+    "Antigravity ticket was revoked before queuing; task not released";
+pub(super) const EXPIRED_DURING_WAIT: &str =
+    "Antigravity ticket expired before queuing; task not released";
+const WRITE_UNCONFIRMED: &str =
+    "Antigravity Hook claimed the ticket but its injection response was not confirmed";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,22 +78,29 @@ impl Ticket {
         result
     }
     pub(super) fn is_settled(&self) -> bool {
-        self.path(CLAIMED).exists() || self.path(REFUSED).exists()
+        self.path(INJECTED).exists() || self.path(FAILED).exists() || self.path(REFUSED).exists()
     }
     /// Atomically withdraw the pending ticket. `None` proves no Hook can ever release it.
     fn revoke(&self) -> Result<Option<Outcome>> {
         match fs::remove_file(self.path(PENDING)) {
             Ok(()) => Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => self.settled(),
-            Err(error) => Err(format!(
-                "{SUBMISSION_UNCONFIRMED}: Antigravity ticket not revoked ({error}); do not automatically resend"
-            )
-            .into()),
+            Err(error) => Err(unconfirmed(&format!(
+                "Antigravity ticket not revoked ({error})"
+            ))),
         }
     }
-    fn settled(&self) -> Result<Option<Outcome>> {
+    /// Inspect post-claim states in transition-safe order so a concurrent `.claimed -> .injected`
+    /// or `.claimed -> .failed` rename can never appear as `None`.
+    pub(super) fn settled(&self) -> Result<Option<Outcome>> {
         if self.path(CLAIMED).exists() {
+            return Err(unconfirmed(WRITE_UNCONFIRMED));
+        }
+        if self.path(INJECTED).exists() {
             return Ok(Some(Outcome::Injected));
+        }
+        if self.path(FAILED).exists() {
+            return Err(unconfirmed(WRITE_UNCONFIRMED));
         }
         if self.path(REFUSED).exists() {
             return Err(REFUSED_ERROR.into());
@@ -100,19 +115,49 @@ impl Ticket {
             None => Err(format!("{error}; Antigravity ticket revoked; task not released").into()),
         }
     }
-    /// The synchronous window is over. A working receiver keeps its queued ticket.
+    /// Post-submit receiver recheck failed: withdraw any unclaimed ticket and never resend.
+    pub(super) fn withdraw_recheck(&self, error: Box<dyn std::error::Error>) -> Result<Outcome> {
+        match self.revoke()? {
+            Some(outcome) => Ok(outcome),
+            None => Err(format!(
+                "{error}; Antigravity ticket revoked; task not released; do not automatically resend"
+            )
+            .into()),
+        }
+    }
+    /// The synchronous window is over. A working receiver keeps its queued ticket only when
+    /// that pending ticket still exists and has not expired.
     pub(super) fn settle(&self, working: bool) -> Result<Outcome> {
         if let Some(outcome) = self.settled()? {
             return Ok(outcome);
         }
         if working {
-            return Ok(Outcome::Queued);
+            return self.confirm_queued();
         }
         self.revoke()?.ok_or_else(|| UNCLAIMED.into())
     }
-    /// Hook side: move the pending ticket to its final state. Only one rename can succeed.
+    fn confirm_queued(&self) -> Result<Outcome> {
+        match read_pending_if_present(&self.path(PENDING)) {
+            Ok(Some(pending)) => self.check_live_pending(&pending),
+            Ok(None) => self.settled()?.ok_or_else(|| REVOKED_DURING_WAIT.into()),
+            Err(error) => Err(unconfirmed(&format!(
+                "Antigravity pending ticket unreadable while confirming queue ({error})"
+            ))),
+        }
+    }
+    fn check_live_pending(&self, pending: &Pending) -> Result<Outcome> {
+        if pending.expires_ms > super::now_ms()? {
+            return Ok(Outcome::Queued);
+        }
+        self.revoke()?.ok_or_else(|| EXPIRED_DURING_WAIT.into())
+    }
+    /// Hook side: atomically claim or refuse the pending ticket. Only one rename can succeed.
     pub(super) fn finish(&self, kind: &str) -> bool {
         fs::rename(self.path(PENDING), self.path(kind)).is_ok()
+    }
+    /// Hook side: record whether writing and flushing `injectSteps` succeeded.
+    pub(super) fn confirm(&self, kind: &str) -> bool {
+        fs::rename(self.path(CLAIMED), self.path(kind)).is_ok()
     }
     pub(super) fn read(&self) -> Result<Pending> {
         read_pending(&self.path(PENDING))
@@ -178,28 +223,81 @@ pub(super) fn sweep(directory: &Path) {
 
 /// Revoke every unclaimed ticket addressed to `instance`, e.g. when its team stops.
 /// Returns how many pending tickets were withdrawn; a claimed ticket is never touched.
+/// Unreadable, malformed or unremovable `.pending` files are reported as an error after
+/// attempting all remaining pending entries.
 pub fn revoke_instance(registry: &Path, instance: &str) -> Result<usize> {
     let entries = match fs::read_dir(registry.join(TICKET_DIRECTORY)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         entries => entries?,
     };
-    let mut revoked = 0;
-    for entry in entries {
-        if revoke_entry(&entry?.path(), instance) {
-            revoked += 1;
-        }
+    let (revoked, failures) = revoke_entries(entries, instance);
+    if failures.is_empty() {
+        return Ok(revoked);
     }
-    Ok(revoked)
+    Err(format!(
+        "Antigravity ticket revocation incomplete (revoked {revoked}): {}",
+        failures.join("; ")
+    )
+    .into())
 }
 
-fn revoke_entry(path: &Path, instance: &str) -> bool {
-    path.extension()
+fn revoke_entries(entries: fs::ReadDir, instance: &str) -> (usize, Vec<String>) {
+    let mut revoked = 0;
+    let mut failures = Vec::new();
+    for entry in entries {
+        match entry
+            .map_err(Into::into)
+            .and_then(|entry| revoke_entry(&entry.path(), instance))
+        {
+            Ok(true) => revoked += 1,
+            Ok(false) => {}
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    (revoked, failures)
+}
+
+fn revoke_entry(path: &Path, instance: &str) -> Result<bool> {
+    if !path
+        .extension()
         .is_some_and(|extension| extension == PENDING)
-        && read_pending(path).is_ok_and(|pending| pending.recipient_instance == instance)
-        && fs::remove_file(path).is_ok()
+    {
+        return Ok(false);
+    }
+    let Some(pending) = read_pending_if_present(path)? else {
+        return Ok(false);
+    };
+    if pending.recipient_instance != instance {
+        return Ok(false);
+    }
+    remove_if_present(path)
 }
 
 fn read_pending(path: &Path) -> Result<Pending> {
-    let bytes = crate::fs_util::read_bounded(fs::File::open(path)?, INPUT_LIMIT, "ticket")?;
+    parse_pending(fs::File::open(path)?)
+}
+
+fn read_pending_if_present(path: &Path) -> Result<Option<Pending>> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(parse_pending(file)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn parse_pending(file: fs::File) -> Result<Pending> {
+    let bytes = crate::fs_util::read_bounded(file, INPUT_LIMIT, "ticket")?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn remove_if_present(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn unconfirmed(detail: &str) -> Box<dyn std::error::Error> {
+    format!("{SUBMISSION_UNCONFIRMED}: {detail}; do not automatically resend").into()
 }

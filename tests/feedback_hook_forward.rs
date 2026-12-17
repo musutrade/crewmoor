@@ -59,17 +59,25 @@ impl Fixture {
     }
 
     fn new_antigravity_worker() -> Self {
-        Self::with_worker_agent(AgentKind::Antigravity)
+        Self::with_agents(AgentKind::Codex, AgentKind::Antigravity)
+    }
+
+    fn new_antigravity_pair() -> Self {
+        Self::with_agents(AgentKind::Antigravity, AgentKind::Antigravity)
     }
 
     fn with_worker_agent(worker_agent: AgentKind) -> Self {
+        Self::with_agents(AgentKind::Codex, worker_agent)
+    }
+
+    fn with_agents(dispatcher_agent: AgentKind, worker_agent: AgentKind) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("herdr.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let dispatcher_instance = register_agent(
             dir.path(),
             "dispatcher",
-            AgentKind::Codex,
+            dispatcher_agent.clone(),
             "dispatcher-session",
         );
         let worker_instance =
@@ -97,26 +105,16 @@ impl Fixture {
             },
         };
         running_team::configure(&mut config, "hook-forward-test", "dispatcher", "worker");
-        let worker_proc = match worker_agent {
-            AgentKind::Antigravity => "agy",
-            _ => "codex",
-        };
-        let spawned =
-            agents::Agents::spawn(dir.path(), &[("w1:p1", "codex"), ("w1:p2", worker_proc)]);
-        let worker_state = match worker_agent {
-            AgentKind::Antigravity => json!({
-                "agent": "agy",
-                "pane_id": "w1:p2",
-                "terminal_id": "two",
-                "workspace_id": "w1",
-                "agent_status": "working",
-                "screen_detection_skipped": true,
-            }),
-            _ => agent("w1:p2", "two", "worker-session"),
-        };
+        let spawned = agents::Agents::spawn(
+            dir.path(),
+            &[
+                ("w1:p1", proc_name(&dispatcher_agent)),
+                ("w1:p2", proc_name(&worker_agent)),
+            ],
+        );
         let state = json!({
-            "w1:p1": agent("w1:p1", "one", "dispatcher-session"),
-            "w1:p2": worker_state,
+            "w1:p1": peer_state(&dispatcher_agent, "w1:p1", "one", "dispatcher-session", "idle"),
+            "w1:p2": peer_state(&worker_agent, "w1:p2", "two", "worker-session", "working"),
             "processes": spawned.processes(),
         });
         fs::write(
@@ -914,4 +912,310 @@ fn session_rejected_with_non_idle_stop_still_forwards_as_halt() {
     let fact = fixture.last_message_content();
     assert_eq!(fact["system_halt_notification"], true);
     assert_eq!(fact["record"]["source"], feedback::REJECTED);
+}
+
+fn proc_name(kind: &AgentKind) -> &'static str {
+    if *kind == AgentKind::Antigravity {
+        "agy"
+    } else {
+        "codex"
+    }
+}
+
+fn peer_state(kind: &AgentKind, pane: &str, terminal: &str, session: &str, status: &str) -> Value {
+    if *kind == AgentKind::Antigravity {
+        json!({
+            "agent": "agy",
+            "pane_id": pane,
+            "terminal_id": terminal,
+            "workspace_id": "w1",
+            "agent_status": status,
+            "screen_detection_skipped": true,
+        })
+    } else {
+        agent(pane, terminal, session)
+    }
+}
+
+fn run_agy_hook(
+    registry: &Path,
+    instance: &str,
+    flag: Option<&str>,
+    payload: &Value,
+    budget_ms: u64,
+) -> std::process::Output {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_crewmoor"));
+    cmd.args(["feedback", "hook", "antigravity"]).arg(registry);
+    if let Some(flag) = flag {
+        cmd.arg(flag);
+    }
+    let mut child = cmd
+        .env(feedback::INSTANCE_ENV, instance)
+        .env("CREWMOOR_FORWARD_BUDGET_MS", budget_ms.to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(payload).unwrap())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn prompt_attempts(fixture: &Fixture) -> usize {
+    let path = fixture.binding.config.socket.with_extension("prompts");
+    fs::read_to_string(path)
+        .map(|raw| raw.lines().count())
+        .unwrap_or(0)
+}
+
+fn instance_events(registry: &Path, instance: &str) -> Vec<Value> {
+    feedback::show(registry, instance).unwrap()["events"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn count_pending_tickets(registry: &Path) -> usize {
+    let dir = registry.join(crewmoor::message::antigravity::TICKET_DIRECTORY);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "pending"))
+        .count()
+}
+
+#[test]
+fn antigravity_worker_pre_invocation_session_switch_forwards_halt_to_dispatcher() {
+    let fixture = Fixture::new_antigravity_worker();
+    let payload = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "worker-resumed-b",
+        "rootConversationId": "worker-resumed-b",
+        "lastUserInput": "ordinary prompt on resumed conversation"
+    });
+    let output = run_agy_hook(
+        fixture.dir.path(),
+        &fixture.worker_instance,
+        Some("--deliver"),
+        &payload,
+        25_000,
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({})
+    );
+
+    let events = fixture.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["source"], feedback::REJECTED);
+    assert_eq!(events[0]["event"], "PreInvocation");
+
+    assert_eq!(
+        prompt_attempts(&fixture),
+        1,
+        "dispatcher must receive one halt notification"
+    );
+    let fact = fixture.last_message_content();
+    assert_eq!(fact["system_halt_notification"], true);
+    assert_eq!(fact["record"]["source"], feedback::REJECTED);
+    assert_eq!(fact["record"]["event"], "PreInvocation");
+}
+
+#[test]
+fn antigravity_worker_pre_invocation_ticket_switch_forwards_halt_and_refuses() {
+    use std::os::unix::fs::DirBuilderExt;
+    let fixture = Fixture::new_antigravity_worker();
+    let ticket_dir = fixture
+        .dir
+        .path()
+        .join(crewmoor::message::antigravity::TICKET_DIRECTORY);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&ticket_dir)
+        .unwrap();
+    let token = "c".repeat(32);
+    let pending = json!({
+        "recipient_instance": fixture.worker_instance,
+        "expected_conversation_id": "worker-session",
+        "message_id": "first-ticket-worker",
+        "envelope": "{\"secret\":\"must-not-leak\"}",
+        "created_ms": 1,
+        "expires_ms": u64::MAX
+    });
+    fs::write(
+        ticket_dir.join(format!("{token}.pending")),
+        serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let payload = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "worker-resumed-ticket",
+        "rootConversationId": "worker-resumed-ticket",
+        "lastUserInput": format!("CM-{token}")
+    });
+    let output = run_agy_hook(
+        fixture.dir.path(),
+        &fixture.worker_instance,
+        Some("--deliver"),
+        &payload,
+        25_000,
+    );
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["terminationBehavior"], "terminate");
+    assert!(!reply.to_string().contains("must-not-leak"));
+    assert!(ticket_dir.join(format!("{token}.refused")).exists());
+    assert_eq!(prompt_attempts(&fixture), 1);
+    assert_eq!(
+        fixture.last_message_content()["system_halt_notification"],
+        true
+    );
+}
+
+#[test]
+fn antigravity_worker_pre_invocation_halt_failure_records_unconfirmed_without_resend() {
+    let fixture = Fixture::new_antigravity_worker();
+    fixture.set_state("prompt_failure", json!(true));
+
+    let payload = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "worker-resumed-fail",
+        "rootConversationId": "worker-resumed-fail",
+        "lastUserInput": "ordinary prompt"
+    });
+    let output = run_agy_hook(
+        fixture.dir.path(),
+        &fixture.worker_instance,
+        Some("--deliver"),
+        &payload,
+        25_000,
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({})
+    );
+
+    let events = fixture.events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["source"], feedback::REJECTED);
+    assert_eq!(events[1]["source"], feedback::UNCONFIRMED);
+    assert_eq!(events[1]["native"]["halt"], true);
+    assert_eq!(
+        prompt_attempts(&fixture),
+        1,
+        "failed halt must attempt once and never resend"
+    );
+}
+
+#[test]
+fn antigravity_dispatcher_pre_invocation_rejection_stays_local() {
+    let fixture = Fixture::new_antigravity_pair();
+    let payload = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "dispatcher-resumed-b",
+        "rootConversationId": "dispatcher-resumed-b",
+        "lastUserInput": "ordinary prompt on dispatcher"
+    });
+    let output = run_agy_hook(
+        fixture.dir.path(),
+        &fixture.dispatcher_instance,
+        Some("--deliver"),
+        &payload,
+        25_000,
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({})
+    );
+
+    let events = instance_events(fixture.dir.path(), &fixture.dispatcher_instance);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["source"], feedback::REJECTED);
+    assert_eq!(prompt_attempts(&fixture), 0);
+}
+
+#[test]
+fn antigravity_hook_install_coordinates_outer_timeouts_above_forward_budget() {
+    let handler = feedback::install::handler(
+        &AgentKind::Antigravity,
+        Path::new("/registry"),
+        Path::new("/bin/crewmoor"),
+    );
+    let doc =
+        feedback::install::edit(&json!({}), &AgentKind::Antigravity, "install", &handler).unwrap();
+    let block = &doc["crewmoor-feedback-v1"];
+    for event in ["SessionStart", "Stop", "PreInvocation"] {
+        assert_eq!(
+            block[event][0]["timeout"], 10,
+            "{event} outer timeout must exceed 8s internal forward budget"
+        );
+    }
+}
+
+#[test]
+fn antigravity_worker_session_start_halt_to_unclaiming_agy_dispatcher_finishes_cleanly() {
+    let fixture = Fixture::new_antigravity_pair();
+    // Normal SessionStart for the bound session stays fast and local.
+    let normal = json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "worker-session",
+        "cwd": fixture.dir.path()
+    });
+    let ok = run_agy_hook(
+        fixture.dir.path(),
+        &fixture.worker_instance,
+        None,
+        &normal,
+        1_200,
+    );
+    assert!(ok.status.success());
+    assert_eq!(String::from_utf8_lossy(&ok.stdout), "{}\n");
+    assert_eq!(prompt_attempts(&fixture), 0);
+
+    // Switched root SessionStart forwards halt to idle agy dispatcher that never claims:
+    // completes inside the outer 10s timeout, revokes the ticket, notes unconfirmed, replies {}.
+    let switched = json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "worker-switched-root",
+        "rootConversationId": "worker-switched-root",
+        "cwd": fixture.dir.path()
+    });
+    let started = std::time::Instant::now();
+    let halt = run_agy_hook(
+        fixture.dir.path(),
+        &fixture.worker_instance,
+        None,
+        &switched,
+        1_200,
+    );
+    let elapsed = started.elapsed();
+    assert!(halt.status.success());
+    assert_eq!(String::from_utf8_lossy(&halt.stdout), "{}\n");
+    assert!(
+        elapsed < Duration::from_secs(9),
+        "SessionStart halt must finish inside 10s outer timeout, took {elapsed:?}"
+    );
+    assert_eq!(
+        count_pending_tickets(fixture.dir.path()),
+        0,
+        "unclaimed halt ticket must be revoked"
+    );
+    let events = fixture.events();
+    assert!(events.iter().any(|e| e["source"] == feedback::REJECTED));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["source"] == feedback::UNCONFIRMED && e["native"]["halt"] == true)
+    );
 }
