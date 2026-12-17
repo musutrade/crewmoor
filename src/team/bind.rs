@@ -73,8 +73,8 @@ fn binding_path(team: &Team, dir: &Path, worker: &str) -> Result<PathBuf> {
     Ok(path)
 }
 /// Socket, core id and core version for the message binding.
-type Endpoint = (PathBuf, Option<String>, Option<String>);
-fn endpoint(team: &Team) -> Result<Endpoint> {
+pub(super) type Endpoint = (PathBuf, Option<String>, Option<String>);
+pub(super) fn endpoint(team: &Team) -> Result<Endpoint> {
     if team.runtime == Runtime::Tui {
         return Ok((team.host()?.socket.clone(), None, None));
     }
@@ -99,7 +99,7 @@ fn message_config(team: &Team, dir: &Path, worker: &str) -> Result<message::Conf
         worker: peer(dir, worker)?,
     })
 }
-fn peer(dir: &Path, role: &str) -> Result<Peer> {
+pub(super) fn peer(dir: &Path, role: &str) -> Result<Peer> {
     let context = context(dir, role)?;
     let record = Record::load(&launch_root(dir, role))?;
     let argv = (record.config.runtime == Runtime::Core).then(|| crate::core::launch_argv(&record));
@@ -116,7 +116,7 @@ fn peer(dir: &Path, role: &str) -> Result<Peer> {
     })
 }
 /// The bound pane/process must be exactly what this team directory launched.
-fn launched(dir: &Path, member: &message::Member) -> Result<()> {
+pub(super) fn launched(dir: &Path, member: &message::Member) -> Result<()> {
     let record = Record::load(&launch_root(dir, &member.context.registration.role))?;
     if !same_resource(&record, member) {
         return Err("bound Agent is not the resource launched by this team".into());

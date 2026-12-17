@@ -648,3 +648,95 @@ fn core_team_project_placement_without_role_tabs_skips_preflight_layout_read() {
     assert!(setup.record("worker").project.is_some());
     setup.stop().unwrap();
 }
+
+struct CoreCompactProxy<'a> {
+    inner: &'a Core<'a>,
+    status_state: Option<&'static str>,
+    fail_send: bool,
+    sends: std::cell::Cell<usize>,
+}
+impl Transport for CoreCompactProxy<'_> {
+    fn call(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+        match args.first().map(String::as_str) {
+            Some("get") => self.get_with_status(config, args),
+            Some("send") if self.fail_send => {
+                self.sends.set(self.sends.get() + 1);
+                Err("synthetic core send lost".into())
+            }
+            _ => self.inner.call(config, args),
+        }
+    }
+}
+impl CoreCompactProxy<'_> {
+    fn get_with_status(
+        &self,
+        config: &message::Config,
+        args: &[String],
+    ) -> crewmoor::Result<Value> {
+        let mut value = self.inner.call(config, args)?;
+        if let Some(state) = self.status_state {
+            value["reported"] = json!(true);
+            value["status"] = json!({"state": state});
+        }
+        Ok(value)
+    }
+}
+
+#[test]
+fn core_team_compact_accepts_idle_role_and_rejects_busy_or_unconfirmed() {
+    let setup = Setup::new();
+    setup.start().unwrap();
+    setup.session_start("lead", AgentKind::Claude, "lead-session");
+    setup.session_start("worker", AgentKind::Codex, "worker-session");
+    let core = Core::new(&setup);
+
+    // State unknown before native Stop -> rejected without sending.
+    let err = team::compact(&setup.team_dir(), "worker", &core)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not known to be idle"), "{err}");
+    assert!(core.sends.borrow().is_empty());
+
+    // Record native Stop -> core team compact submits one `/compact`.
+    let stop = json!({"session_id":"worker-session","cwd":setup.base(),"hook_event_name":"Stop"});
+    feedback::ingest(
+        &setup.base().join("registry"),
+        &setup.instance("worker"),
+        &AgentKind::Codex,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap();
+    let res = team::compact(&setup.team_dir(), "worker", &core).unwrap();
+    assert_eq!(res["transport"], "accepted");
+    assert_eq!(res["command"], "/compact");
+    assert_eq!(res["native_turn"], 0);
+    assert_eq!(core.sends.borrow().len(), 1);
+    assert_eq!(core.sends.borrow()[0][2], "/compact");
+
+    // Native core status showing `working` rejects even after an earlier Stop.
+    let busy = CoreCompactProxy {
+        inner: &core,
+        status_state: Some("working"),
+        fail_send: false,
+        sends: std::cell::Cell::new(0),
+    };
+    let err = team::compact(&setup.team_dir(), "worker", &busy)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("busy or blocked"), "{err}");
+    assert_eq!(core.sends.borrow().len(), 1);
+
+    // Core send failure reports SUBMISSION_UNCONFIRMED and never resends.
+    let fail = CoreCompactProxy {
+        inner: &core,
+        status_state: None,
+        fail_send: true,
+        sends: std::cell::Cell::new(0),
+    };
+    let err = team::compact(&setup.team_dir(), "worker", &fail)
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+    assert!(err.contains("do not automatically resend"), "{err}");
+    assert_eq!(fail.sends.get(), 1);
+}

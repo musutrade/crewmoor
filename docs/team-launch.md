@@ -553,3 +553,54 @@ real launch; a config without one decodable single-component name is refused
 before start. It refuses to run if that directory already exists. When it
 created the directory, the driver keeps the path even if `team start` fails part
 way, so the single stop still runs. It never scans other teams.
+
+## Role context compaction (`team compact`)
+
+Trigger native `/compact` on an idle owned role without manually switching panes:
+
+```text
+crewmoor team compact /absolute/TEAM_DIR ROLE
+```
+
+**Supported Agents & containers:** supports `antigravity`, `claude`, and `codex`
+across both **Herdr TUI** (`herdr agent prompt <pane> /compact`) and **Herdr App /
+`herdr-core`** (`terminal.send` with `text: "/compact", force: false, wait: false`).
+`opencode` is explicitly refused (no interactive terminal `/compact` protocol is
+verified for it).
+
+**Pre-submit safety & native-facts-only idle check:** before submitting any input,
+`team compact` validates `team.json`, role existence, owned launched resource and
+process/socket identity, registered native session and unchanged Hook state
+(`session-rejected` / halted roles are refused). Idle status is decided strictly
+from native facts—never from terminal screen text or screen detection:
+- Latest native Hook event for the bound session must be `Stop` (unknown state,
+  non-`Stop` events, or `SessionEnd` are refused).
+- For `antigravity`, the latest `Stop` must explicitly report `fullyIdle: true`,
+  no `PreInvocation` turn start may be newer than that `Stop`, and no unclaimed
+  `.pending` ticket may exist for that instance (unreadable/corrupt pending files
+  also fail closed).
+- If the container reports authoritative native status (`reported: true` on Core,
+  or `screen_detection_skipped: true` on TUI) as `working` or `blocked`, compact
+  is refused before submission.
+
+**Honest submission & no automatic resend:** on success `team compact` rechecks
+socket, session, and container/process identity and returns JSON with
+`transport: "accepted"` and `note: "native submission accepted; does not prove
+compaction completed"`. A post-submit transport error or identity recheck failure
+returns `message submission unconfirmed: ...; do not automatically resend`.
+
+**Verification scope:**
+- **Synthetic tests** (`tests/team.rs` and `tests/support/team_core_checks.rs`)
+  cover TUI and App/core idle acceptance (`claude`, `codex`, `antigravity`),
+  CLI entry, unknown/working/halted/pending-ticket/missing-role/`opencode`
+  refusals with zero terminal input, and unconfirmed single-attempt behavior.
+- **Controlled live verification** (isolated private `hc 0.1.23` core server +
+  fresh temporary workspace with `agy 1.5.32`, cleaned up immediately afterward)
+  confirmed: a single `terminal.send` of `"/compact"` executes immediately with
+  one Enter (no slash-autocomplete block), `PreInvocation` receives
+  `lastUserInput: "/compact"` (ordinary text, not misclassified as a ticket),
+  `Stop` fires with `fullyIdle: true`, `conversationId` stays identical before
+  and after compaction with zero `session-rejected`, and the existing fixed
+  `binding.json` continues delivering messages via `hook-injected`. Live `claude`
+  and `codex` terminal UI behavior and Herdr TUI live acceptance remain separate
+  authorized verification items.

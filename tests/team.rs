@@ -1989,3 +1989,284 @@ fn tui_post_submit_recheck_reports_unconfirmed_on_session_change_and_keeps_halt_
     );
     assert_eq!(sender_race.prompts.get(), 1);
 }
+
+fn record_stop(
+    setup: &Setup,
+    role: &str,
+    kind: AgentKind,
+    session: &str,
+    fully_idle: Option<bool>,
+) {
+    let payload = if kind == AgentKind::Antigravity {
+        let mut doc = json!({
+            "conversationId": session,
+            "cwd": setup.base(),
+            "hookEventName": "Stop"
+        });
+        if let Some(idle) = fully_idle {
+            doc["fullyIdle"] = json!(idle);
+        }
+        doc
+    } else {
+        json!({"session_id": session, "cwd": setup.base(), "hook_event_name": "Stop"})
+    };
+    let ok = feedback::ingest(
+        &setup.base().join("registry"),
+        &setup.instance(role),
+        &kind,
+        &serde_json::to_vec(&payload).unwrap(),
+    )
+    .is_ok();
+    assert!(ok);
+}
+
+struct CompactFailTransport {
+    prompts: std::cell::Cell<usize>,
+    not_started: bool,
+}
+impl message::Transport for CompactFailTransport {
+    fn call(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+        if args.get(1).map(String::as_str) == Some("prompt") {
+            self.prompts.set(self.prompts.get() + 1);
+            if self.not_started {
+                return Err(message::NotStarted.into());
+            }
+            return Err("synthetic compact transport failure".into());
+        }
+        Native.call(config, args)
+    }
+}
+
+#[test]
+fn team_compact_tui_accepts_idle_claude_codex_and_antigravity_and_keeps_binding() {
+    // Claude (lead) and Codex (worker) on TUI.
+    let setup = Setup::new();
+    setup.start().unwrap();
+    setup.native_state();
+    assert!(setup.session_start("lead", AgentKind::Claude, "lead-session", "startup"));
+    assert!(setup.session_start("worker", AgentKind::Codex, "worker-session", "startup"));
+    record_stop(&setup, "lead", AgentKind::Claude, "lead-session", None);
+    record_stop(&setup, "worker", AgentKind::Codex, "worker-session", None);
+
+    let lead_res = team::compact(&setup.team_dir(), "lead", &Native).unwrap();
+    assert_eq!(lead_res["transport"], "accepted");
+    assert_eq!(lead_res["command"], "/compact");
+    assert_eq!(lead_res["native_session"], "lead-session");
+    let sent: Value =
+        serde_json::from_slice(&fs::read(setup.socket.with_extension("submitted")).unwrap())
+            .unwrap();
+    assert_eq!(sent["args"][4], "/compact");
+
+    // Public CLI `crewmoor team compact TEAM_DIR ROLE` on Codex worker.
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["team", "compact"])
+        .arg(setup.team_dir())
+        .arg("worker")
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(cli_json["transport"], "accepted");
+    assert_eq!(cli_json["role"], "worker");
+
+    // Antigravity idle Stop (fullyIdle=true) succeeds and keeps fixed binding usable.
+    let agy_setup = Setup::new();
+    let binding = bind_antigravity(&agy_setup);
+    record_stop(
+        &agy_setup,
+        "worker",
+        AgentKind::Antigravity,
+        "worker-session",
+        Some(true),
+    );
+    let agy_res = team::compact(&agy_setup.team_dir(), "worker", &Native).unwrap();
+    assert_eq!(agy_res["transport"], "accepted");
+    assert_eq!(agy_res["command"], "/compact");
+    // Simulate agy's real PreInvocation("/compact") + idle Stop("/compact") with same session.
+    let pre = agy_hook::callback(
+        &binding.config.feedback_registry,
+        &binding.worker.context.instance,
+        "worker-session",
+        "/compact",
+    );
+    assert_eq!(pre, json!({}));
+    record_stop(
+        &agy_setup,
+        "worker",
+        AgentKind::Antigravity,
+        "worker-session",
+        Some(true),
+    );
+    let hook = agy_hook::HookTransport::new(&binding.worker.context.instance, "worker-session");
+    let msg = request("after-compact");
+    let receipt = message::send(&binding, &msg, &hook).unwrap();
+    assert_eq!(receipt.transport, "hook-injected");
+}
+
+#[test]
+fn team_compact_tui_rejects_unknown_working_halted_pending_opencode_and_missing_role() {
+    let setup = Setup::new();
+    let binding = bind_antigravity(&setup);
+    let submitted = setup.socket.with_extension("submitted");
+
+    // Missing team dir / missing role.
+    assert!(team::compact(&setup.base().join("missing"), "worker", &Native).is_err());
+    assert!(team::compact(&setup.team_dir(), "unknown-role", &Native).is_err());
+
+    // State unknown (only SessionStart, no Stop yet).
+    let err = team::compact(&setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not known to be idle"), "{err}");
+    assert!(!submitted.exists());
+
+    // Antigravity Stop with fullyIdle=false (working) -> rejected.
+    record_stop(
+        &setup,
+        "worker",
+        AgentKind::Antigravity,
+        "worker-session",
+        Some(false),
+    );
+    let err = team::compact(&setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("fullyIdle=false"), "{err}");
+    assert!(!submitted.exists());
+
+    // Antigravity Stop missing fullyIdle (unknown) -> rejected.
+    record_stop(
+        &setup,
+        "worker",
+        AgentKind::Antigravity,
+        "worker-session",
+        None,
+    );
+    let err = team::compact(&setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing fullyIdle"), "{err}");
+    assert!(!submitted.exists());
+
+    // Idle Stop followed by a newer PreInvocation (working) -> rejected.
+    record_stop(
+        &setup,
+        "worker",
+        AgentKind::Antigravity,
+        "worker-session",
+        Some(true),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let pre = agy_hook::callback(
+        &binding.config.feedback_registry,
+        &binding.worker.context.instance,
+        "worker-session",
+        "ordinary turn",
+    );
+    assert_eq!(pre, json!({}));
+    let err = team::compact(&setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("PreInvocation newer"), "{err}");
+    assert!(!submitted.exists());
+
+    // Idle Stop with an unclaimed pending ticket for this instance -> rejected.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    record_stop(
+        &setup,
+        "worker",
+        AgentKind::Antigravity,
+        "worker-session",
+        Some(true),
+    );
+    let ticket_dir = binding
+        .config
+        .feedback_registry
+        .join(crewmoor::message::antigravity::TICKET_DIRECTORY);
+    fs::create_dir_all(&ticket_dir).unwrap();
+    let pending = json!({
+        "recipient_instance": binding.worker.context.instance,
+        "expected_conversation_id": "worker-session",
+        "message_id": "m1",
+        "envelope": "body",
+        "created_ms": 1,
+        "expires_ms": u64::MAX
+    });
+    let pending_path = ticket_dir.join(format!("{}.pending", "a".repeat(32)));
+    fs::write(&pending_path, serde_json::to_vec(&pending).unwrap()).unwrap();
+    let err = team::compact(&setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("pending ticket"), "{err}");
+    assert!(!submitted.exists());
+    fs::remove_file(&pending_path).unwrap();
+
+    // Halted (session-rejected) role -> rejected.
+    let switched = json!({
+        "conversationId": "other-session",
+        "cwd": setup.base(),
+        "hookEventName": "SessionStart"
+    });
+    let _ = feedback::ingest(
+        &setup.base().join("registry"),
+        &setup.instance("worker"),
+        &AgentKind::Antigravity,
+        &serde_json::to_vec(&switched).unwrap(),
+    );
+    let err = team::compact(&setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("changed native session"), "{err}");
+    assert!(!submitted.exists());
+
+    // Unsupported agent (opencode) -> rejected cleanly before any terminal call.
+    let oc_setup = Setup::new();
+    let mut oc_team = oc_setup.team();
+    oc_team.roles[0].agent = AgentKind::OpenCode;
+    oc_team.roles[0].agent_version = "opencode v2.2.5".into();
+    oc_team.roles[0].agent_args.clear();
+    fs::create_dir_all(oc_setup.team_dir()).unwrap();
+    fs::write(
+        oc_setup.team_dir().join("team.json"),
+        serde_json::to_vec(&oc_team).unwrap(),
+    )
+    .unwrap();
+    let err = team::compact(&oc_setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not support opencode"), "{err}");
+    assert!(!oc_setup.socket.with_extension("submitted").exists());
+}
+
+#[test]
+fn team_compact_tui_surfaces_unconfirmed_without_auto_resend_on_transport_failure() {
+    let setup = Setup::new();
+    setup.start().unwrap();
+    setup.native_state();
+    assert!(setup.session_start("lead", AgentKind::Claude, "lead-session", "startup"));
+    assert!(setup.session_start("worker", AgentKind::Codex, "worker-session", "startup"));
+    record_stop(&setup, "worker", AgentKind::Codex, "worker-session", None);
+
+    let failed = CompactFailTransport {
+        prompts: std::cell::Cell::new(0),
+        not_started: false,
+    };
+    let err = team::compact(&setup.team_dir(), "worker", &failed)
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+    assert!(err.contains("do not automatically resend"), "{err}");
+    assert_eq!(failed.prompts.get(), 1);
+
+    let not_started = CompactFailTransport {
+        prompts: std::cell::Cell::new(0),
+        not_started: true,
+    };
+    let err = team::compact(&setup.team_dir(), "worker", &not_started).unwrap_err();
+    assert!(err.is::<message::NotStarted>());
+    assert_eq!(not_started.prompts.get(), 1);
+}

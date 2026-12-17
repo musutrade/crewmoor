@@ -2,6 +2,7 @@
 //! message binding (#9). One team directory per start; never reused or overwritten.
 mod bind;
 mod cli;
+mod compact;
 mod constraint;
 mod generate;
 mod model;
@@ -21,6 +22,7 @@ use std::{
 pub use bind::bind;
 use cli::USAGE;
 pub use cli::cli;
+pub use compact::compact;
 pub use constraint::update_constraint;
 pub use generate::validate_template;
 pub use model::{ANTIGRAVITY_START_STAGGER_ENV, AntigravityPacing, Clock, Role, Team};

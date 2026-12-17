@@ -16,6 +16,7 @@ use ticket::{Pending, Ticket, sweep, ticket_directory};
 use wake::Wake;
 
 pub(crate) use hook::hook;
+pub(crate) use ticket::has_pending_tickets;
 pub use ticket::{TICKET_DIRECTORY, revoke_instance};
 
 const INPUT_LIMIT: u64 = 1_048_576;
@@ -167,6 +168,29 @@ fn hook_working(registry: &Path, instance: &str, session: &str) -> bool {
     let stopped = feedback::journal::latest_idle_stop(registry, instance, session);
     invocation.conversation_id == session
         && stopped.is_ok_and(|stop| stop.is_none_or(|stop| invocation.received_ms > stop))
+}
+
+/// Whether this Antigravity instance recorded a `PreInvocation` turn start newer than `stop_ms`.
+pub(crate) fn has_active_invocation(
+    registry: &Path,
+    instance: &str,
+    session: &str,
+    stop_ms: u64,
+) -> Result<bool> {
+    let path = feedback::model::instance_dir(registry, instance)?.join(INVOCATION_FILE);
+    let Some(bytes) = read_optional(&path)? else {
+        return Ok(false);
+    };
+    let invocation: Invocation = serde_json::from_slice(&bytes)?;
+    Ok(invocation.conversation_id == session && invocation.received_ms > stop_ms)
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn last_invocation(registry: &Path, instance: &str) -> Result<Invocation> {
