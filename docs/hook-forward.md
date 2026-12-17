@@ -127,9 +127,15 @@ They are shared with the versioned
 directly in this dispatcher pane; there is no upstream Agent or extra forwarding
 layer. Publishing this source does not silently replace a global skill.
 
-1. **Stop is a notice.** A forwarded `Stop` or `SessionEnd` tells the dispatcher the
-   worker completed a turn. If there is nothing to do (e.g. no queued work), do **not**
-   reply. Replying would prompt the worker and trigger another Stop.
+1. **`SessionEnd` is a notice (normal `Stop` stays local).** Normal `Stop`
+   events are recorded locally without forwarding. A forwarded `SessionEnd`
+   (or OpenCode `permission.*`/`form.*` status notice) is only a native event
+   notification and does not prove business completion. If there is nothing to
+   do (e.g. no queued work), do **not** reply. Replying would prompt the worker
+   unnecessarily. Receivers distinguishing system notices from ordinary messages
+   must check the first line of the whole delivery (`【CrewMoor 系统通知】` vs
+   `【CrewMoor】`), and can always verify authoritative records with
+   `crewmoor feedback show`.
 
 2. **One reply per notice.** If the dispatcher does need to reply (assign next task,
    confirm receipt), send **at most one** reply per forwarded notice.
@@ -176,16 +182,22 @@ The following are **outside** this step:
 `tests/feedback_hook_forward.rs` covers:
 
 - Only bound workers forwarded; unbound instance is skipped.
-- Event filter: `SessionEnd` forwarded; `Stop` (all `fully_idle` /
-  `continuation_active` combinations), `SessionStart`, and `UserPromptSubmit`
-  recorded locally without forwarding (`session-rejected` from `SessionStart`,
-  `Stop`, `UserPromptSubmit`, or Antigravity `PreInvocation` still forwards as halt).
-- Halt exception: session-rejected forwarded with `system_halt_notification: true`.
-- Transport failure: the Stop is recorded, one `native-hook-unconfirmed` record is added,
+- Event filter: `SessionEnd` forwards to the dispatcher; normal `Stop` (all
+  `fully_idle` / `continuation_active` combinations), `SessionStart`, and
+  `UserPromptSubmit` are recorded locally without forwarding (`session-rejected`
+  from `SessionStart`, `Stop`, `UserPromptSubmit`, or Antigravity `PreInvocation`
+  still forwards as halt).
+- OpenCode system notice rendering: `permission.asked` and `form.created`
+  prompt for intervention, while `permission.replied`, `form.replied`, and
+  `form.cancelled` render as replied/cancelled status notices without asking
+  for duplicate intervention; all system notices omit `recipient_constraints`
+  and keep one compact `事实：{...}` line.
+- Halt exception: `session-rejected` forwards with `system_halt_notification: true`.
+- Transport failure: the `SessionEnd` is recorded, one `native-hook-unconfirmed` record is added,
   exactly one attempt is made, and a later normal send still works.
 - An exhausted forwarding deadline starts no native call and records `not-submitted`.
 - A failed append under a held lock forwards nothing and never resends an old rejection.
-- A Hook appended while the binding is read does not replace the forwarded Stop.
+- A Hook appended while the binding is read does not replace the forwarded `SessionEnd`.
 - An agent-report rejection is never forwarded as a Hook halt.
 - Halt sends keep the fixed worker→dispatcher direction (outsider and dispatcher senders are
   refused).
@@ -193,7 +205,7 @@ The following are **outside** this step:
 - Controlled public callback replay with synthetic OPEN/CLOSED issue responses, an
   assignment and a legacy dispatcher reference executes no `gh` or next-item send;
   the Rust poison-gh fixture has a manual-command positive control.
-- Subprocess integration: `crewmoor feedback hook` returns `{}\n`, records the Stop and forwards it;
+- Subprocess integration: `crewmoor feedback hook` returns `{}\n`, records the `SessionEnd` and forwards it;
   a failed forward prints one stderr line and adds one unconfirmed record.
 
 These are synthetic. Real acceptance is documented in

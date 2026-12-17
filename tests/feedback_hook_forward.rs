@@ -1354,3 +1354,36 @@ fn system_notice_distinguishes_halt_session_end_and_opencode_permission_and_form
     assert!(form.contains("\"form_1\""));
     assert!(!form.contains("── 角色约束 ──"));
 }
+
+#[test]
+fn opencode_replied_and_cancelled_events_show_actual_status_not_pending_requests() {
+    let cases = [
+        ("permission.replied", "OpenCode 权限已答复", "perm_2"),
+        ("form.replied", "OpenCode 表单已答复", "form_2"),
+        ("form.cancelled", "OpenCode 表单已取消", "form_3"),
+    ];
+    for (event, expected_title, item_id) in cases {
+        let rendered = render_system_sample(
+            event,
+            json!({
+                "feedback_instance": "inst-2",
+                "agent": "opencode",
+                "record": {
+                    "received_ms": 4,
+                    "source": "native-opencode",
+                    "event": event,
+                    "native_session_id": "ses_A",
+                    "native": {"data": {"id": item_id}}
+                }
+            }),
+        );
+        let expected_prefix =
+            format!("【CrewMoor 系统通知】worker → dispatcher · {expected_title}\n");
+        assert!(rendered.starts_with(&expected_prefix), "{rendered}");
+        assert!(rendered.contains("仅作状态通知"), "{rendered}");
+        assert!(!rendered.contains("需人工或调度介入"), "{rendered}");
+        assert!(!rendered.contains("── 角色约束 ──"), "{rendered}");
+        assert_eq!(rendered.matches("\n事实：").count(), 1, "{rendered}");
+        assert!(rendered.contains(item_id), "{rendered}");
+    }
+}

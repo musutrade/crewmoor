@@ -587,3 +587,129 @@ fn compact_and_json_cli_receipts_match_outcomes_and_never_suggest_resend() {
     assert!(unc_err.contains("结果未确认"), "{unc_err}");
     assert!(unc_err.contains("切勿自动重发"), "{unc_err}");
 }
+
+#[test]
+fn terminal_delivery_rejects_embedded_nul_and_paste_end_before_submission() {
+    let fixture = Fixture::new();
+    let binding = fixture.binding();
+    let nul_msg = Message {
+        id: "nul-1".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "before\0after".into(),
+    };
+    let nul_err = message::send(&binding, &nul_msg, &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(!nul_err.starts_with(message::SUBMISSION_UNCONFIRMED));
+    assert!(nul_err.contains("NUL"), "{nul_err}");
+    fixture.no_submission();
+
+    let paste_end_msg = Message {
+        id: "paste-1".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "before\x1b[201~after".into(),
+    };
+    let paste_err = message::send(&binding, &paste_end_msg, &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(!paste_err.starts_with(message::SUBMISSION_UNCONFIRMED));
+    assert!(paste_err.contains("ESC[201~"), "{paste_err}");
+    fixture.no_submission();
+
+    let normal = Message {
+        id: "ok-1".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "第一行\n```text\nliteral \\\\ backslash\n```".into(),
+    };
+    message::send(&binding, &normal, &Native).unwrap();
+    let wire = fixture.submitted()["args"][4].as_str().unwrap().to_owned();
+    assert!(wire.contains(&normal.content));
+}
+
+#[test]
+fn message_header_disambiguates_ids_containing_separator() {
+    let msg_with_sep = Message {
+        id: "a · 回复 b".into(),
+        from: "worker".into(),
+        to: "dispatcher".into(),
+        reply_to: None,
+        content: "body".into(),
+    };
+    let msg_with_reply = Message {
+        id: "a".into(),
+        from: "worker".into(),
+        to: "dispatcher".into(),
+        reply_to: Some("b".into()),
+        content: "body".into(),
+    };
+    let env_sep = message::Envelope {
+        team: "demo",
+        recipient_constraints: String::new(),
+        feedback_view: None,
+        message: &msg_with_sep,
+    };
+    let env_reply = message::Envelope {
+        team: "demo",
+        recipient_constraints: String::new(),
+        feedback_view: None,
+        message: &msg_with_reply,
+    };
+    let rendered_sep = env_sep.render().unwrap();
+    let rendered_reply = env_reply.render().unwrap();
+    let meta_sep = rendered_sep.lines().nth(1).unwrap();
+    let meta_reply = rendered_reply.lines().nth(1).unwrap();
+    assert_ne!(meta_sep, meta_reply);
+    assert_eq!(meta_sep, "团队 demo · 消息 \"a · 回复 b\"");
+    assert_eq!(meta_reply, "团队 demo · 消息 a · 回复 b");
+}
+
+#[test]
+fn compact_cli_distinguishes_tui_agent_blocked_from_unconfirmed_errors() {
+    let fixture = Fixture::new();
+    let binding = fixture.binding();
+    let binding_path = fixture.dir.path().join("binding-blocked.json");
+    let message_path = fixture.dir.path().join("message-blocked.json");
+    fs::write(&binding_path, serde_json::to_vec(&binding).unwrap()).unwrap();
+    fs::write(&message_path, serde_json::to_vec(&request()).unwrap()).unwrap();
+    let bp = binding_path.to_str().unwrap();
+    let mp = message_path.to_str().unwrap();
+
+    let mut state = json!({
+        "w1:p1": agent("codex", "codex-1", "w1:p1", "term_one"),
+        "w1:p2": agent("claude", "claude-1", "w1:p2", "term_two"),
+        "prompt_failure": "agent_blocked"
+    });
+    fixture.state(&state);
+    let blocked = run_send_cli(&["message", "send", "--compact", bp, mp]);
+    assert!(!blocked.status.success());
+    let err = String::from_utf8(blocked.stderr).unwrap();
+    assert!(err.contains("已拒绝 · 目标终端等待确认对话框"), "{err}");
+    assert!(err.contains("waiting for approval"), "{err}");
+    assert!(!err.contains("结果未确认"), "{err}");
+
+    let legacy = run_send_cli(&["message", "send", "--json", bp, mp]);
+    assert!(!legacy.status.success());
+    let legacy_err = String::from_utf8(legacy.stderr).unwrap();
+    assert!(
+        legacy_err.contains(message::SUBMISSION_UNCONFIRMED),
+        "{legacy_err}"
+    );
+    assert!(
+        legacy_err.contains("do not automatically resend"),
+        "{legacy_err}"
+    );
+
+    state["prompt_failure"] = json!("other_blocked");
+    fixture.state(&state);
+    let other = run_send_cli(&["message", "send", "--compact", bp, mp]);
+    assert!(!other.status.success());
+    let other_err = String::from_utf8(other.stderr).unwrap();
+    assert!(other_err.contains("结果未确认"), "{other_err}");
+    assert!(other_err.contains("切勿自动重发"), "{other_err}");
+}

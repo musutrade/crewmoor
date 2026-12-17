@@ -62,15 +62,14 @@ Agent 实际收到、guard 调用及配置生效；不能确认的事实报 unkn
 - `reply_to`：回复所针对的原消息 ID；新请求可省略或为 null，不填写角色名。
 - `content`：非空、至多 16384 字节的 UTF-8 文本。
 
-发送者把平铺 JSON 写入本批消息文件，再用任务给定的准确 CLI / binding 路径发送：
+发送者把平铺 JSON 写入本批消息文件，再用任务给定的准确 CLI / binding 路径发送（**每条消息仅执行一次**，在 `--compact` 与默认/`--json` 之间二选一，勿连续执行两条命令导致重复发送）：
 
 ```bash
-# 人类/Agent 推荐精简回执（单行展示双方角色、完整消息 ID 与实际传输结果）
 "$CREWMOOR" message send --compact "$BINDING" "$MESSAGE_FILE"
-
-# 默认或显式 --json 保持完整 Receipt JSON（脚本兼容）
-"$CREWMOOR" message send "$BINDING" "$MESSAGE_FILE"
 ```
+
+- 上述 `--compact` 适合人类/Agent，单行输出双方角色、完整消息 ID 与实际传输结果。
+- 需要脚本解析完整 `Receipt` JSON 时，改用不带 `--compact` 的默认形式或显式 `--json`：`"$CREWMOOR" message send --json "$BINDING" "$MESSAGE_FILE"`。
 
 不要把接收到的渲染文本或 `{"team":...,"message":...}` 信封作为发送文件。
 四种 Agent（Codex、Claude、OpenCode v2、Antigravity CLI）在 TUI 与 App/core 收到普通业务消息时，

@@ -1168,3 +1168,34 @@ fn concurrent_injection_wins_even_if_receiver_identity_changes_after_submit() {
     let receipt = fixture.send("race-inject-1", &racer).unwrap();
     assert_eq!(receipt.transport, "hook-injected");
 }
+
+#[test]
+fn tui_antigravity_reply_injects_roles_full_reply_to_and_verbatim_body_once() {
+    let fixture = Fixture::new("idle");
+    let transport = agy_hook::HookTransport::new(fixture.instance(), CONVERSATION);
+    let reply = Message {
+        id: "reply-tui-42".into(),
+        from: "worker".into(),
+        to: "dispatcher".into(),
+        reply_to: Some("req-tui-42".into()),
+        content: "中文回复\n```rust\nlet p = \"a\\\\b\";\n```\n含\x1b[201~原文".into(),
+    };
+    let receipt = message::send(&fixture.binding, &reply, &transport).unwrap();
+    assert_eq!(receipt.transport, "hook-injected");
+    let ticket = transport.ticket.take().unwrap();
+    assert!(ticket.starts_with("CM-"));
+    assert!(!ticket.contains("中文回复"));
+
+    let output = transport.reply.take().unwrap();
+    let injected = envelopes(&output);
+    assert_eq!(injected.len(), 1);
+    let delivered = &injected[0];
+    assert_eq!(delivered, &receipt.envelope.render().unwrap());
+    assert!(delivered.starts_with("【CrewMoor】worker → dispatcher\n"));
+    assert!(delivered.contains("团队 agy-ticket-test · 消息 reply-tui-42 · 回复 req-tui-42"));
+    assert!(delivered.contains(&reply.content));
+    assert_eq!(fixture.last_ticket(), ticket);
+    let prompts =
+        fs::read_to_string(fixture.binding.config.socket.with_extension("prompts")).unwrap();
+    assert_eq!(prompts.lines().count(), 1);
+}

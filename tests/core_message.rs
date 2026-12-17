@@ -776,3 +776,121 @@ fn core_halt_to_dispatcher_succeeds_after_worker_session_rejection() {
     assert!(receipt.native_turn.is_some());
     assert_eq!(fixture.sends().len(), 1);
 }
+
+#[test]
+fn core_terminal_rejects_embedded_nul_and_paste_end_before_submission() {
+    let fixture = Fixture::new();
+    let binding = fixture.bind();
+    let nul = Message {
+        id: "core-nul".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "a\0b".into(),
+    };
+    let nul_err = message::send(&binding, &nul, &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(!nul_err.starts_with(message::SUBMISSION_UNCONFIRMED));
+    assert!(fixture.sends().is_empty());
+
+    let paste_end = Message {
+        id: "core-paste".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "a\x1b[201~b".into(),
+    };
+    let paste_err = message::send(&binding, &paste_end, &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(!paste_err.starts_with(message::SUBMISSION_UNCONFIRMED));
+    assert!(fixture.sends().is_empty());
+}
+
+#[test]
+fn core_compact_cli_distinguishes_native_blocked_from_lost_reply() {
+    let fixture = Fixture::new();
+    let binding = fixture.bind();
+    let binding_path = fixture.dir.path().join("core-binding.json");
+    let message_path = fixture.dir.path().join("core-message.json");
+    fs::write(&binding_path, serde_json::to_vec(&binding).unwrap()).unwrap();
+    fs::write(&message_path, serde_json::to_vec(&request()).unwrap()).unwrap();
+    let bp = binding_path.to_str().unwrap();
+    let mp = message_path.to_str().unwrap();
+
+    fixture.state.lock().unwrap()["mode"] = json!("blocked");
+    let compact = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["message", "send", "--compact", bp, mp])
+        .output()
+        .unwrap();
+    assert!(!compact.status.success());
+    let err = String::from_utf8(compact.stderr).unwrap();
+    assert!(err.contains("已拒绝 · 目标终端等待确认对话框"), "{err}");
+    assert!(err.contains("native dialog needs attention"), "{err}");
+    assert!(!err.contains("结果未确认"), "{err}");
+
+    let legacy = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["message", "send", "--json", bp, mp])
+        .output()
+        .unwrap();
+    assert!(!legacy.status.success());
+    let legacy_err = String::from_utf8(legacy.stderr).unwrap();
+    assert!(
+        legacy_err.contains(message::SUBMISSION_UNCONFIRMED),
+        "{legacy_err}"
+    );
+    assert!(
+        legacy_err.contains("do not automatically resend"),
+        "{legacy_err}"
+    );
+
+    fixture.state.lock().unwrap()["mode"] = json!("lost");
+    let lost = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["message", "send", "--compact", bp, mp])
+        .output()
+        .unwrap();
+    assert!(!lost.status.success());
+    let lost_err = String::from_utf8(lost.stderr).unwrap();
+    assert!(lost_err.contains("结果未确认"), "{lost_err}");
+    assert!(lost_err.contains("切勿自动重发"), "{lost_err}");
+}
+
+#[test]
+fn core_antigravity_reply_delivers_roles_body_and_reply_to_in_single_hook_injection() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state["t1"]["reported"] = json!(true);
+        state["t1"]["status"] = json!({"app": "agy", "state": "working"});
+    }
+    let reply = Message {
+        id: "reply-core-77".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: Some("req-core-77".into()),
+        content: "核心回复\n含换行与\\反斜杠与\x1b[201~原文".into(),
+    };
+    let receipt = message::send(&binding, &reply, &ShortWindow).unwrap();
+    assert_eq!(receipt.transport, "ticket-queued");
+    let sends = fixture.sends();
+    assert_eq!(sends.len(), 1);
+    let ticket = sends[0]["text"].as_str().unwrap();
+    assert!(ticket.starts_with("CM-"));
+    assert!(!ticket.contains("核心回复"));
+
+    let output = agy_hook::callback(
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        "native-worker",
+        ticket,
+    );
+    let steps = output["injectSteps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1);
+    let text = steps[0]["userMessage"].as_str().unwrap();
+    assert_eq!(text, receipt.envelope.render().unwrap());
+    assert!(text.starts_with("【CrewMoor】dispatcher → worker\n"));
+    assert!(text.contains("团队 core-message-test · 消息 reply-core-77 · 回复 req-core-77"));
+    assert!(text.contains(&reply.content));
+}

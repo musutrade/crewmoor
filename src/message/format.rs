@@ -37,10 +37,27 @@ fn render_business(envelope: &Envelope<'_>) -> String {
 
 fn meta_line(envelope: &Envelope<'_>) -> String {
     let msg = envelope.message;
+    let id = format_id(&msg.id);
     match &msg.reply_to {
-        Some(reply) => format!("团队 {} · 消息 {} · 回复 {}", envelope.team, msg.id, reply),
-        None => format!("团队 {} · 消息 {}", envelope.team, msg.id),
+        Some(reply) => format!(
+            "团队 {} · 消息 {id} · 回复 {}",
+            envelope.team,
+            format_id(reply)
+        ),
+        None => format!("团队 {} · 消息 {id}", envelope.team),
     }
+}
+
+fn format_id(id: &str) -> String {
+    if id.chars().any(is_ambiguous_id_char) {
+        serde_json::to_string(id).unwrap_or_else(|_| format!("{id:?}"))
+    } else {
+        id.to_owned()
+    }
+}
+
+fn is_ambiguous_id_char(ch: char) -> bool {
+    matches!(ch, '·' | '"' | '\\') || ch.is_whitespace() || ch.is_control()
 }
 
 fn render_system(envelope: &Envelope<'_>, view: &FeedbackView) -> Result<String> {
@@ -48,14 +65,14 @@ fn render_system(envelope: &Envelope<'_>, view: &FeedbackView) -> Result<String>
     let fact = &view.fact;
     let event = system_event_name(fact, msg);
     let is_halt = is_halt_fact(fact);
-    let title = system_title(event, is_halt);
+    let (title, action) = system_spec(&msg.from, event, is_halt);
     let agent = fact["agent"].as_str().unwrap_or("unknown");
     let detail = system_detail(&msg.from, event, is_halt, fact);
-    let action = system_action(&msg.from, event, is_halt);
     let compact_fact = serde_json::to_string(fact)?;
+    let id = format_id(&msg.id);
     Ok(format!(
-        "{SYSTEM_PREFIX}{} → {} · {title}\n团队 {} · 角色 {}（{agent}） · 事件 {event} · 消息 {}\n{detail}\n建议动作：{action}\n{FACT_PREFIX}{compact_fact}",
-        msg.from, msg.to, envelope.team, msg.from, msg.id
+        "{SYSTEM_PREFIX}{} → {} · {title}\n团队 {} · 角色 {}（{agent}） · 事件 {event} · 消息 {id}\n{detail}\n建议动作：{action}\n{FACT_PREFIX}{compact_fact}",
+        msg.from, msg.to, envelope.team, msg.from
     ))
 }
 
@@ -69,18 +86,53 @@ fn system_event_name<'a>(fact: &'a Value, msg: &'a Message) -> &'a str {
         .unwrap_or(msg.content.as_str())
 }
 
-fn system_title(event: &str, is_halt: bool) -> &'static str {
+const SYSTEM_EVENT_SPECS: &[(&str, &str, &str)] = &[
+    (
+        "SessionEnd",
+        "会话结束",
+        "仅作通知，不等于业务完成；无后续任务时勿回复，确需处理至多回复一次",
+    ),
+    (
+        "permission.asked",
+        "OpenCode 权限请求",
+        "需人工或调度介入处理该 OpenCode 权限请求（详见下方结构化事实）",
+    ),
+    (
+        "permission.replied",
+        "OpenCode 权限已答复",
+        "仅作状态通知：该 OpenCode 权限请求已答复，无需重复处理（详见下方结构化事实）",
+    ),
+    (
+        "form.created",
+        "OpenCode 表单请求",
+        "需人工或调度介入处理该 OpenCode 表单请求（详见下方结构化事实）",
+    ),
+    (
+        "form.replied",
+        "OpenCode 表单已答复",
+        "仅作状态通知：该 OpenCode 表单请求已答复，无需重复处理（详见下方结构化事实）",
+    ),
+    (
+        "form.cancelled",
+        "OpenCode 表单已取消",
+        "仅作状态通知：该 OpenCode 表单已取消，无需继续处理（详见下方结构化事实）",
+    ),
+];
+
+fn system_spec(role: &str, event: &str, is_halt: bool) -> (&'static str, String) {
     if is_halt {
-        "停派（会话变化）"
-    } else if event == "SessionEnd" {
-        "会话结束"
-    } else if event.starts_with("permission.") {
-        "OpenCode 权限请求"
-    } else if event.starts_with("form.") {
-        "OpenCode 表单请求"
-    } else {
-        "原生事件"
+        return (
+            "停派（会话变化）",
+            format!("立即停止向 {role} 派工，向用户报告一次并等待决定，勿自动重发或恢复"),
+        );
     }
+    if let Some(&(_, title, action)) = SYSTEM_EVENT_SPECS
+        .iter()
+        .find(|&&(name, _, _)| name == event)
+    {
+        return (title, action.into());
+    }
+    ("原生事件", "请核对下方原生结构化事实后按需处理".into())
 }
 
 fn system_detail(role: &str, event: &str, is_halt: bool, fact: &Value) -> String {
@@ -105,20 +157,6 @@ fn system_detail(role: &str, event: &str, is_halt: bool, fact: &Value) -> String
     format!("会话：{session} · 实例：{instance} · 事件：{event}")
 }
 
-fn system_action(role: &str, event: &str, is_halt: bool) -> String {
-    if is_halt {
-        format!("立即停止向 {role} 派工，向用户报告一次并等待决定，勿自动重发或恢复")
-    } else if event == "SessionEnd" {
-        "仅作通知，不等于业务完成；无后续任务时勿回复，确需处理至多回复一次".into()
-    } else if event.starts_with("permission.") {
-        "需人工或调度介入处理该 OpenCode 权限请求（详见下方结构化事实）".into()
-    } else if event.starts_with("form.") {
-        "需人工或调度介入处理该 OpenCode 表单请求（详见下方结构化事实）".into()
-    } else {
-        "请核对下方原生结构化事实后按需处理".into()
-    }
-}
-
 /// Concise human-readable sender receipt for a successful send.
 pub fn format_receipt(receipt: &Receipt<'_>) -> String {
     let msg = receipt.envelope.message;
@@ -133,6 +171,24 @@ fn transport_label(transport: &str) -> &'static str {
         "hook-injected" => "Hook 已注入（原生 Hook 已注入，不代表已读、执行或完成）",
         _ => "已提交（不代表已读、执行或完成）",
     }
+}
+
+/// Concise human-readable sender receipt for a rejected or unconfirmed send,
+/// preserving explicit pre-write native refusals (`agent_blocked` / `blocked`).
+pub(crate) fn format_send_error_ref(
+    message: &Message,
+    error: &(dyn std::error::Error + 'static),
+) -> String {
+    if let Some(reason) = error
+        .downcast_ref::<super::SubmissionError>()
+        .and_then(super::SubmissionError::pre_write_refusal)
+    {
+        return format!(
+            "{} → {}  {}  已拒绝 · 目标终端等待确认对话框（{reason}）",
+            message.from, message.to, message.id
+        );
+    }
+    format_send_error(message, &error.to_string())
 }
 
 /// Concise human-readable sender receipt for a rejected or unconfirmed send.

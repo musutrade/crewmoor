@@ -420,7 +420,7 @@ fn core_uses_the_same_fixed_api_and_rejects_a_replaced_terminal_generation() {
         id: "core-one".into(),
         from: "sender".into(),
         to: "receiver".into(),
-        reply_to: None,
+        reply_to: Some("core-req-0".into()),
         content: "中文 \"原文\" \\路径\n保持".into(),
     };
     let receipt = message::send(&binding, &message, &container).unwrap();
@@ -428,7 +428,14 @@ fn core_uses_the_same_fixed_api_and_rejects_a_replaced_terminal_generation() {
     assert_eq!(receipt.native_prompt.unwrap().session_id, "ses_A");
     container.generation.set(2);
     assert!(message::send(&binding, &message, &container).is_err());
-    assert_eq!(posts(root.path()).len(), 1);
+    let rows = posts(root.path());
+    assert_eq!(rows.len(), 1);
+    let delivered = rows[0]["body"]["text"].as_str().unwrap();
+    assert_eq!(delivered, receipt.envelope.render().unwrap());
+    assert!(delivered.starts_with("【CrewMoor】sender → receiver\n"));
+    assert!(delivered.contains("团队 opencode-unit · 消息 core-one · 回复 core-req-0"));
+    assert!(delivered.contains(&message.content));
+    assert!(delivered.contains("OpenCode core 约束"));
     assert_eq!(binding.worker.native_session.as_deref(), Some("ses_A"));
 }
 

@@ -33,9 +33,7 @@ fn respond(args: &[String], socket: &std::path::Path, state: &Value) -> Result<(
         Some("get") => "agent_info",
         Some("prompt") => {
             record_prompt(args, socket)?;
-            if state["prompt_failure"] == true {
-                return Err("synthetic outcome unknown".into());
-            }
+            check_prompt_failure(state)?;
             if let Some(session) = state.get("prompt_session") {
                 agent["agent_session"]["value"] = session.clone();
             }
@@ -47,6 +45,24 @@ fn respond(args: &[String], socket: &std::path::Path, state: &Value) -> Result<(
         "{}",
         json!({"id":"fixture","result":{"type":kind,"agent":agent}})
     );
+    Ok(())
+}
+fn check_prompt_failure(state: &Value) -> Result<()> {
+    if state["prompt_failure"] == true {
+        return Err("synthetic outcome unknown".into());
+    }
+    if state["prompt_failure"] == "agent_blocked" {
+        eprintln!(
+            "{{\"error\":{{\"code\":\"agent_blocked\",\"message\":\"waiting for approval\"}}}}"
+        );
+        return Err("synthetic agent_blocked".into());
+    }
+    if state["prompt_failure"] == "other_blocked" {
+        eprintln!(
+            "{{\"error\":{{\"code\":\"prompt_failed\",\"message\":\"blocked by unknown state\"}}}}"
+        );
+        return Err("synthetic other_blocked".into());
+    }
     Ok(())
 }
 fn record_prompt(args: &[String], socket: &std::path::Path) -> Result<()> {
