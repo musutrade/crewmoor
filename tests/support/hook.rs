@@ -29,7 +29,8 @@ pub fn run(
     if let Some(bytes) = input {
         writer.take().unwrap().write_all(bytes).unwrap();
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Allow enough headroom for coverage-instrumented subprocess chains under parallel llvm-cov.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -37,7 +38,7 @@ pub fn run(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("hook callback did not exit within 10 s");
+            panic!("hook callback did not exit within 30 s");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
