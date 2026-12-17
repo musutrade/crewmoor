@@ -3,6 +3,7 @@ pub(crate) mod binding;
 mod cli;
 mod constraint;
 pub(crate) mod core;
+mod format;
 #[cfg(target_os = "linux")]
 mod size;
 mod transport;
@@ -11,6 +12,7 @@ pub(crate) mod tui;
 pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
+pub use format::{format_receipt, format_send_error};
 pub use transport::{Bounded, Native, NotStarted, Transport};
 /// Prefix of every send error raised after the native prompt call was made.
 pub const SUBMISSION_UNCONFIRMED: &str = "message submission unconfirmed";
@@ -40,8 +42,9 @@ pub struct Envelope<'a> {
     pub message: &'a Message,
 }
 impl Envelope<'_> {
-    fn encode(&self) -> Result<String> {
-        Ok(serde_json::to_string(self)?)
+    /// Render the envelope into the unified human-readable text delivered to the Agent.
+    pub fn render(&self) -> Result<String> {
+        format::render(self)
     }
 }
 #[derive(Debug, Serialize)]
@@ -94,8 +97,8 @@ pub fn send_halt_to_dispatcher<'a>(
     let recipient = route_halt(binding, message, transport)?;
     do_send(binding, recipient, message, None, true, transport)
 }
-/// Add a readable copy only for the feedback producer's explicitly supplied fact.
-/// System notices omit `recipient_constraints` and always serialize as compact single-line JSON.
+/// Add a readable notice only for the feedback producer's explicitly supplied fact.
+/// System notices omit `recipient_constraints` and carry one compact structured fact line.
 pub(crate) fn send_feedback<'a>(
     binding: &'a Binding,
     message: &'a Message,
@@ -175,7 +178,7 @@ fn do_send<'a>(
         feedback_view,
         message,
     };
-    let text = envelope.encode()?;
+    let text = envelope.render()?;
     match recipient.context.registration.agent {
         crate::config::AgentKind::OpenCode => {
             return send_opencode(binding, recipient, envelope, &text, is_halt, transport);

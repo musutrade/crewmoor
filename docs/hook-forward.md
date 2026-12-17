@@ -78,24 +78,33 @@ notification. There is no system deduplication; the dispatcher writes its halt r
 
 ### Message content
 
-Every forwarded message has `from = worker_role`, `to = dispatcher_role`,
-`reply_to = null`, and `content` is JSON:
+Every forwarded system notice has `from = worker_role`, `to = dispatcher_role`,
+`reply_to = null`, omits `recipient_constraints`, and renders under the trusted
+`【CrewMoor 系统通知】` header (only constructed by internal `send_feedback`
+from structured `FeedbackView`, never spoofable by ordinary business text):
 
-```json
-{
-  "feedback_instance": "<worker-uuid>",
-  "agent": "codex|claude|antigravity",
-  "record": { /* the journal Event that was written */ },
-  "system_halt_notification": true /* present only on halt */
-}
+```text
+【CrewMoor 系统通知】worker → dispatcher · 停派（会话变化）
+团队 sample · 角色 worker（codex） · 事件 Stop · 消息 <id>
+停派角色：worker · 原因：原生会话变化（old-session → new-session，来源 clear），原绑定已保留，未自动收养新会话
+建议动作：立即停止向 worker 派工，向用户报告一次并等待决定，勿自动重发或恢复
+事实：{"agent":"codex","feedback_instance":"<worker-uuid>","record":{...},"system_halt_notification":true}
 ```
 
-For halt notifications `system_halt_notification` is `true` and `record.source` is
-`"session-rejected"`.
+- Distinguishes **停派（会话变化）** (showing halted role, old→new session,
+  source and that the original binding is retained), **会话结束** (`SessionEnd`),
+  **OpenCode 权限请求** (`permission.*`), and **OpenCode 表单请求** (`form.*`).
+- Preserves all identifiers needed to act in the single compact `事实：{...}`
+  JSON line (`feedback_instance`, `agent`, `record`, and
+  `system_halt_notification: true` on halt) without duplicating JSON inside
+  `message.content` or repeating `recipient_constraints`.
+- `Receipt.envelope` still carries structured `feedback_view` (version 1) for
+  programmatic callers.
 
-The delivered envelope is compact single-line JSON with [version 1 `feedback_view`](feedback-view.md),
-omits `recipient_constraints` and `reply_to: null`, and puts a short summary (such as
-`"SessionEnd"` or `"halt: Stop"`) in `message.content` instead of duplicating the full JSON fact.
+**Verification scope:** `tests/feedback_hook_forward.rs`, `tests/core_message.rs`
+and `tests/agy_ticket.rs` verify the rendered system notice layout, halt/SessionEnd/OpenCode
+differentiation, anti-spoofing and single-fact delivery against synthetic
+transports; live Agent UI rendering remains separate real acceptance.
 
 ### Binding-ref
 

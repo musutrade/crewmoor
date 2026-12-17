@@ -101,22 +101,102 @@ must be nonblank and at most 16384 UTF-8 bytes.
 
 ```text
 crewmoor message send /absolute/binding.json /absolute/request.json
+crewmoor message send --compact /absolute/binding.json /absolute/request.json
 ```
 
-The delivered prompt is JSON containing `team` and `message`. To answer, the
-recipient creates its own message with `from: worker`, `to: dispatcher`, a new
-`id`, `reply_to: issue-9-request-001` and its authored content, then invokes the
-same send command with that reply file. The Agent or skill knows the shared
-binding/binary paths from the task instructions. CrewMoor never generates the
-business answer. Callers may also use the public Rust `message::send` function.
+**Unified readable delivery (Issue #106).** The sender still supplies the same
+flat JSON file (`id`, `from`, `to`, `reply_to`, `content`), and CrewMoor still
+builds the internal structured `Envelope` (`team`, `recipient_constraints`,
+`feedback_view`, `message`) returned in `Receipt` (Rust API and default/`--json`
+CLI output). What gets delivered to **all four Agents** (Codex, Claude,
+OpenCode v2 and Antigravity CLI) across **both containers** (Herdr TUI and
+Herdr App/core) is now one unified, body-first readable text payload instead of
+escaped compact JSON:
 
-Ordinary messages keep this exact compact envelope and String content, including
-JSON-looking text (blank `recipient_constraints` and `reply_to: null` are omitted).
-Only native system forwarding (`SessionEnd`, `session-rejected` halt, and OpenCode
-`permission.*`/`form.*` SSE notices) adds a versioned [`feedback_view`](feedback-view.md)
-alongside `message`, using compact single-line JSON without repeating `recipient_constraints`
-or duplicating the JSON fact inside `message.content`. Consumers rejecting unknown envelope
-fields need the documented additive-field migration. No content-based type detection occurs.
+**Before (legacy compact JSON):**
+```text
+{"team":"crewmoor","recipient_constraints":"（307字符调度员约束…）","message":{"id":"105-a1","from":"audit","to":"dispatcher","reply_to":"105-review","content":"发现两个高优先级问题。\n1. 切换主会话后仍然可以派工。\n2. Hook 写回失败仍然报告成功。"}}
+```
+
+**After (unified body-first display):**
+```text
+【CrewMoor】audit → dispatcher
+团队 crewmoor · 消息 105-a1 · 回复 105-review
+
+发现两个高优先级问题。
+1. 切换主会话后仍然可以派工。
+2. Hook 写回失败仍然报告成功。
+
+── 角色约束 ──
+（此处保留接收角色的完整约束）
+```
+
+- **Header:** uses the real team name, real role names and full message ID;
+  omits `· 回复 <reply_to>` when `reply_to` is absent or null.
+- **Body first:** keeps the exact original text verbatim (Chinese, raw newlines,
+  quotes, backslashes, Markdown, fenced code blocks and JSON-looking examples)
+  without summarizing, truncating or guessing message type from content.
+- **Constraints after body:** non-empty `recipient_constraints` appear verbatim
+  under `── 角色约束 ──` after the body without elevating instruction priority;
+  absent/blank constraints omit that block completely.
+- **Single copy:** each delivery carries one copy of the body (no duplicate
+  compact JSON alongside readable text).
+- **Trusted system notices (`【CrewMoor 系统通知】`):** only native system
+  forwarding (`SessionEnd`, `session-rejected` halt, and OpenCode
+  `permission.*`/`form.*`) constructs `FeedbackView` and renders the
+  `【CrewMoor 系统通知】` layout (leading with source role, native event,
+  recommended action and one compact `事实：{...}` JSON line without repeating
+  `recipient_constraints`). Ordinary business content can never emit
+  `【CrewMoor 系统通知】` or trigger system handling.
+
+**Concise sender receipts & JSON compatibility.**
+- Default `crewmoor message send BINDING MESSAGE` (and explicit `--json`)
+  preserves the complete `Receipt` JSON on stdout so existing scripts and
+  callers stay compatible.
+- `crewmoor message send --compact BINDING MESSAGE` prints a single concise
+  human-readable line containing both roles, the full message ID, and the exact
+  transport outcome:
+  - `已受理` (`accepted`) — native admission only; does not prove reading,
+    execution or completion.
+  - `已排队` (`ticket-queued`) — receiver busy; ticket remains pending, not
+    proof of execution or completion.
+  - `Hook 已注入` (`hook-injected`) — native Hook injected the message; does
+    not prove reading, execution or completion.
+  - `已拒绝 · <reason>` — pre-submit or Hook refusal (stderr, non-zero exit).
+  - `结果未确认 · <reason>（切勿自动重发）` — post-submit outcome unknown
+    (stderr, non-zero exit; explicitly warns never to auto-resend).
+
+**Native UI differences & multiline safety across Agents/containers.**
+- **Codex / Claude (Herdr TUI `herdr 0.9.5` & App/core `hc 0.1.23`):** CrewMoor
+  passes the single rendered multiline string as one literal `argv` element
+  (`herdr agent prompt`) or one JSON `terminal.send` payload (`hc`), checked
+  against Linux `MAX_ARG_STRLEN` on TUI before submission. Both containers use
+  atomic bracketed paste followed by a single Enter, preventing multiline text
+  from splitting into multiple prompts or triggering premature submissions.
+- **OpenCode v2 (`POST /api/session/<id>/prompt`):** sends the rendered text
+  directly via the bound main session's JSON HTTP API with zero terminal/PTY
+  involvement.
+- **Antigravity CLI (`agy 1.5.32`):** the terminal still receives only the
+  single-line opaque one-shot ticket `CM-<32 hex>` so business content is never
+  exposed before session verification. Per
+  [Google Antigravity `PreInvocation`](https://antigravity.google/docs/hooks/#preinvocation),
+  the raw terminal trigger line (`lastUserInput`) remains visible in the
+  terminal (CrewMoor does not promise to hide it); once verified, `injectSteps`
+  delivers the unified readable message to the model context.
+
+**Compatibility & migration for legacy compact-JSON wire consumers.**
+External scripts inspecting sent payloads should read `Receipt.envelope` from
+default/`--json` `crewmoor message send` stdout (unchanged schema). Automated
+system-notice consumers can parse the single compact `事实：{...}` JSON line
+at the end of `【CrewMoor 系统通知】` or query `crewmoor feedback show`
+directly. Agent prompts use the rendered text directly without JSON unwrapping.
+
+To answer, the recipient creates its own message with `from: worker`,
+`to: dispatcher`, a new `id`, `reply_to: issue-9-request-001` and its authored
+content, then invokes the same send command with that reply file. The Agent or
+skill knows the shared binding/binary paths from the task instructions.
+CrewMoor never generates the business answer. Callers may also use the public
+Rust `message::send` function.
 
 Before prompting, the entry checks the same socket instance and both fixed
 identities. It uses literal argv, with inherited Agent/container routing markers
@@ -360,14 +440,20 @@ constraint compliance and Hook enforcement remain separate evidence.
 
 ## Evidence
 
-`tests/message.rs` uses a Rust CLI transport fixture with fields checked against
-the installed schema. It exercises fixed identity binding, both message
-directions, literal text, request/reply correlation, changed identities/socket,
-native rejection and uncertain submission, environment isolation and the public
-CLI. These are synthetic transport tests; no real Agent is involved.
+**Synthetic verification scope:** `tests/message.rs`, `tests/core_message.rs`,
+`tests/agy_ticket.rs`, `tests/feedback_hook_forward.rs`, `tests/opencode_flow.rs`
+and `tests/team.rs` exercise the unified body-first rendering, system notice
+formatting and anti-spoofing, `--compact` and default/`--json` sender receipts,
+Chinese/multiline/quotes/backslashes/code blocks/JSON-looking bodies, empty vs
+long constraints, `reply_to` display, fixed identity binding, single submission
+per send, and all four Agents across TUI and App/core synthetic fixtures.
 
-The separately authorized actual existing TUI session exchange and its exact
-identities/results are recorded in [Issue #9 real acceptance](issue-evidence-index.md#issue-9).
+**Real UI verification scope:** live terminal rendering, bracketed-paste
+display inside real Codex/Claude/OpenCode/Antigravity UIs, actual native Hook
+injection appearance, and operator readability are separate live acceptance
+checks not proven by synthetic transport tests. The separately authorized
+actual existing TUI session exchange and its exact identities/results are
+recorded in [Issue #9 real acceptance](issue-evidence-index.md#issue-9).
 
 ## Existing herdr-core / App connection
 

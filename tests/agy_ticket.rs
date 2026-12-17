@@ -49,7 +49,7 @@ impl Transport for Clock {
 #[derive(Debug)]
 struct Sent {
     transport: &'static str,
-    envelope: Value,
+    envelope: String,
 }
 
 /// TUI pair: the dispatcher is the Antigravity receiver, the worker a Codex sender.
@@ -126,7 +126,7 @@ impl Fixture {
         let receipt = message::send(&self.binding, &message, transport)?;
         Ok(Sent {
             transport: receipt.transport,
-            envelope: json!(receipt.envelope),
+            envelope: receipt.envelope.render().unwrap(),
         })
     }
     fn registry(&self) -> &Path {
@@ -192,12 +192,12 @@ fn terminated(output: &Value) {
     assert!(!output.to_string().contains("synthetic business body"));
 }
 
-fn envelopes(output: &Value) -> Vec<Value> {
+fn envelopes(output: &Value) -> Vec<String> {
     output["injectSteps"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|step| serde_json::from_str(step["userMessage"].as_str().unwrap()).unwrap())
+        .map(|step| step["userMessage"].as_str().unwrap().to_owned())
         .collect()
 }
 
@@ -360,12 +360,17 @@ fn session_end_hook_forward_accepts_a_queued_ticket() {
     );
     let ticket = fixture.last_ticket();
     let output = fixture.claim(CONVERSATION, &ticket);
-    let envelope = &envelopes(&output)[0];
-    assert_eq!(
-        envelope["feedback_view"]["fact"]["record"]["event"],
-        "SessionEnd"
-    );
-    assert!(envelope.get("recipient_constraints").is_none());
+    let delivered = &envelopes(&output)[0];
+    assert!(delivered.starts_with("【CrewMoor 系统通知】worker → dispatcher · 会话结束\n"));
+    assert!(!delivered.contains("── 角色约束 ──"));
+    let fact_line = delivered
+        .lines()
+        .last()
+        .unwrap()
+        .strip_prefix("事实：")
+        .unwrap();
+    let fact: Value = serde_json::from_str(fact_line).unwrap();
+    assert_eq!(fact["record"]["event"], "SessionEnd");
     // The forward claim wait is capped at 6 s and never outruns the remaining forwarding budget.
     let generous = Bounded::new(Duration::from_secs(8));
     assert_eq!(generous.claim_window(), Duration::from_secs(6));
