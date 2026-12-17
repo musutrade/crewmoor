@@ -1427,89 +1427,160 @@ initial_prompt = "init-dev"
     assert_eq!(sends.get(), 1);
 }
 
+fn assert_static_rejection(
+    case: &str,
+    expected_subject: &str,
+    expected_reason: &str,
+    mutate: impl FnOnce(&Setup, &mut team::Team),
+) {
+    let setup = Setup::new();
+    let mut team = setup.team();
+    assert_eq!(team.roles[0].role, "worker");
+    mutate(&setup, &mut team);
+
+    let mut version_calls = 0usize;
+    let pre_err = team::preflight(&team, &mut |_| {
+        version_calls += 1;
+        Ok("1.2.3".into())
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(pre_err.contains(expected_subject), "{case}: {pre_err}");
+    assert!(pre_err.contains(expected_reason), "{case}: {pre_err}");
+    assert_eq!(
+        version_calls, 0,
+        "{case}: preflight must fail before version queries"
+    );
+
+    let mut launched = 0usize;
+    let start_err = team::start(team, setup.dir.path(), &mut no_layout, &mut |_, _| {
+        launched += 1;
+        unreachable!("static error must never reach launch")
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(start_err.contains(expected_subject), "{case}: {start_err}");
+    assert!(start_err.contains(expected_reason), "{case}: {start_err}");
+    assert!(
+        !start_err.contains("already launched"),
+        "{case}: must not partially launch dispatcher: {start_err}"
+    );
+    assert_eq!(launched, 0, "{case}");
+    assert!(
+        !setup.team_dir().exists(),
+        "{case}: team dir must not be created"
+    );
+    assert!(
+        !setup.dir.path().join("registry").exists(),
+        "{case}: feedback registry must not be created"
+    );
+    assert!(
+        setup.fakes.iter().all(|f| f.calls.borrow().is_empty()),
+        "{case}: no native container calls allowed"
+    );
+}
+
 #[test]
 fn team_preflight_and_start_reject_invalid_worker_static_config_before_any_write_or_launch() {
-    let cases = [
-        ("newline-prompt", "initial prompt"),
-        ("illegal-arg", "unsupported argument"),
-        ("missing-cwd", "cwd is not a directory"),
-        ("bad-agent-version", "invalid feedback identifier"),
-        ("wrong-opencode-options", "opencode options"),
-    ];
-    for (case, expected_reason) in cases {
-        let setup = Setup::new();
-        let mut team = setup.team();
-        assert_eq!(team.roles[0].role, "worker");
-        match case {
-            "newline-prompt" => team.roles[0].initial_prompt = Some("line1\nline2".into()),
-            "illegal-arg" => team.roles[0].agent_args = vec!["--invented-flag".into()],
-            "missing-cwd" => team.roles[0].cwd = setup.dir.path().join("missing-dir"),
-            "bad-agent-version" => team.roles[0].agent_version = "bad\nversion".into(),
-            _ => {
-                team.roles[0].opencode =
-                    Some(serde_json::from_value(json!({"agent": "build"})).unwrap());
-            }
-        }
-        let mut version_calls = 0usize;
-        let pre_err = team::preflight(&team, &mut |_| {
-            version_calls += 1;
-            Ok("fixture 1".into())
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(pre_err.contains("role worker"), "{case}: {pre_err}");
-        assert!(pre_err.contains(expected_reason), "{case}: {pre_err}");
-        assert_eq!(
-            version_calls, 0,
-            "{case}: preflight must fail before version queries"
-        );
-
-        let mut launched = 0usize;
-        let start_err = team::start(team, setup.dir.path(), &mut no_layout, &mut |_, _| {
-            launched += 1;
-            unreachable!("static error must never reach launch")
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(start_err.contains("role worker"), "{case}: {start_err}");
-        assert!(start_err.contains(expected_reason), "{case}: {start_err}");
-        assert!(
-            !start_err.contains("already launched"),
-            "{case}: must not partially launch dispatcher: {start_err}"
-        );
-        assert_eq!(launched, 0, "{case}");
-        assert!(
-            !setup.team_dir().exists(),
-            "{case}: team dir must not be created"
-        );
-        assert!(
-            !setup.dir.path().join("registry").exists(),
-            "{case}: feedback registry must not be created"
-        );
-        assert!(
-            setup.fakes.iter().all(|f| f.calls.borrow().is_empty()),
-            "{case}: no native container calls allowed"
-        );
-    }
+    assert_static_rejection(
+        "newline-prompt",
+        "role worker",
+        "initial prompt",
+        |_, team| {
+            team.roles[0].initial_prompt = Some("line1\nline2".into());
+        },
+    );
+    assert_static_rejection(
+        "illegal-arg",
+        "role worker",
+        "unsupported argument",
+        |_, team| {
+            team.roles[0].agent_args = vec!["--invented-flag".into()];
+        },
+    );
+    assert_static_rejection(
+        "missing-cwd",
+        "role worker",
+        "cwd is not a directory",
+        |setup, team| {
+            team.roles[0].cwd = setup.dir.path().join("missing-dir");
+        },
+    );
+    assert_static_rejection(
+        "bad-agent-version",
+        "role worker",
+        "invalid feedback identifier",
+        |_, team| {
+            team.roles[0].agent_version = "bad\nversion".into();
+        },
+    );
+    assert_static_rejection(
+        "wrong-opencode-options",
+        "role worker",
+        "opencode options",
+        |_, team| {
+            team.roles[0].opencode =
+                Some(serde_json::from_value(json!({"agent": "build"})).unwrap());
+        },
+    );
+    assert_static_rejection(
+        "non-v2-opencode",
+        "role worker",
+        "only OpenCode v2 is supported",
+        |_, team| {
+            team.roles[0].agent = AgentKind::OpenCode;
+            team.roles[0].agent_args.clear();
+            team.roles[0].agent_version = "1.2.3".into();
+        },
+    );
+    assert_static_rejection(
+        "bad-worker-label",
+        "role worker",
+        "label invalid",
+        |_, team| {
+            team.roles[0].label = Some("bad\nlabel".into());
+        },
+    );
+    assert_static_rejection(
+        "tui-worker-tab-id",
+        "role worker",
+        "tab_id needs runtime=core",
+        |_, team| {
+            team.roles[0].tab_id = Some("tb-worker".into());
+        },
+    );
+    assert_static_rejection(
+        "bad-role-name",
+        "\"Bad_Worker\"",
+        "name invalid",
+        |_, team| {
+            team.roles[0].role = "Bad_Worker".into();
+        },
+    );
+    assert_static_rejection(
+        "bad-workspace-label",
+        "workspace_label invalid",
+        "control",
+        |_, team| {
+            team.workspace_label = Some("bad\nws".into());
+        },
+    );
 
     // Valid config passes preflight version check and preserves dispatcher-first launch order.
     let setup = Setup::new();
-    let valid = setup.team();
-    let mut asked = Vec::new();
-    team::preflight(&valid, &mut |path| {
-        asked.push(path.to_path_buf());
-        Ok(if asked.len() == 1 {
-            "herdr 0.9.5"
-        } else {
-            "fixture 1"
-        }
-        .into())
-    })
-    .unwrap_err();
-    // Same FIXTURE binary is cached across runtime and agents; matching version passes.
     let mut same_version = setup.team();
     same_version.runtime_version = "fixture 1".into();
     team::preflight(&same_version, &mut |_| Ok("fixture 1".into())).unwrap();
+
+    // Valid OpenCode v2 passes preflight with matching version.
+    let mut opencode_v2 = setup.team();
+    opencode_v2.runtime_version = "opencode v2.2.5".into();
+    opencode_v2.roles[0].agent = AgentKind::OpenCode;
+    opencode_v2.roles[0].agent_args.clear();
+    opencode_v2.roles[0].agent_version = "opencode v2.2.5".into();
+    opencode_v2.roles[1].agent_version = "opencode v2.2.5".into();
+    team::preflight(&opencode_v2, &mut |_| Ok("opencode v2.2.5".into())).unwrap();
+
     let mut order = Vec::new();
     let mut next = 0;
     team::start(

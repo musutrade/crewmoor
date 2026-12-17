@@ -102,6 +102,7 @@ impl Team {
         // A validation-only copy: no instance is invented and no store is created.
         // The future team-start STATE is not a generation input; only absoluteness matters here.
         model::identifier(&role.agent_version)?;
+        crate::opencode::prepare::check_version(&role.agent, &role.agent_version)?;
         let mut config =
             self.launch_config(role, &self.feedback_registry, None, &Shared::default())?;
         config.resolve_target()?;
@@ -148,7 +149,8 @@ impl Team {
     /// Role names become path components; validate names and reminders before any write.
     fn validate_role_schemas(&self) -> Result<()> {
         for role in &self.roles {
-            crate::config::name(&role.role)?;
+            crate::config::name(&role.role)
+                .map_err(|error| format!("role {:?} name invalid: {error}", role.role))?;
             message::validate_constraint(role.message_constraint.as_deref()).map_err(|error| {
                 format!("role {} message_constraint invalid: {error}", role.role)
             })?;
@@ -161,15 +163,26 @@ impl Team {
     }
     /// Per-role tabs place core terminals in the existing App only; workspace_label is TUI-only.
     fn validate_tabs(&self) -> Result<()> {
-        if self.runtime != Runtime::Core && self.roles.iter().any(|r| r.tab_id.is_some()) {
-            return Err("role tab_id needs runtime=core".into());
+        if self.runtime != Runtime::Core
+            && let Some(role) = self.roles.iter().find(|r| r.tab_id.is_some())
+        {
+            return Err(format!("role {} tab_id needs runtime=core", role.role).into());
         }
         if self.runtime != Runtime::Tui && self.workspace_label.is_some() {
             return Err("workspace_label needs runtime=tui".into());
         }
-        let labels = self.roles.iter().filter_map(|r| r.label.as_ref());
-        for label in labels.chain(&self.workspace_label) {
-            crate::config::label(label)?;
+        self.validate_labels()
+    }
+    fn validate_labels(&self) -> Result<()> {
+        for role in &self.roles {
+            if let Some(label) = &role.label {
+                crate::config::label(label)
+                    .map_err(|error| format!("role {} label invalid: {error}", role.role))?;
+            }
+        }
+        if let Some(label) = &self.workspace_label {
+            crate::config::label(label)
+                .map_err(|error| format!("workspace_label invalid: {error}"))?;
         }
         Ok(())
     }
