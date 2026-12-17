@@ -1,12 +1,12 @@
 use super::{
-    AntigravityPacing, Clock, bind, constraint, generate, load, preflight, prompt, read, start,
-    stop, tabs,
+    AntigravityPacing, Clock, bind, compact, constraint, generate, load, preflight, prompt, read,
+    start, stop, tabs,
 };
 use crate::{Result, message, record::Record};
 use serde_json::Value;
 use std::{path::Path, time::Instant};
 
-pub(super) const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | bind TEAM_DIR WORKER | stop TEAM_DIR | constraint TEAM_DIR ROLE TEXT_FILE | rename-tabs TEAM_DIR";
+pub(super) const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | bind TEAM_DIR WORKER | stop TEAM_DIR | compact TEAM_DIR ROLE | constraint TEAM_DIR ROLE TEXT_FILE | rename-tabs TEAM_DIR";
 
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
@@ -26,6 +26,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Result<Value> {
         "start" => start_cli(rest),
         "bind" => bind_cli(rest),
         "stop" => stop_cli(rest),
+        "compact" => compact_cli(rest),
         "constraint" => constraint::cli(rest),
         "rename-tabs" => tabs::cli(rest),
         _ => Err(USAGE.into()),
@@ -53,6 +54,12 @@ fn stop_cli(args: &[String]) -> Result<Value> {
         return Err(USAGE.into());
     };
     stop(Path::new(dir), &mut stop_native)
+}
+fn compact_cli(args: &[String]) -> Result<Value> {
+    let [dir, role] = args else {
+        return Err(USAGE.into());
+    };
+    compact(Path::new(dir), role, &message::Native)
 }
 fn start_native(config: &str, state: &str) -> Result<Value> {
     let team = read(Path::new(config))?;

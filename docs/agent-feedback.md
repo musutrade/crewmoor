@@ -74,6 +74,12 @@ cap) have headroom to revoke unclaimed tickets, record unconfirmed notes and
 return their native JSON response. Apply a fresh `antigravity install` plan if
 an older CrewMoor block lacks `PreInvocation` or still uses shorter 2 s / 6 s
 timeouts. Run that plan with the `feedback_registry` used by the team.
+Controlled context compaction (`crewmoor team compact TEAM_DIR ROLE`) relies on
+these native `Stop` (`fullyIdle: true`), `PreInvocation`, and unchanged-session
+facts; on `agy 1.5.32`, `/compact` triggers `PreInvocation` with ordinary
+`lastUserInput: "/compact"` and finishes with an idle `Stop` on the same
+`conversationId` without changing the registered session or triggering
+`session-rejected`.
 
 ## Task and instance ownership
 

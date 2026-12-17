@@ -1,12 +1,12 @@
 pub mod antigravity;
-mod binding;
+pub(crate) mod binding;
 mod cli;
 mod constraint;
-mod core;
+pub(crate) mod core;
 #[cfg(target_os = "linux")]
 mod size;
 mod transport;
-mod tui;
+pub(crate) mod tui;
 
 pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;

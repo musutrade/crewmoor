@@ -553,3 +553,68 @@ real launch; a config without one decodable single-component name is refused
 before start. It refuses to run if that directory already exists. When it
 created the directory, the driver keeps the path even if `team start` fails part
 way, so the single stop still runs. It never scans other teams.
+
+## Role context compaction (`team compact`)
+
+Trigger native `/compact` on an idle owned role without manually switching panes:
+
+```text
+crewmoor team compact /absolute/TEAM_DIR ROLE
+```
+
+**Supported Agents & containers:** supports `antigravity`, `claude`, and `codex`
+across both **Herdr TUI** (`herdr agent prompt <pane> /compact`) and **Herdr App /
+`herdr-core`** (`terminal.send` with `text: "/compact", force: false, wait: false`,
+plus `if: "idle"` whenever `terminal.get` explicitly reports `reported: true` and
+`status.state == "idle"`; terminals reporting `done` or no native status keep the
+unconditional `force: false` send). `opencode` is explicitly refused (no
+interactive terminal `/compact` protocol is verified for it).
+
+**Pre-submit safety & native-facts-only idle check:** before submitting any input,
+`team compact` validates `team.json`, role existence, launch `Record::guard()`
+(store ownership file, server process, and launch-recorded socket inode),
+consistency across `team.json`, launch `record.json`, role `context.json` and
+feedback registry registration, registered native session and unchanged Hook state
+(`session-rejected` / halted roles are refused both before and after container
+observation). Idle status is decided strictly from native facts—never from
+terminal screen text or screen detection:
+- Latest native Hook event for the bound session must be `Stop` (unknown state,
+  non-`Stop` events, or `SessionEnd` are refused).
+- For `claude`, a native `Stop` reporting `background_tasks_count > 0` is refused
+  (having only `session_crons` does not prove running work and is not refused).
+- For `antigravity`, the latest `Stop` must explicitly report `fullyIdle: true`;
+  unclaimed `.pending` tickets for that instance are checked first (unreadable or
+  corrupt pending files fail closed), followed by `agy-invocation.json` (any
+  `PreInvocation` newer than that `Stop` or belonging to a different conversation
+  is refused).
+- If the container reports authoritative native status (`reported: true` on Core,
+  or `screen_detection_skipped: true` on TUI) as `working` or `blocked`, compact
+  is refused before submission.
+
+**Honest submission & no automatic resend:** on success `team compact` rechecks
+launch ownership/socket guard, container/process identity, and unchanged native
+session (including after the final container observation) and returns JSON with
+`transport: "accepted"` and `note: "native submission accepted; does not prove
+compaction completed"`. A post-submit transport error, `--if idle` mismatch, or
+identity/session recheck failure returns
+`message submission unconfirmed: ...; do not automatically resend`.
+
+**Verification scope:**
+- **Synthetic tests** (`tests/team.rs` and `tests/support/team_core_checks.rs`)
+  cover TUI and App/core idle acceptance (`claude`, `codex`, `antigravity`),
+  CLI entry, unknown/working/halted/pending-ticket/missing-role/`opencode`
+  refusals with zero terminal input, launch ownership & socket-inode guard,
+  team/record/context consistency, Claude `background_tasks` vs `session_crons`,
+  `agy` foreign-conversation `PreInvocation`, Core `--if idle` conditional send
+  and state-mismatch refusal, mid-query session halt during both first and final
+  `terminal.get`, and unconfirmed single-attempt behavior.
+- **Controlled live verification** (isolated private `hc 0.1.23` core server +
+  fresh temporary workspace with `agy 1.5.32`, cleaned up immediately afterward)
+  confirmed: a single `terminal.send` of `"/compact"` executes immediately with
+  one Enter (no slash-autocomplete block), `PreInvocation` receives
+  `lastUserInput: "/compact"` (ordinary text, not misclassified as a ticket),
+  `Stop` fires with `fullyIdle: true`, `conversationId` stays identical before
+  and after compaction with zero `session-rejected`, and the existing fixed
+  `binding.json` continues delivering messages via `hook-injected`. Live `claude`
+  and `codex` terminal UI behavior and Herdr TUI live acceptance remain separate
+  authorized verification items.

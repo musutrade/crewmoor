@@ -238,10 +238,15 @@ actual I/O/parse/delete failures; when revocation is incomplete `team stop`
 reports the failure while still stopping the role's owned container resource and
 remaining roles. Settled ticket files are removed opportunistically after one
 day. Actual processing and task completion still come from an authored reply or
-report. For App/core the CLI requires a native OSC 7501 `idle`, `working`, or
-`done` report and uses `terminal.send` with `force: false`. For `idle` or
-`working` it also passes the exact native `if` condition. The core refuses a
-permission dialog it reports as `blocked`. CrewMoor never resends automatically.
+report. Role context compaction (`crewmoor team compact TEAM_DIR ROLE`, see
+[team launch](team-launch.md#role-context-compaction-team-compact)) refuses to
+run while any unclaimed `.pending` ticket exists for that instance, leaves the
+fixed `binding.json` and `conversationId` intact, and never treats `accepted` as
+proof that compaction finished. For App/core the CLI requires a native OSC 7501
+`idle`, `working`, or `done` report and uses `terminal.send` with `force: false`.
+For `idle` or `working` it also passes the exact native `if` condition. The core
+refuses a permission dialog it reports as `blocked`. CrewMoor never resends
+automatically.
 
 ## Recipient constraints in the same submission
 

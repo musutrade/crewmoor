@@ -8,7 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
     pub instance: String,
@@ -19,7 +19,7 @@ pub struct Peer {
     pub launch: Option<Launch>,
 }
 /// What the team launched: the executable image and, for core terminals, the exact argv.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,7 +245,7 @@ fn capture_context(config: &Config, peer: &Peer) -> Result<(Context, String)> {
 fn default_runtime() -> Runtime {
     Runtime::Tui
 }
-pub(super) fn get(
+pub(crate) fn get(
     config: &Config,
     handle: &str,
     transport: &impl Transport,

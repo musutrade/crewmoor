@@ -221,6 +221,45 @@ pub(super) fn sweep(directory: &Path) {
     }
 }
 
+/// Check whether `instance` currently has any unclaimed `.pending` ticket.
+/// Unreadable or malformed `.pending` files return an error rather than falsely reporting none.
+pub(crate) fn has_pending_tickets(registry: &Path, instance: &str) -> Result<bool> {
+    let entries = match fs::read_dir(registry.join(TICKET_DIRECTORY)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        entries => entries?,
+    };
+    scan_pending_entries(entries, instance)
+}
+
+fn scan_pending_entries(entries: fs::ReadDir, instance: &str) -> Result<bool> {
+    for entry in entries {
+        if is_instance_pending(&entry?.path(), instance)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_instance_pending(path: &Path, instance: &str) -> Result<bool> {
+    if !path
+        .extension()
+        .is_some_and(|extension| extension == PENDING)
+    {
+        return Ok(false);
+    }
+    match fs::File::open(path) {
+        Ok(file) => parse_pending_match(file, instance),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn parse_pending_match(file: fs::File, instance: &str) -> Result<bool> {
+    let bytes = crate::fs_util::read_bounded(file, INPUT_LIMIT, "ticket")?;
+    let pending: Pending = serde_json::from_slice(&bytes)?;
+    Ok(pending.recipient_instance == instance)
+}
+
 /// Revoke every unclaimed ticket addressed to `instance`, e.g. when its team stops.
 /// Returns how many pending tickets were withdrawn; a claimed ticket is never touched.
 /// Unreadable, malformed or unremovable `.pending` files are reported as an error after

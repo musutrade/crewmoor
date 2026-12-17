@@ -177,6 +177,31 @@ fn enroll_session(path: &Path, context: &Context, session: &str, enroll: bool) -
     }
     model::write_new(path, &serde_json::to_vec(session)?)
 }
+/// Latest native Hook event the Agent reported for `session`.
+pub(crate) fn latest_native_event(
+    registry: &Path,
+    instance: &str,
+    session: &str,
+) -> Result<Option<Event>> {
+    let root = model::instance_dir(registry, instance)?;
+    let bytes = completed_bytes(&root)?;
+    find_latest_native(std::str::from_utf8(&bytes)?, session)
+}
+fn find_latest_native(text: &str, session: &str) -> Result<Option<Event>> {
+    for line in text.lines().rev() {
+        if let Some(event) = parse_native_for_session(line, session)? {
+            return Ok(Some(event));
+        }
+    }
+    Ok(None)
+}
+fn parse_native_for_session(line: &str, session: &str) -> Result<Option<Event>> {
+    if !line.contains("\"native-hook\"") || !line.contains(session) {
+        return Ok(None);
+    }
+    let event: Event = serde_json::from_str(line)?;
+    Ok((event.source == "native-hook" && event.native_session_id == session).then_some(event))
+}
 /// Time of the latest completed idle native Hook `Stop` the Agent reported for `session`.
 pub(crate) fn latest_idle_stop(
     registry: &Path,
