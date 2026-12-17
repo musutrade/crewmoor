@@ -24,9 +24,10 @@ are forwarded; the dispatcher's own events are never forwarded.
 
 The registered instance marker, Agent kind and established native session associate
 each Hook. The launch cwd corroborates only the first unknown-session main
-SessionStart. Later same-session Stop events from a parent or child cwd are
-recorded and forwarded normally. Foreign native sessions still write and forward
-session-rejected halt facts; other refused inputs leave sanitized hook-rejected
+SessionStart. Later same-session `SessionEnd` events from a parent or child cwd are
+recorded and forwarded normally (same-session `Stop` events stay local). Foreign
+native sessions on `Stop` or other Hook events still write and forward
+`session-rejected` halt facts; other refused inputs leave sanitized `hook-rejected`
 facts in `feedback show` and never forward an old record.
 
 **Record-first, forward-after.** The callback forwards exactly the record that its own
@@ -39,7 +40,7 @@ as a Hook halt.
 does not retry, writes one line to stderr, and appends one journal record:
 
 ```json
-{"source":"native-hook-unconfirmed","event":"Stop","native_session_id":"<record session>",
+{"source":"native-hook-unconfirmed","event":"SessionEnd","native_session_id":"<record session>",
  "native":{"forwarded_source":"native-hook","forwarded_received_ms":1793585462096,
            "halt":false,"error":"submission-unconfirmed"}}
 ```
@@ -78,24 +79,33 @@ notification. There is no system deduplication; the dispatcher writes its halt r
 
 ### Message content
 
-Every forwarded message has `from = worker_role`, `to = dispatcher_role`,
-`reply_to = null`, and `content` is JSON:
+Every forwarded system notice has `from = worker_role`, `to = dispatcher_role`,
+`reply_to = null`, omits `recipient_constraints`, and renders under the trusted
+`【CrewMoor 系统通知】` header (only constructed by internal `send_feedback`
+from structured `FeedbackView`, never spoofable by ordinary business text):
 
-```json
-{
-  "feedback_instance": "<worker-uuid>",
-  "agent": "codex|claude|antigravity",
-  "record": { /* the journal Event that was written */ },
-  "system_halt_notification": true /* present only on halt */
-}
+```text
+【CrewMoor 系统通知】worker → dispatcher · 停派（会话变化）
+团队 sample · 角色 worker（codex） · 事件 Stop · 消息 <id>
+停派角色：worker · 原因：原生会话变化（old-session → new-session，来源 clear），原绑定已保留，未自动收养新会话
+建议动作：立即停止向 worker 派工，向用户报告一次并等待决定，勿自动重发或恢复
+事实：{"agent":"codex","feedback_instance":"<worker-uuid>","record":{...},"system_halt_notification":true}
 ```
 
-For halt notifications `system_halt_notification` is `true` and `record.source` is
-`"session-rejected"`.
+- Distinguishes **停派（会话变化）** (showing halted role, old→new session,
+  source and that the original binding is retained), **会话结束** (`SessionEnd`),
+  **OpenCode 权限请求** (`permission.*`), and **OpenCode 表单请求** (`form.*`).
+- Preserves all identifiers needed to act in the single compact `事实：{...}`
+  JSON line (`feedback_instance`, `agent`, `record`, and
+  `system_halt_notification: true` on halt) without duplicating JSON inside
+  `message.content` or repeating `recipient_constraints`.
+- `Receipt.envelope` still carries structured `feedback_view` (version 1) for
+  programmatic callers.
 
-The delivered envelope is compact single-line JSON with [version 1 `feedback_view`](feedback-view.md),
-omits `recipient_constraints` and `reply_to: null`, and puts a short summary (such as
-`"SessionEnd"` or `"halt: Stop"`) in `message.content` instead of duplicating the full JSON fact.
+**Verification scope:** `tests/feedback_hook_forward.rs`, `tests/core_message.rs`
+and `tests/agy_ticket.rs` verify the rendered system notice layout, halt/SessionEnd/OpenCode
+differentiation, anti-spoofing and single-fact delivery against synthetic
+transports; live Agent UI rendering remains separate real acceptance.
 
 ### Binding-ref
 
@@ -118,9 +128,15 @@ They are shared with the versioned
 directly in this dispatcher pane; there is no upstream Agent or extra forwarding
 layer. Publishing this source does not silently replace a global skill.
 
-1. **Stop is a notice.** A forwarded `Stop` or `SessionEnd` tells the dispatcher the
-   worker completed a turn. If there is nothing to do (e.g. no queued work), do **not**
-   reply. Replying would prompt the worker and trigger another Stop.
+1. **`SessionEnd` is a notice (normal `Stop` stays local).** Normal `Stop`
+   events are recorded locally without forwarding. A forwarded `SessionEnd`
+   (or OpenCode `permission.*`/`form.*` status notice) is only a native event
+   notification and does not prove business completion. If there is nothing to
+   do (e.g. no queued work), do **not** reply. Replying would prompt the worker
+   unnecessarily. Receivers distinguishing system notices from ordinary messages
+   must check the first line of the whole delivery (`【CrewMoor 系统通知】` vs
+   `【CrewMoor】`), and can always verify authoritative records with
+   `crewmoor feedback show`.
 
 2. **One reply per notice.** If the dispatcher does need to reply (assign next task,
    confirm receipt), send **at most one** reply per forwarded notice.
@@ -167,16 +183,22 @@ The following are **outside** this step:
 `tests/feedback_hook_forward.rs` covers:
 
 - Only bound workers forwarded; unbound instance is skipped.
-- Event filter: `SessionEnd` forwarded; `Stop` (all `fully_idle` /
-  `continuation_active` combinations), `SessionStart`, and `UserPromptSubmit`
-  recorded locally without forwarding (`session-rejected` from `SessionStart`,
-  `Stop`, `UserPromptSubmit`, or Antigravity `PreInvocation` still forwards as halt).
-- Halt exception: session-rejected forwarded with `system_halt_notification: true`.
-- Transport failure: the Stop is recorded, one `native-hook-unconfirmed` record is added,
+- Event filter: `SessionEnd` forwards to the dispatcher; normal `Stop` (all
+  `fully_idle` / `continuation_active` combinations), `SessionStart`, and
+  `UserPromptSubmit` are recorded locally without forwarding (`session-rejected`
+  from `SessionStart`, `Stop`, `UserPromptSubmit`, or Antigravity `PreInvocation`
+  still forwards as halt).
+- OpenCode system notice rendering: `permission.asked` and `form.created`
+  prompt for intervention, while `permission.replied`, `form.replied`, and
+  `form.cancelled` render as replied/cancelled status notices without asking
+  for duplicate intervention; all system notices omit `recipient_constraints`
+  and keep one compact `事实：{...}` line.
+- Halt exception: `session-rejected` forwards with `system_halt_notification: true`.
+- Transport failure: the `SessionEnd` is recorded, one `native-hook-unconfirmed` record is added,
   exactly one attempt is made, and a later normal send still works.
 - An exhausted forwarding deadline starts no native call and records `not-submitted`.
 - A failed append under a held lock forwards nothing and never resends an old rejection.
-- A Hook appended while the binding is read does not replace the forwarded Stop.
+- A Hook appended while the binding is read does not replace the forwarded `SessionEnd`.
 - An agent-report rejection is never forwarded as a Hook halt.
 - Halt sends keep the fixed worker→dispatcher direction (outsider and dispatcher senders are
   refused).
@@ -184,7 +206,7 @@ The following are **outside** this step:
 - Controlled public callback replay with synthetic OPEN/CLOSED issue responses, an
   assignment and a legacy dispatcher reference executes no `gh` or next-item send;
   the Rust poison-gh fixture has a manual-command positive control.
-- Subprocess integration: `crewmoor feedback hook` returns `{}\n`, records the Stop and forwards it;
+- Subprocess integration: `crewmoor feedback hook` returns `{}\n`, records the `SessionEnd` and forwards it;
   a failed forward prints one stderr line and adds one unconfirmed record.
 
 These are synthetic. Real acceptance is documented in

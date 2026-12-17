@@ -7,7 +7,7 @@ use std::{
 };
 
 struct Controlled {
-    prompts: Mutex<Vec<Value>>,
+    prompts: Mutex<Vec<String>>,
     mode: &'static str,
 }
 impl Controlled {
@@ -24,10 +24,7 @@ impl Controlled {
 impl Transport for Controlled {
     fn call(&self, config: &Config, args: &[String]) -> Result<Value> {
         if args[..2] == ["agent", "prompt"] {
-            self.prompts
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str(&args[3]).unwrap());
+            self.prompts.lock().unwrap().push(args[3].clone());
             match self.mode {
                 "failed" => return Err(message::NotStarted.into()),
                 "unknown" => return Err("synthetic lost response".into()),
@@ -46,16 +43,26 @@ fn set(fixture: &Fixture, role: &str, text: &str) {
 fn assert_single(control: &Controlled, original: &Message, text: &str) {
     let prompts = control.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 1);
-    assert_eq!(
-        prompts[0]["message"],
-        serde_json::to_value(original).unwrap()
-    );
-    if text.is_empty() {
-        assert!(prompts[0].get("recipient_constraints").is_none());
+    let wire = &prompts[0];
+    assert!(wire.starts_with(&format!(
+        "【CrewMoor】{} → {}\n",
+        original.from, original.to
+    )));
+    assert!(wire.contains(&format!("消息 {}", original.id)));
+    if let Some(reply) = &original.reply_to {
+        assert!(wire.contains(&format!("· 回复 {reply}")));
     } else {
-        assert_eq!(prompts[0]["recipient_constraints"], text);
+        assert!(!wire.contains("· 回复 "));
     }
-    assert!(prompts[0].get("feedback_view").is_none());
+    let body_pos = wire.find(&original.content).unwrap();
+    if text.is_empty() {
+        assert!(!wire.contains("── 角色约束 ──"));
+    } else {
+        let header_pos = wire.find("── 角色约束 ──\n").unwrap();
+        assert!(body_pos < header_pos, "body must precede constraints");
+        assert!(wire[header_pos..].ends_with(text));
+    }
+    assert!(!wire.starts_with("【CrewMoor 系统通知】"));
 }
 
 #[test]
@@ -343,28 +350,19 @@ fn native_failed_unknown_and_accepted_are_single_submission_without_followup_or_
 fn json_expansion_is_checked_against_final_tui_argument_limit_before_submit() {
     let fixture = Fixture::new();
     let binding = fixture.binding();
-    // Both raw fields are legal, but JSON encodes each byte as six ASCII bytes.
+    // Without JSON escaping, max-length raw fields fit well under Linux MAX_ARG_STRLEN.
     let text = "\u{0001}".repeat(16_384);
     set(&fixture, "worker", &text);
     let original = Message {
-        content: text,
+        content: text.clone(),
         ..request()
     };
     let control = Controlled::new("");
     let result = message::send(&binding, &original, &control);
     let limit = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize * 32;
-    if 16_384 * 12 > limit {
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("single-argument limit")
-        );
-        assert_eq!(control.count(), 0);
-    } else {
-        assert!(result.is_ok());
-        assert_eq!(control.count(), 1);
-    }
+    assert!(16_384 * 2 + 256 < limit);
+    assert!(result.is_ok());
+    assert_single(&control, &original, &text);
 }
 
 #[test]

@@ -213,10 +213,6 @@ impl Fixture {
         self.trace.submissions.get()
     }
 
-    fn last_envelope(&self) -> Value {
-        serde_json::from_str(&self.last_text()).unwrap()
-    }
-
     fn last_text(&self) -> String {
         let submitted: Value = serde_json::from_slice(
             &fs::read(self.binding.config.socket.with_extension("submitted")).unwrap(),
@@ -228,24 +224,19 @@ impl Fixture {
 
     fn last_message_content(&self) -> Value {
         let text = self.last_text();
-        assert!(!text.contains('\n'), "system notice must be single-line");
-        let envelope = self.last_envelope();
         assert!(
-            envelope.get("recipient_constraints").is_none(),
+            text.starts_with("【CrewMoor 系统通知】worker → dispatcher · "),
+            "unexpected system notice header: {text}"
+        );
+        assert!(
+            !text.contains("── 角色约束 ──"),
             "system notice must omit recipient_constraints"
         );
-        assert!(envelope["message"].get("reply_to").is_none());
-        assert_eq!(envelope["feedback_view"]["version"], 1);
-        let fact = envelope["feedback_view"]["fact"].clone();
+        let fact_line = text.lines().last().unwrap().strip_prefix("事实：").unwrap();
+        let fact: Value = serde_json::from_str(fact_line).unwrap();
         assert!(fact.get("task").is_none());
         assert!(fact.get("evidence").is_none());
-        let expected_content = if fact["system_halt_notification"] == true {
-            format!("halt: {}", fact["record"]["event"].as_str().unwrap())
-        } else {
-            assert!(fact.get("system_halt_notification").is_none());
-            fact["record"]["event"].as_str().unwrap().to_owned()
-        };
-        assert_eq!(envelope["message"]["content"], expected_content);
+        assert_system_notice_kind(&text, &fact);
         fact
     }
 
@@ -350,18 +341,14 @@ fn forwarded_system_notices_use_slim_compact_wire_without_constraints_or_duplica
     let fixture = Fixture::new();
     assert!(fixture.worker_hook("SessionEnd"));
     let text = fixture.last_text();
-    assert!(!text.contains('\n'));
-    assert!(!text.contains("\"feedback_view\": {"));
+    assert!(text.starts_with("【CrewMoor 系统通知】worker → dispatcher · 会话结束\n"));
+    assert!(text.contains("团队 hook-forward-test · 角色 worker（codex） · 事件 SessionEnd"));
+    assert!(!text.contains("── 角色约束 ──"));
+    assert_eq!(text.matches("事实：").count(), 1);
     let fact = fixture.last_message_content();
     assert_eq!(fact["record"]["source"], "native-hook");
     assert_eq!(fact["record"]["event"], "SessionEnd");
     assert_eq!(fact["record"], fixture.events()[0]);
-    let wire = fixture.last_envelope();
-    assert_eq!(wire["message"]["from"], "worker");
-    assert_eq!(wire["message"]["to"], "dispatcher");
-    assert_eq!(wire["message"]["content"], "SessionEnd");
-    assert!(wire["message"].get("reply_to").is_none());
-    assert!(wire.get("recipient_constraints").is_none());
 }
 
 #[test]
@@ -1279,4 +1266,124 @@ fn antigravity_session_start_caps_oversized_forward_budget_below_outer_timeout()
     );
     assert_eq!(prompt_attempts(&fixture), 1);
     assert_eq!(count_pending_tickets(fixture.dir.path()), 0);
+}
+
+fn assert_system_notice_kind(text: &str, fact: &Value) {
+    if fact["system_halt_notification"] == true {
+        assert!(text.contains("停派（会话变化）"), "{text}");
+        assert!(text.contains("原绑定已保留"), "{text}");
+    } else {
+        assert!(fact.get("system_halt_notification").is_none());
+        assert!(text.contains("会话结束"), "{text}");
+    }
+}
+
+fn render_system_sample(event: &str, fact: Value) -> String {
+    let msg = crewmoor::message::Message {
+        id: format!("sys-{event}"),
+        from: "worker".into(),
+        to: "dispatcher".into(),
+        reply_to: None,
+        content: event.into(),
+    };
+    let envelope = crewmoor::message::Envelope {
+        team: "demo",
+        recipient_constraints: String::new(),
+        feedback_view: Some(crewmoor::message::FeedbackView { version: 1, fact }),
+        message: &msg,
+    };
+    envelope.render().unwrap()
+}
+
+#[test]
+fn system_notice_distinguishes_halt_session_end_and_opencode_permission_and_form() {
+    let halt = render_system_sample(
+        "Stop",
+        json!({
+            "feedback_instance": "inst-1",
+            "agent": "codex",
+            "system_halt_notification": true,
+            "record": {
+                "received_ms": 1,
+                "source": "session-rejected",
+                "event": "Stop",
+                "native_session_id": "new-s",
+                "native": {"associated_session": "old-s", "source": "clear"}
+            }
+        }),
+    );
+    assert!(halt.starts_with("【CrewMoor 系统通知】worker → dispatcher · 停派（会话变化）\n"));
+    assert!(halt.contains("停派角色：worker"));
+    assert!(halt.contains("old-s → new-s"));
+    assert!(halt.contains("原绑定已保留"));
+    assert!(!halt.contains("── 角色约束 ──"));
+
+    let perm = render_system_sample(
+        "permission.asked",
+        json!({
+            "feedback_instance": "inst-2",
+            "agent": "opencode",
+            "record": {
+                "received_ms": 2,
+                "source": "native-opencode",
+                "event": "permission.asked",
+                "native_session_id": "ses_A",
+                "native": {"data": {"id": "perm_1", "action": "edit"}}
+            }
+        }),
+    );
+    assert!(perm.starts_with("【CrewMoor 系统通知】worker → dispatcher · OpenCode 权限请求\n"));
+    assert!(perm.contains("\"perm_1\""));
+    assert!(!perm.contains("── 角色约束 ──"));
+
+    let form = render_system_sample(
+        "form.created",
+        json!({
+            "feedback_instance": "inst-2",
+            "agent": "opencode",
+            "record": {
+                "received_ms": 3,
+                "source": "native-opencode",
+                "event": "form.created",
+                "native_session_id": "ses_A",
+                "native": {"data": {"form": {"id": "form_1", "title": "Confirm"}}}
+            }
+        }),
+    );
+    assert!(form.starts_with("【CrewMoor 系统通知】worker → dispatcher · OpenCode 表单请求\n"));
+    assert!(form.contains("\"form_1\""));
+    assert!(!form.contains("── 角色约束 ──"));
+}
+
+#[test]
+fn opencode_replied_and_cancelled_events_show_actual_status_not_pending_requests() {
+    let cases = [
+        ("permission.replied", "OpenCode 权限已答复", "perm_2"),
+        ("form.replied", "OpenCode 表单已答复", "form_2"),
+        ("form.cancelled", "OpenCode 表单已取消", "form_3"),
+    ];
+    for (event, expected_title, item_id) in cases {
+        let rendered = render_system_sample(
+            event,
+            json!({
+                "feedback_instance": "inst-2",
+                "agent": "opencode",
+                "record": {
+                    "received_ms": 4,
+                    "source": "native-opencode",
+                    "event": event,
+                    "native_session_id": "ses_A",
+                    "native": {"data": {"id": item_id}}
+                }
+            }),
+        );
+        let expected_prefix =
+            format!("【CrewMoor 系统通知】worker → dispatcher · {expected_title}\n");
+        assert!(rendered.starts_with(&expected_prefix), "{rendered}");
+        assert!(rendered.contains("仅作状态通知"), "{rendered}");
+        assert!(!rendered.contains("需人工或调度介入"), "{rendered}");
+        assert!(!rendered.contains("── 角色约束 ──"), "{rendered}");
+        assert_eq!(rendered.matches("\n事实：").count(), 1, "{rendered}");
+        assert!(rendered.contains(item_id), "{rendered}");
+    }
 }

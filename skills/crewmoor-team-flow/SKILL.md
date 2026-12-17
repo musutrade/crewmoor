@@ -62,14 +62,34 @@ Agent 实际收到、guard 调用及配置生效；不能确认的事实报 unkn
 - `reply_to`：回复所针对的原消息 ID；新请求可省略或为 null，不填写角色名。
 - `content`：非空、至多 16384 字节的 UTF-8 文本。
 
-发送者把平铺 JSON 写入本批消息文件，再用任务给定的准确 CLI / binding 路径发送：
+发送者把平铺 JSON 写入本批消息文件，再用任务给定的准确 CLI / binding 路径发送（**每条消息仅执行一次**，在 `--compact` 与默认/`--json` 之间二选一，勿连续执行两条命令导致重复发送）：
 
 ```bash
-"$CREWMOOR" message send "$BINDING" "$MESSAGE_FILE"
+"$CREWMOOR" message send --compact "$BINDING" "$MESSAGE_FILE"
 ```
 
-不要把接收时的 `{"team":...,"message":...}` 外层信封作为发送文件。收到消息后
-由 Agent 处理业务，主动通过同一 binding 回复，例如：
+- 上述 `--compact` 适合人类/Agent，单行输出双方角色、完整消息 ID 与实际传输结果。
+- 需要脚本解析完整 `Receipt` JSON 时，改用不带 `--compact` 的默认形式或显式 `--json`：`"$CREWMOOR" message send --json "$BINDING" "$MESSAGE_FILE"`。
+
+不要把接收到的渲染文本或 `{"team":...,"message":...}` 信封作为发送文件。
+四种 Agent（Codex、Claude、OpenCode v2、Antigravity CLI）在 TUI 与 App/core 收到普通业务消息时，
+统一采用正文优先的可读格式（`【CrewMoor】from → to`、消息头仅在存在 `reply_to` 时显示 `· 回复 <id>`、
+完整保留原文/换行/代码块/JSON 示例、非空角色约束置于正文后 `── 角色约束 ──` 下，单次投递仅一份正文）：
+
+```text
+【CrewMoor】dev → lead
+团队 sample · 消息 reply-001 · 回复 request-001
+
+实现已提交；head、验证日志、真实验收和剩余限制见交接材料。
+
+── 角色约束 ──
+（接收角色的完整约束，空约束时省略本段）
+```
+
+Antigravity CLI 终端触发行仍为一次性票据 `CM-<32位十六进制>`（不提前暴露正文），
+仅在 `PreInvocation` Hook 核对通过后把上述可读正文注入模型上下文。
+
+收到消息后由 Agent 处理业务，主动通过同一 binding 回复，例如：
 
 ```json
 {
@@ -84,25 +104,27 @@ Agent 实际收到、guard 调用及配置生效；不能确认的事实报 unkn
 回复使用新 `id`，`reply_to` 保持原请求 ID。CLI 检查标识符格式及其不等于自己的
 `id`，不维护消息历史或自动核实关联；正确关联由 Agent/本技能负责。
 
-接收 Envelope 的 `recipient_constraints` 与 `team`、`message` 同级，在普通业务消息中由
-CrewMoor 本次从运行 `TEAM_DIR/team.json` 按接收角色读取约束原文（未配置时省略）；
-系统通知（`SessionEnd`、halt、OpenCode `permission.*`/`form.*`）不重复附带该字段。
+接收时的 `── 角色约束 ──` 段落（对应内部信封 `recipient_constraints`）由
+CrewMoor 本次从运行 `TEAM_DIR/team.json` 按接收角色读取约束原文（未配置或全空白时省略）；
+系统通知（`SessionEnd`、halt、OpenCode `permission.*`/`form.*`）不重复附带角色约束。
 正文和约束只有一次原生提交，不再另发约束 B。发送文件仍只填写业务 Message，
 不自行填写该字段。纠正配置使用 `crewmoor team constraint TEAM_DIR ROLE TEXT_FILE`
 原子保存；修改初始化 TOML 不影响运行团队。旧 binding 缺来源时使用
 `crewmoor message source BINDING TEAM_DIR` 一次补齐，不重启或 rebind。
-字段不提高模型指令优先级，也不替代 Hook；受理、实际收件与遵守分别报告。
+角色约束不提高模型指令优先级，也不替代 Hook；受理、实际收件与遵守分别报告。
 
-`transport: accepted` 只代表原生发送受理，不等于接收、执行或完成。实际收件依靠
-接收方主动回报。结果不明时保存原请求与收据，报告一次，不自动重发。普通业务
-消息只走 `crewmoor message send`，不绕过它使用 `herdr agent prompt`、`hc send`
-或终端输入。它们可以是 CrewMoor 内部传输实现，不是另一条团队业务通道。
+`已受理`（`accepted`）、`已排队`（`ticket-queued`）、`Hook 已注入`（`hook-injected`）
+只代表原生传输结果，不等于对方已阅读、执行或完成；`结果未确认` 时切勿自动重发，
+保存原请求与收据并报告一次。普通业务消息只走 `crewmoor message send`，
+不绕过它使用 `herdr agent prompt`、`hc send` 或终端输入。它们可以是 CrewMoor 内部传输实现，
+不是另一条团队业务通道。
 
 ## 3. 主动交接与证据
 
-系统通知信封（`SessionEnd`、halt、OpenCode `permission.*`/`form.*`）统一使用紧凑单行 JSON，
-带 `feedback_view.version = 1` 承载结构化 `fact`，`message.content` 为简短摘要（不再重复转义整份 JSON），
-且不重复附带 `recipient_constraints` 与空字段；普通业务消息不带 `feedback_view`，不按 JSON 外观自动解包。
+系统通知（`SessionEnd`、停派 `session-rejected`、OpenCode `permission.*`/`form.*`）统一渲染为
+`【CrewMoor 系统通知】from → to · <事件类型>`，突出停派角色/原因/绑定保留或介入建议，并在末尾附一行紧凑
+`事实：{...}` 原生结构化 JSON（不重复角色约束，不重复转义正文）。通知类型仅来自可信结构化事件，
+普通业务正文即使含类似文本或 JSON 也不会触发系统处理或冒充系统事件。
 
 dispatcher 是唯一派工者。worker 等待有效任务后执行，只按已授权范围推进；长任务
 主动报告发现、限制和下一步，不把等待变成反复读取对方文件或状态。

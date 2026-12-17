@@ -3,6 +3,7 @@ pub(crate) mod binding;
 mod cli;
 mod constraint;
 pub(crate) mod core;
+mod format;
 #[cfg(target_os = "linux")]
 mod size;
 mod transport;
@@ -11,6 +12,7 @@ pub(crate) mod tui;
 pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
+pub use format::{format_receipt, format_send_error};
 pub use transport::{Bounded, Native, NotStarted, Transport};
 /// Prefix of every send error raised after the native prompt call was made.
 pub const SUBMISSION_UNCONFIRMED: &str = "message submission unconfirmed";
@@ -40,8 +42,9 @@ pub struct Envelope<'a> {
     pub message: &'a Message,
 }
 impl Envelope<'_> {
-    fn encode(&self) -> Result<String> {
-        Ok(serde_json::to_string(self)?)
+    /// Render the envelope into the unified human-readable text delivered to the Agent.
+    pub fn render(&self) -> Result<String> {
+        format::render(self)
     }
 }
 #[derive(Debug, Serialize)]
@@ -94,8 +97,8 @@ pub fn send_halt_to_dispatcher<'a>(
     let recipient = route_halt(binding, message, transport)?;
     do_send(binding, recipient, message, None, true, transport)
 }
-/// Add a readable copy only for the feedback producer's explicitly supplied fact.
-/// System notices omit `recipient_constraints` and always serialize as compact single-line JSON.
+/// Add a readable notice only for the feedback producer's explicitly supplied fact.
+/// System notices omit `recipient_constraints` and carry one compact structured fact line.
 pub(crate) fn send_feedback<'a>(
     binding: &'a Binding,
     message: &'a Message,
@@ -175,7 +178,7 @@ fn do_send<'a>(
         feedback_view,
         message,
     };
-    let text = envelope.encode()?;
+    let text = envelope.render()?;
     match recipient.context.registration.agent {
         crate::config::AgentKind::OpenCode => {
             return send_opencode(binding, recipient, envelope, &text, is_halt, transport);
@@ -193,6 +196,38 @@ fn do_send<'a>(
     }
     send_terminal(binding, recipient, envelope, &text, is_halt, transport)
 }
+#[derive(Debug)]
+pub(crate) struct SubmissionError {
+    display: String,
+    pre_write_refusal: Option<String>,
+}
+impl SubmissionError {
+    pub(crate) fn pre_write_refusal(&self) -> Option<&str> {
+        self.pre_write_refusal.as_deref()
+    }
+}
+impl std::fmt::Display for SubmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display)
+    }
+}
+impl std::error::Error for SubmissionError {}
+
+fn validate_terminal_text(text: &str) -> Result<()> {
+    if text.contains('\0') {
+        return Err(
+            "terminal delivery cannot preserve embedded NUL byte; nothing submitted".into(),
+        );
+    }
+    if text.contains("\x1b[201~") {
+        return Err(
+            "terminal delivery cannot preserve raw bracketed-paste end sequence (ESC[201~); nothing submitted"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn send_terminal<'a>(
     binding: &'a Binding,
     recipient: &Member,
@@ -201,6 +236,7 @@ fn send_terminal<'a>(
     is_halt: bool,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
+    validate_terminal_text(text)?;
     #[cfg(target_os = "linux")]
     if binding.config.runtime == crate::config::Runtime::Tui {
         size::linux_argument(text)?;
@@ -269,6 +305,14 @@ fn tui_submitted(
     binding.verify(recipient, &value["agent"])?;
     recheck_bound(binding, is_halt, transport)
 }
+fn pre_write_refusal(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let native = error.downcast_ref::<crate::failure::NativeFailure>()?;
+    if matches!(native.code.as_str(), "agent_blocked" | "blocked") {
+        Some(native.message.clone())
+    } else {
+        None
+    }
+}
 fn submission(
     binding: &Binding,
     recipient: &Member,
@@ -277,21 +321,38 @@ fn submission(
     transport: &impl Transport,
 ) -> Result<Option<u64>> {
     // A prompt that was never started was not submitted; only a started one is unknown.
-    let result = match result {
+    let value = match result {
         Err(error) if error.is::<NotStarted>() => return Err(error),
-        result => result,
-    };
-    let verified = result.and_then(|value| {
-        if binding.config.runtime == crate::config::Runtime::Core {
-            return core::submitted(binding, &value, is_halt, transport).map(Some);
+        Err(error) => {
+            let refusal = pre_write_refusal(error.as_ref());
+            return Err(unconfirmed_error(error.as_ref(), refusal));
         }
-        tui_submitted(binding, recipient, &value, is_halt, transport)?;
-        Ok(None)
-    });
-    verified.map_err(|error| {
-        format!(
+        Ok(value) => value,
+    };
+    verify_submission(binding, recipient, &value, is_halt, transport)
+        .map_err(|error| unconfirmed_error(error.as_ref(), None))
+}
+fn verify_submission(
+    binding: &Binding,
+    recipient: &Member,
+    value: &serde_json::Value,
+    is_halt: bool,
+    transport: &impl Transport,
+) -> Result<Option<u64>> {
+    if binding.config.runtime == crate::config::Runtime::Core {
+        return core::submitted(binding, value, is_halt, transport).map(Some);
+    }
+    tui_submitted(binding, recipient, value, is_halt, transport)?;
+    Ok(None)
+}
+fn unconfirmed_error(
+    error: &(dyn std::error::Error + 'static),
+    pre_write_refusal: Option<String>,
+) -> Box<dyn std::error::Error> {
+    Box::new(SubmissionError {
+        display: format!(
             "{SUBMISSION_UNCONFIRMED}: {error}; outcome may be unknown; do not automatically resend"
-        )
-        .into()
+        ),
+        pre_write_refusal,
     })
 }

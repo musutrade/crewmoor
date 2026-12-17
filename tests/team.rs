@@ -362,10 +362,8 @@ fn antigravity_tui_team_delivers_exact_envelope_once_through_the_native_hook() {
     assert_eq!(receipt.transport, "hook-injected");
     let output = transport.reply.take().unwrap();
     let text = output["injectSteps"][0]["userMessage"].as_str().unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(text).unwrap(),
-        json!(receipt.envelope)
-    );
+    assert_eq!(text, receipt.envelope.render().unwrap());
+    assert!(text.starts_with("【CrewMoor】lead → worker\n"));
     let sent: Value =
         serde_json::from_slice(&fs::read(setup.socket.with_extension("submitted")).unwrap())
             .unwrap();

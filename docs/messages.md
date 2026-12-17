@@ -99,24 +99,123 @@ must be nonblank and at most 16384 UTF-8 bytes.
 }
 ```
 
+Run **one** of the two output modes per message (do not run both sequentially,
+or the message will be submitted twice):
+
 ```text
 crewmoor message send /absolute/binding.json /absolute/request.json
 ```
 
-The delivered prompt is JSON containing `team` and `message`. To answer, the
-recipient creates its own message with `from: worker`, `to: dispatcher`, a new
-`id`, `reply_to: issue-9-request-001` and its authored content, then invokes the
-same send command with that reply file. The Agent or skill knows the shared
-binding/binary paths from the task instructions. CrewMoor never generates the
-business answer. Callers may also use the public Rust `message::send` function.
+Use `--compact` instead of the default JSON output when a concise single-line
+human receipt is preferred (`crewmoor message send --compact /absolute/binding.json /absolute/request.json`).
 
-Ordinary messages keep this exact compact envelope and String content, including
-JSON-looking text (blank `recipient_constraints` and `reply_to: null` are omitted).
-Only native system forwarding (`SessionEnd`, `session-rejected` halt, and OpenCode
-`permission.*`/`form.*` SSE notices) adds a versioned [`feedback_view`](feedback-view.md)
-alongside `message`, using compact single-line JSON without repeating `recipient_constraints`
-or duplicating the JSON fact inside `message.content`. Consumers rejecting unknown envelope
-fields need the documented additive-field migration. No content-based type detection occurs.
+**Unified readable delivery (Issue #106).** The sender still supplies the same
+flat JSON file (`id`, `from`, `to`, `reply_to`, `content`), and CrewMoor still
+builds the internal structured `Envelope` (`team`, `recipient_constraints`,
+`feedback_view`, `message`) returned in `Receipt` (Rust API and default/`--json`
+CLI output). What gets delivered to **all four Agents** (Codex, Claude,
+OpenCode v2 and Antigravity CLI) across **both containers** (Herdr TUI and
+Herdr App/core) is now one unified, body-first readable text payload instead of
+escaped compact JSON:
+
+**Before (legacy compact JSON):**
+```text
+{"team":"crewmoor","recipient_constraints":"（307字符调度员约束…）","message":{"id":"105-a1","from":"audit","to":"dispatcher","reply_to":"105-review","content":"发现两个高优先级问题。\n1. 切换主会话后仍然可以派工。\n2. Hook 写回失败仍然报告成功。"}}
+```
+
+**After (unified body-first display):**
+```text
+【CrewMoor】audit → dispatcher
+团队 crewmoor · 消息 105-a1 · 回复 105-review
+
+发现两个高优先级问题。
+1. 切换主会话后仍然可以派工。
+2. Hook 写回失败仍然报告成功。
+
+── 角色约束 ──
+（此处保留接收角色的完整约束）
+```
+
+- **Header:** uses the real team name, real role names and full message ID;
+  omits `· 回复 <reply_to>` when `reply_to` is absent or null.
+- **Body first:** keeps the exact original text verbatim (Chinese, raw newlines,
+  quotes, backslashes, Markdown, fenced code blocks and JSON-looking examples)
+  without summarizing, truncating or guessing message type from content.
+- **Constraints after body:** non-empty `recipient_constraints` appear verbatim
+  under `── 角色约束 ──` after the body without elevating instruction priority;
+  absent/blank constraints omit that block completely.
+- **Single copy:** each delivery carries one copy of the body (no duplicate
+  compact JSON alongside readable text).
+- **Trusted system notices (`【CrewMoor 系统通知】`):** only native system
+  forwarding (`SessionEnd`, `session-rejected` halt, and OpenCode
+  `permission.*`/`form.*`) constructs `FeedbackView` and renders the
+  `【CrewMoor 系统通知】` layout (leading with source role, native event,
+  recommended action and one compact `事实：{...}` JSON line without repeating
+  `recipient_constraints`). Ordinary business content can never emit
+  `【CrewMoor 系统通知】` or trigger system handling.
+
+**Concise sender receipts & JSON compatibility.**
+- Default `crewmoor message send BINDING MESSAGE` (and explicit `--json`)
+  preserves the complete `Receipt` JSON on stdout so existing scripts and
+  callers stay compatible.
+- `crewmoor message send --compact BINDING MESSAGE` prints a single concise
+  human-readable line containing both roles, the full message ID, and the exact
+  transport outcome:
+  - `已受理` (`accepted`) — native admission only; does not prove reading,
+    execution or completion.
+  - `已排队` (`ticket-queued`) — receiver busy; ticket remains pending, not
+    proof of execution or completion.
+  - `Hook 已注入` (`hook-injected`) — native Hook injected the message; does
+    not prove reading, execution or completion.
+  - `已拒绝 · <reason>` — pre-submit or Hook refusal, or explicit pre-write
+    native confirmation-dialog refusal (`agent_blocked` / `blocked`) in
+    `--compact` mode (stderr, non-zero exit). Default/`--json` and the Rust
+    error contract continue to preserve the legacy error prefix and
+    never-auto-resend guidance.
+  - `结果未确认 · <reason>（切勿自动重发）` — post-submit outcome unknown,
+    timeout, lost reply or post-submit verification failure (stderr, non-zero
+    exit; explicitly warns never to auto-resend).
+
+**Native UI differences & multiline safety across Agents/containers.**
+- **Codex / Claude (Herdr TUI `herdr 0.9.5` & App/core `hc 0.1.23`):** CrewMoor
+  passes the single rendered multiline string in one container call — one
+  literal `argv` element (`herdr agent prompt`) or one JSON `terminal.send`
+  payload (`hc`) — checked against Linux `MAX_ARG_STRLEN` on TUI before
+  submission. Whether the container wraps the write in bracketed paste depends
+  on the target terminal's live paste mode (not an unconditional atomic paste
+  guarantee). Before terminal submission, CrewMoor rejects embedded NUL
+  (`\u0000`) and raw bracketed-paste end sequences (`\u001b[201~`) before
+  invoking the container (`nothing submitted`) because terminal transport
+  cannot preserve them verbatim; ordinary newlines, Markdown, fenced code
+  blocks and literal backslashes pass through unchanged.
+- **OpenCode v2 (`POST /api/session/<id>/prompt`):** sends the rendered text
+  directly via the bound main session's JSON HTTP API with zero terminal/PTY
+  involvement.
+- **Antigravity CLI (`agy 1.5.32`):** the terminal still receives only the
+  single-line opaque one-shot ticket `CM-<32 hex>` so business content is never
+  exposed before session verification. Per
+  [Google Antigravity `PreInvocation`](https://antigravity.google/docs/hooks/#preinvocation),
+  the raw terminal trigger line (`lastUserInput`) remains visible in the
+  terminal (CrewMoor does not promise to hide it); once verified, `injectSteps`
+  delivers the unified readable message to the model context without terminal
+  paste involvement.
+
+**Compatibility, anti-spoofing & migration for legacy compact-JSON wire consumers.**
+External scripts inspecting sent payloads should read `Receipt.envelope` from
+default/`--json` `crewmoor message send` stdout (unchanged schema). Automated
+system-notice consumers must check the **first line** of the whole delivery
+(`【CrewMoor 系统通知】` vs `【CrewMoor】`) before parsing the single trailing
+compact `事实：{...}` JSON line — never merely match substrings or a `事实：`
+line inside an ordinary business body — and can always verify authoritative
+records via `crewmoor feedback show`. Agent prompts use the rendered text
+directly without JSON unwrapping.
+
+To answer, the recipient creates its own message with `from: worker`,
+`to: dispatcher`, a new `id`, `reply_to: issue-9-request-001` and its authored
+content, then invokes the same send command with that reply file. The Agent or
+skill knows the shared binding/binary paths from the task instructions.
+CrewMoor never generates the business answer. Callers may also use the public
+Rust `message::send` function.
 
 Before prompting, the entry checks the same socket instance and both fixed
 identities. It uses literal argv, with inherited Agent/container routing markers
@@ -230,15 +329,16 @@ Missing facts mean unknown, which revokes.
 
 If the Hook confirms injection during revocation, the injection wins and the
 result is `hook-injected`; if it claimed the ticket without confirmed write+flush,
-the result is `message submission unconfirmed`. A Hook forward accepts
-`ticket-queued` like any other delivery. `team stop` withdraws the role's
-unclaimed tickets through `antigravity::revoke_instance`, which distinguishes
-other instances' tickets, concurrently claimed/revoked tickets (`NotFound`), and
-actual I/O/parse/delete failures; when revocation is incomplete `team stop`
-reports the failure while still stopping the role's owned container resource and
-remaining roles. Settled ticket files are removed opportunistically after one
-day. Actual processing and task completion still come from an authored reply or
-report. Role context compaction (`crewmoor team compact TEAM_DIR ROLE`, see
+the result is `message submission unconfirmed`. A Hook forward (`SessionEnd` or
+`session-rejected` halt) accepts `ticket-queued` like any other delivery.
+`team stop` withdraws the role's unclaimed tickets through
+`antigravity::revoke_instance`, which distinguishes other instances' tickets,
+concurrently claimed/revoked tickets (`NotFound`), and actual I/O/parse/delete
+failures; when revocation is incomplete `team stop` reports the failure while
+still stopping the role's owned container resource and remaining roles. Settled
+ticket files are removed opportunistically after one day. Actual processing and
+task completion still come from an authored reply or report. Role context
+compaction (`crewmoor team compact TEAM_DIR ROLE`, see
 [team launch](team-launch.md#role-context-compaction-team-compact)) refuses to
 run while any unclaimed `.pending` ticket exists for that instance, leaves the
 fixed `binding.json` and `conversationId` intact, and never treats `accepted` as
@@ -281,10 +381,13 @@ native submission and selecting the **bound receiving role**:
 Both lead → builder and builder → lead use the receiver's own text. There are no
 hardcoded role names or new routes. Nonblank text is kept verbatim, including
 Chinese, newlines, quotes, backslashes and JSON-looking strings. Missing, empty
-or all-whitespace values always produce `"recipient_constraints": ""`. No default
-rules are generated. The caller cannot set this field in Message. Strict
-Envelope consumers must accept the new String field alongside `team`, `message`
-and optional `feedback_view`; do not reinterpret ordinary content as JSON.
+or all-whitespace values produce an empty `recipient_constraints` string:
+`Envelope` omits the field in serialized JSON (`skip_serializing_if = "String::is_empty"`),
+and the rendered delivery omits the `── 角色约束 ──` block completely. No default
+rules are generated. The caller cannot set this field in `Message`. Strict
+`Receipt.envelope` JSON consumers must accept optional `recipient_constraints`
+and `feedback_view` alongside `team` and `message`; do not reinterpret ordinary
+content as JSON or system notices.
 
 The business Message stays unchanged and is submitted **once**, together with
 its constraints. The independent B generation, second send, mode switches and
@@ -296,8 +399,10 @@ This field is ordinary prompt data, not a system message or a Hook rule.
 
 Startup `initial_prompt` remains a once-only startup input (native launch argument, or deferred single submission for Antigravity `team start`). It is never
 replayed by bind, update or send. First and later messages use the same rules.
-Native system forwarding (`SessionEnd`, halt, OpenCode intervention) carries
-`feedback_view` in compact single-line JSON and omits `recipient_constraints`.
+Native system forwarding (`SessionEnd`, halt, OpenCode `permission.*`/`form.*`)
+attaches structured `feedback_view` to the internal `Envelope` (`Receipt.envelope`),
+renders the `【CrewMoor 系统通知】` text with one trailing compact `事实：{...}`
+JSON line, and omits `recipient_constraints`.
 
 ### Existing binding source
 
@@ -343,13 +448,15 @@ active work are not modified, and no corrective message is sent automatically.
 There is no watcher, cache or rebind.
 
 Content and each nonblank constraint retain their separate 16384 UTF-8 byte
-limits. The final serialized TUI argument is also checked against Linux's
-`MAX_ARG_STRLEN` (`PAGE_SIZE * 32`, including NUL): JSON escaping can expand two
-otherwise legal fields beyond this limit. Oversize text fails before native
-submission, with no truncation, splitting or discarded constraints. Core uses
-its existing socket JSON transport and OpenCode its fixed session API; neither
-passes this text as a CLI argument. Team configuration and receipts retain the
-text, so keep secrets out of it.
+limits. The final rendered TUI argument is also checked against Linux's
+`MAX_ARG_STRLEN` (`PAGE_SIZE * 32`, including NUL): ordinary bodies and
+constraints are no longer JSON-escaped, while combined rendered text (and
+escaped `事实：{...}` JSON on system notices) is still validated before TUI
+submission. Oversize text fails before native submission, with no truncation,
+splitting or discarded constraints. Core uses its existing socket JSON
+transport and OpenCode its fixed session API; neither passes this text as a
+CLI argument. Team configuration and receipts retain the text, so keep secrets
+out of it.
 
 `tests/message.rs` covers both directions, custom roles, serialization, per-send
 reads, source migration/errors, atomic saves, length boundaries and single-send
@@ -360,14 +467,20 @@ constraint compliance and Hook enforcement remain separate evidence.
 
 ## Evidence
 
-`tests/message.rs` uses a Rust CLI transport fixture with fields checked against
-the installed schema. It exercises fixed identity binding, both message
-directions, literal text, request/reply correlation, changed identities/socket,
-native rejection and uncertain submission, environment isolation and the public
-CLI. These are synthetic transport tests; no real Agent is involved.
+**Synthetic verification scope:** `tests/message.rs`, `tests/core_message.rs`,
+`tests/agy_ticket.rs`, `tests/feedback_hook_forward.rs`, `tests/opencode_flow.rs`
+and `tests/team.rs` exercise the unified body-first rendering, system notice
+formatting and anti-spoofing, `--compact` and default/`--json` sender receipts,
+Chinese/multiline/quotes/backslashes/code blocks/JSON-looking bodies, empty vs
+long constraints, `reply_to` display, fixed identity binding, single submission
+per send, and all four Agents across TUI and App/core synthetic fixtures.
 
-The separately authorized actual existing TUI session exchange and its exact
-identities/results are recorded in [Issue #9 real acceptance](issue-evidence-index.md#issue-9).
+**Real UI verification scope:** live terminal rendering, bracketed-paste
+display inside real Codex/Claude/OpenCode/Antigravity UIs, actual native Hook
+injection appearance, and operator readability are separate live acceptance
+checks not proven by synthetic transport tests. The separately authorized
+actual existing TUI session exchange and its exact identities/results are
+recorded in [Issue #9 real acceptance](issue-evidence-index.md#issue-9).
 
 ## Existing herdr-core / App connection
 
@@ -440,13 +553,18 @@ switched conversations inside that process. A new Claude test can use its
 native `--session-id` and actual Issue #4 SessionStart to establish that
 association without inventing fields, hooks or semantic state.
 
-`terminal.send` receives the unchanged message envelope as `text`, with
-`force: false` and `wait: false`. `if` and `caller` are omitted: no lifecycle
-gate is added and native blocked-dialog protection is retained. Unlike the
-CLI, this direct call does not derive a caller from HC_TERMINAL_ID or a parent;
-there is no send/turn wait to associate. `SendResult.turn` is preserved as
-`native_turn` in the receipt. The optional `status`, `started` and `wait` fields
-are not used to infer receipt, readiness or business completion. After any
+For ordinary Codex/Claude terminal messages, `terminal.send` receives the
+rendered message text as `text`, with `force: false` and `wait: false`. `if` and
+`caller` are omitted: no lifecycle gate is added and native blocked-dialog
+protection is retained. Unlike the CLI, this direct call does not derive a caller
+from `HC_TERMINAL_ID` or a parent; there is no send/turn wait to associate.
+`SendResult.turn` is preserved as `native_turn` in the receipt. For Antigravity
+CLI, see [Antigravity CLI](#antigravity-cli): `terminal.send` carries only the
+one-shot `CM-` ticket (passing `if: "idle"` or `if: "working"` when native OSC
+7501 reports those states, and omitting `if` for `done`), validates the returned
+turn without exposing `native_turn` in `Receipt`, and reports delivery as
+`hook-injected` or `ticket-queued`. The optional `status`, `started` and `wait`
+fields are not used to infer receipt, readiness or business completion. After any
 post-submit error (including malformed response, timeout, EOF or identity
 change), delivery remains unconfirmed and no resend occurs. Core errors retain
 their native kind and message for diagnosis.

@@ -185,12 +185,12 @@ fn full_binding_keeps_a_when_herdr_reports_b_and_never_delivers_via_ui() {
     let rows = posts(root.path());
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["path"], "/api/session/ses_A/prompt");
-    let expected = serde_json::to_string(&json!({"team":"opencode-unit","message":message,
-        "recipient_constraints":"OpenCode TUI 约束\n原文"}))
-    .unwrap();
-    let delivered: Value = serde_json::from_str(rows[0]["body"]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(delivered, serde_json::from_str::<Value>(&expected).unwrap());
-    assert!(delivered.get("feedback_view").is_none());
+    let delivered = rows[0]["body"]["text"].as_str().unwrap();
+    assert_eq!(delivered, receipt.envelope.render().unwrap());
+    assert!(delivered.starts_with("【CrewMoor】sender → receiver\n团队 opencode-unit · 消息 ordinary-one · 回复 request-one\n\n"));
+    assert!(delivered.find(&message.content).unwrap() < delivered.find("── 角色约束 ──").unwrap());
+    assert!(delivered.ends_with("OpenCode TUI 约束\n原文"));
+    assert!(!delivered.starts_with("【CrewMoor 系统通知】"));
     assert_eq!(binding.worker.native_session.as_deref(), Some("ses_A"));
     endpoint.url = "http://127.0.0.1:9".into();
     fs::write(
@@ -420,7 +420,7 @@ fn core_uses_the_same_fixed_api_and_rejects_a_replaced_terminal_generation() {
         id: "core-one".into(),
         from: "sender".into(),
         to: "receiver".into(),
-        reply_to: None,
+        reply_to: Some("core-req-0".into()),
         content: "中文 \"原文\" \\路径\n保持".into(),
     };
     let receipt = message::send(&binding, &message, &container).unwrap();
@@ -428,7 +428,14 @@ fn core_uses_the_same_fixed_api_and_rejects_a_replaced_terminal_generation() {
     assert_eq!(receipt.native_prompt.unwrap().session_id, "ses_A");
     container.generation.set(2);
     assert!(message::send(&binding, &message, &container).is_err());
-    assert_eq!(posts(root.path()).len(), 1);
+    let rows = posts(root.path());
+    assert_eq!(rows.len(), 1);
+    let delivered = rows[0]["body"]["text"].as_str().unwrap();
+    assert_eq!(delivered, receipt.envelope.render().unwrap());
+    assert!(delivered.starts_with("【CrewMoor】sender → receiver\n"));
+    assert!(delivered.contains("团队 opencode-unit · 消息 core-one · 回复 core-req-0"));
+    assert!(delivered.contains(&message.content));
+    assert!(delivered.contains("OpenCode core 约束"));
     assert_eq!(binding.worker.native_session.as_deref(), Some("ses_A"));
 }
 

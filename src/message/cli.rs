@@ -2,7 +2,7 @@ use super::{Binding, Message, Native};
 use crate::{Result, feedback::model::write_new};
 use std::{fs, path::Path};
 
-const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send BINDING MESSAGE | source BINDING TEAM_DIR";
+const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING MESSAGE | source BINDING TEAM_DIR";
 
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
@@ -10,9 +10,37 @@ pub fn cli(args: &[String]) -> Result<()> {
     }
     match args {
         [cmd, config, binding] if cmd == "bind" => bind(config, binding),
-        [cmd, binding, message] if cmd == "send" => send(binding, message),
+        [cmd, rest @ ..] if cmd == "send" => send_args(rest),
         [cmd, binding, dir] if cmd == "source" => source(binding, dir),
         _ => Err(USAGE.into()),
+    }
+}
+fn send_args(args: &[String]) -> Result<()> {
+    let (compact, binding, message) = match args {
+        [binding, message] => (false, binding.as_str(), message.as_str()),
+        [first, second, third] => parse_flagged_send(first, second, third)?,
+        _ => return Err(USAGE.into()),
+    };
+    send(binding, message, compact)
+}
+fn parse_flagged_send<'a>(
+    first: &'a str,
+    second: &'a str,
+    third: &'a str,
+) -> Result<(bool, &'a str, &'a str)> {
+    if let Some(compact) = send_format_flag(first) {
+        return Ok((compact, second, third));
+    }
+    if let Some(compact) = send_format_flag(third) {
+        return Ok((compact, first, second));
+    }
+    Err(USAGE.into())
+}
+fn send_format_flag(flag: &str) -> Option<bool> {
+    match flag {
+        "--compact" => Some(true),
+        "--json" => Some(false),
+        _ => None,
     }
 }
 fn bind(config: &str, binding: &str) -> Result<()> {
@@ -23,11 +51,22 @@ fn bind(config: &str, binding: &str) -> Result<()> {
     write_new(binding, &serde_json::to_vec_pretty(&result)?)?;
     print(&result)
 }
-fn send(binding: &str, message: &str) -> Result<()> {
+fn send(binding: &str, message: &str, compact: bool) -> Result<()> {
     let binding: Binding = serde_json::from_slice(&fs::read(binding)?)?;
     let message: Message = serde_json::from_slice(&fs::read(message)?)?;
-    let receipt = super::send(&binding, &message, &Native)?;
-    print(&receipt)
+    emit_send(&message, super::send(&binding, &message, &Native), compact)
+}
+fn emit_send(message: &Message, result: Result<super::Receipt<'_>>, compact: bool) -> Result<()> {
+    if !compact {
+        return print(&result?);
+    }
+    match result {
+        Ok(receipt) => {
+            println!("{}", super::format_receipt(&receipt));
+            Ok(())
+        }
+        Err(error) => Err(super::format::format_send_error_ref(message, error.as_ref()).into()),
+    }
 }
 fn source(path: &str, dir: &str) -> Result<()> {
     let path = Path::new(path);
