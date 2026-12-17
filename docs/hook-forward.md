@@ -52,10 +52,11 @@ record is not a session fact: `require_unchanged` and the session association ig
 **Time bound.** The generated Codex, Claude and Antigravity (`SessionStart`, `Stop`,
 `PreInvocation`) Hook entries all specify a 10 s outer timeout. The callback's
 worker-forward deadline defaults to 8 s, configurable through
-`CREWMOOR_FORWARD_BUDGET_MS`, leaving margin inside the 10 s outer Hook timeout to
-recheck receiver state, revoke any unclaimed Antigravity ticket, record
-`native-hook-unconfirmed`, and return a neutral response. A call past that shared
-deadline is not started. The callback checks its context before reading stdin, and
+`CREWMOOR_FORWARD_BUDGET_MS` (for installed Antigravity callbacks, shorter
+overrides apply and values above 8 s are capped at 8 s), leaving margin inside
+the 10 s outer Hook timeout to recheck receiver state, revoke any unclaimed
+Antigravity ticket, record `native-hook-unconfirmed`, and return a neutral
+response. A call past that shared deadline is not started. The callback checks its context before reading stdin, and
 reads at most 1 MiB. On the core runtime `exchange_within` enforces a single
 wall-clock deadline across write and chunked reads, so a slow-drip peer cannot extend
 one call beyond it. For an Antigravity dispatcher the forward waits up to 6 s after

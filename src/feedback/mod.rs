@@ -5,8 +5,8 @@ mod forward;
 pub mod install;
 pub(crate) mod journal;
 pub(crate) mod model;
+pub(crate) use cli::antigravity_forward_budget;
 pub use cli::cli;
-pub(crate) use cli::forward_budget;
 pub use event::{ingest, report};
 pub use journal::{HOOK_REJECTED, REJECTED, registered_session, require_unchanged, show};
 pub use model::{
@@ -28,30 +28,47 @@ pub(crate) fn note_antigravity_invocation(
     conversation: &str,
     transport: &impl Transport,
 ) -> Result<()> {
-    let bound = journal::registered_session(registry, context)?;
-    if !bound
-        .as_deref()
-        .is_some_and(|session| session != conversation)
-    {
+    if !session_differs(registry, context, conversation)? {
         return Ok(());
     }
-    let written = journal::record(
-        registry,
-        context,
-        &Event {
-            received_ms: journal::now()?,
-            source: "native-hook".into(),
-            event: "PreInvocation".into(),
-            native_session_id: conversation.into(),
-            native: serde_json::json!({}),
-            summary: None,
-        },
-        false,
-    )?;
+    model::identifier(conversation)?;
+    let written = record_antigravity_mismatch(registry, context, conversation)?;
     if let Some(error) = forward_written(registry, &context.instance, &written, transport) {
         eprintln!("CrewMoor forward unconfirmed; not resent: {error}");
     }
     Ok(())
+}
+
+fn session_differs(registry: &Path, context: &Context, conversation: &str) -> Result<bool> {
+    let bound = journal::registered_session(registry, context)?;
+    Ok(bound
+        .as_deref()
+        .is_some_and(|session| session != conversation))
+}
+
+fn record_antigravity_mismatch(
+    registry: &Path,
+    context: &Context,
+    conversation: &str,
+) -> Result<Appended> {
+    // Persist the halt marker before acquiring the journal lock so lock contention cannot
+    // leave a confirmed root session switch able to dispatch on the old binding.
+    let marked = journal::mark_rejected(registry, context);
+    let event = Event {
+        received_ms: journal::now()?,
+        source: "native-hook".into(),
+        event: "PreInvocation".into(),
+        native_session_id: conversation.into(),
+        native: serde_json::json!({}),
+        summary: None,
+    };
+    match journal::record(registry, context, &event, false) {
+        Ok(written) => Ok(written),
+        Err(error) => {
+            marked?;
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn record_native(

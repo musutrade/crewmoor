@@ -983,12 +983,13 @@ fn instance_events(registry: &Path, instance: &str) -> Vec<Value> {
 
 fn count_pending_tickets(registry: &Path) -> usize {
     let dir = registry.join(crewmoor::message::antigravity::TICKET_DIRECTORY);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+    let entries = match fs::read_dir(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+        entries => entries.unwrap(),
     };
     entries
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|e| e == "pending"))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "pending"))
         .count()
 }
 
@@ -1184,7 +1185,8 @@ fn antigravity_worker_session_start_halt_to_unclaiming_agy_dispatcher_finishes_c
     assert_eq!(prompt_attempts(&fixture), 0);
 
     // Switched root SessionStart forwards halt to idle agy dispatcher that never claims:
-    // completes inside the outer 10s timeout, revokes the ticket, notes unconfirmed, replies {}.
+    // submits one CM ticket, completes inside the outer 10s timeout, revokes the ticket,
+    // notes unconfirmed, and replies {}.
     let switched = json!({
         "hookEventName": "SessionStart",
         "conversationId": "worker-switched-root",
@@ -1197,7 +1199,7 @@ fn antigravity_worker_session_start_halt_to_unclaiming_agy_dispatcher_finishes_c
         &fixture.worker_instance,
         None,
         &switched,
-        1_200,
+        3_000,
     );
     let elapsed = started.elapsed();
     assert!(halt.status.success());
@@ -1207,15 +1209,62 @@ fn antigravity_worker_session_start_halt_to_unclaiming_agy_dispatcher_finishes_c
         "SessionStart halt must finish inside 10s outer timeout, took {elapsed:?}"
     );
     assert_eq!(
+        prompt_attempts(&fixture),
+        1,
+        "SessionStart halt must actually submit once to dispatcher"
+    );
+    let submitted_ticket = fixture.last_text();
+    let token = submitted_ticket
+        .strip_prefix("CM-")
+        .expect("halt submission to agy dispatcher must be a CM ticket");
+    let pending_path = fixture
+        .dir
+        .path()
+        .join(crewmoor::message::antigravity::TICKET_DIRECTORY)
+        .join(format!("{token}.pending"));
+    assert!(
+        !pending_path.exists(),
+        "submitted halt ticket must be revoked"
+    );
+    assert_eq!(
         count_pending_tickets(fixture.dir.path()),
         0,
-        "unclaimed halt ticket must be revoked"
+        "no unclaimed pending tickets may remain"
     );
     let events = fixture.events();
-    assert!(events.iter().any(|e| e["source"] == feedback::REJECTED));
-    assert!(
-        events
-            .iter()
-            .any(|e| e["source"] == feedback::UNCONFIRMED && e["native"]["halt"] == true)
+    let has_rejected = events.iter().any(|e| e["source"] == feedback::REJECTED);
+    assert!(has_rejected, "expected session-rejected record");
+    let unconfirmed = events
+        .iter()
+        .find(|e| e["source"] == feedback::UNCONFIRMED)
+        .expect("expected native-hook-unconfirmed record");
+    assert_eq!(unconfirmed["native"]["halt"], true);
+}
+
+#[test]
+fn antigravity_session_start_caps_oversized_forward_budget_below_outer_timeout() {
+    let fixture = Fixture::new_antigravity_pair();
+    let switched = json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "worker-switched-capped",
+        "rootConversationId": "worker-switched-capped",
+        "cwd": fixture.dir.path()
+    });
+    let started = std::time::Instant::now();
+    let halt = run_agy_hook(
+        fixture.dir.path(),
+        &fixture.worker_instance,
+        None,
+        &switched,
+        25_000,
     );
+    let elapsed = started.elapsed();
+    assert!(halt.status.success());
+    assert_eq!(String::from_utf8_lossy(&halt.stdout), "{}\n");
+    assert!(
+        elapsed < Duration::from_secs(9),
+        "oversized CREWMOOR_FORWARD_BUDGET_MS must be capped inside 10s outer timeout, took {elapsed:?}"
+    );
+    assert_eq!(prompt_attempts(&fixture), 1);
+    assert_eq!(count_pending_tickets(fixture.dir.path()), 0);
 }

@@ -121,16 +121,31 @@ fn hook(agent: &str, registry: &Path, stop: bool) {
 /// Forwarding budget env var; value in milliseconds. Falls back to `DEFAULT_FORWARD_BUDGET_MS`.
 pub const FORWARD_BUDGET_ENV: &str = "CREWMOOR_FORWARD_BUDGET_MS";
 const DEFAULT_FORWARD_BUDGET_MS: u64 = 8000;
-pub(crate) fn forward_budget() -> Duration {
+fn forward_budget() -> Duration {
     std::env::var(FORWARD_BUDGET_ENV)
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_millis(DEFAULT_FORWARD_BUDGET_MS))
 }
+/// Installed Antigravity hooks have a fixed 10 s outer timeout; cap the internal budget at 8 s
+/// while honoring shorter overrides so revocation, unconfirmed notes and native replies finish.
+pub(crate) fn antigravity_forward_budget() -> Duration {
+    cap_antigravity_budget(forward_budget())
+}
+fn cap_antigravity_budget(budget: Duration) -> Duration {
+    budget.min(Duration::from_millis(DEFAULT_FORWARD_BUDGET_MS))
+}
+fn budget_for(agent: &str) -> Duration {
+    if agent == "antigravity" {
+        antigravity_forward_budget()
+    } else {
+        forward_budget()
+    }
+}
 fn receive(agent: &str, registry: &Path, instance: &str) -> bool {
     // All native calls of this worker forward share one deadline.
-    let deadline = std::time::Instant::now() + forward_budget();
+    let deadline = std::time::Instant::now() + budget_for(agent);
     let transport = crate::message::Bounded::until(deadline);
     // An unknown or mismatched context never reads stdin.
     let Ok(context) = super::associated_context(agent, registry, instance) else {
@@ -151,4 +166,21 @@ fn receive(agent: &str, registry: &Path, instance: &str) -> bool {
         eprintln!("CrewMoor forward unconfirmed; not resent: {error}");
     }
     outcome.recorded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_budget_caps_oversized_values_and_preserves_shorter_overrides() {
+        assert_eq!(
+            cap_antigravity_budget(Duration::from_millis(25_000)),
+            Duration::from_millis(DEFAULT_FORWARD_BUDGET_MS)
+        );
+        assert_eq!(
+            cap_antigravity_budget(Duration::from_millis(1_500)),
+            Duration::from_millis(1_500)
+        );
+    }
 }

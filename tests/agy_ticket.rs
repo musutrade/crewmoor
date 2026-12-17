@@ -852,6 +852,56 @@ fn first_input_ticket_on_switched_root_records_rejection_and_blocks_sends() {
 }
 
 #[test]
+fn root_switch_ticket_halts_even_when_journal_lock_is_held() {
+    let fixture = Fixture::new("working");
+    let queued = fixture
+        .send("locked-ticket-1", &Clock::new(10, 600_000))
+        .unwrap();
+    assert_eq!(queued.transport, "ticket-queued");
+    let ticket = fixture.last_ticket();
+
+    let instance_root = fixture
+        .registry()
+        .join("instances")
+        .join(fixture.instance());
+    let held = crewmoor::record::Lock::take(&instance_root).unwrap();
+    let switched_ticket = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "resumed-conv-locked",
+        "rootConversationId": "resumed-conv-locked",
+        "lastUserInput": ticket
+    });
+    let refused = subagent_callback(fixture.registry(), fixture.instance(), &switched_ticket);
+    drop(held);
+
+    terminated(&refused);
+    assert!(fixture.files(&ticket, "refused").exists());
+    assert!(
+        feedback::require_unchanged(fixture.registry(), &fixture.binding.dispatcher.context)
+            .is_err()
+    );
+    assert_eq!(
+        feedback::registered_session(fixture.registry(), &fixture.binding.dispatcher.context)
+            .unwrap()
+            .as_deref(),
+        Some(CONVERSATION)
+    );
+    assert!(
+        fixture
+            .send("blocked-to-disp-locked", &Clock::new(10, 600_000))
+            .is_err()
+    );
+    let outgoing = Message {
+        id: "blocked-from-disp-locked".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "must not send after locked root switch".into(),
+    };
+    assert!(message::send(&fixture.binding, &outgoing, &Clock::new(10, 600_000)).is_err());
+}
+
+#[test]
 fn hook_stdout_write_failure_reports_unconfirmed_without_confirming_injection() {
     let fixture = Fixture::new("idle");
     let transport = DevFullHookTransport {

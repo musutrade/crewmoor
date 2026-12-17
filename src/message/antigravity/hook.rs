@@ -57,7 +57,7 @@ pub(crate) fn hook(registry: &Path) -> Result<()> {
     let Some(input) = invocation(&bytes) else {
         return reply(&mut output, &json!({}));
     };
-    let transport = Bounded::new(feedback::forward_budget());
+    let transport = Bounded::new(feedback::antigravity_forward_budget());
     handle_hook(registry, &context, input, &mut output, &transport)
 }
 
