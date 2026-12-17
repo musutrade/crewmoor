@@ -1426,3 +1426,239 @@ initial_prompt = "init-dev"
     assert!(msg.contains("simulated send failure"), "{msg}");
     assert_eq!(sends.get(), 1);
 }
+
+#[test]
+fn team_preflight_and_start_reject_invalid_worker_static_config_before_any_write_or_launch() {
+    let cases = [
+        ("newline-prompt", "initial prompt"),
+        ("illegal-arg", "unsupported argument"),
+        ("missing-cwd", "cwd is not a directory"),
+        ("bad-agent-version", "invalid feedback identifier"),
+        ("wrong-opencode-options", "opencode options"),
+    ];
+    for (case, expected_reason) in cases {
+        let setup = Setup::new();
+        let mut team = setup.team();
+        assert_eq!(team.roles[0].role, "worker");
+        match case {
+            "newline-prompt" => team.roles[0].initial_prompt = Some("line1\nline2".into()),
+            "illegal-arg" => team.roles[0].agent_args = vec!["--invented-flag".into()],
+            "missing-cwd" => team.roles[0].cwd = setup.dir.path().join("missing-dir"),
+            "bad-agent-version" => team.roles[0].agent_version = "bad\nversion".into(),
+            _ => {
+                team.roles[0].opencode =
+                    Some(serde_json::from_value(json!({"agent": "build"})).unwrap());
+            }
+        }
+        let mut version_calls = 0usize;
+        let pre_err = team::preflight(&team, &mut |_| {
+            version_calls += 1;
+            Ok("fixture 1".into())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(pre_err.contains("role worker"), "{case}: {pre_err}");
+        assert!(pre_err.contains(expected_reason), "{case}: {pre_err}");
+        assert_eq!(
+            version_calls, 0,
+            "{case}: preflight must fail before version queries"
+        );
+
+        let mut launched = 0usize;
+        let start_err = team::start(team, setup.dir.path(), &mut no_layout, &mut |_, _| {
+            launched += 1;
+            unreachable!("static error must never reach launch")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(start_err.contains("role worker"), "{case}: {start_err}");
+        assert!(start_err.contains(expected_reason), "{case}: {start_err}");
+        assert!(
+            !start_err.contains("already launched"),
+            "{case}: must not partially launch dispatcher: {start_err}"
+        );
+        assert_eq!(launched, 0, "{case}");
+        assert!(
+            !setup.team_dir().exists(),
+            "{case}: team dir must not be created"
+        );
+        assert!(
+            !setup.dir.path().join("registry").exists(),
+            "{case}: feedback registry must not be created"
+        );
+        assert!(
+            setup.fakes.iter().all(|f| f.calls.borrow().is_empty()),
+            "{case}: no native container calls allowed"
+        );
+    }
+
+    // Valid config passes preflight version check and preserves dispatcher-first launch order.
+    let setup = Setup::new();
+    let valid = setup.team();
+    let mut asked = Vec::new();
+    team::preflight(&valid, &mut |path| {
+        asked.push(path.to_path_buf());
+        Ok(if asked.len() == 1 {
+            "herdr 0.9.5"
+        } else {
+            "fixture 1"
+        }
+        .into())
+    })
+    .unwrap_err();
+    // Same FIXTURE binary is cached across runtime and agents; matching version passes.
+    let mut same_version = setup.team();
+    same_version.runtime_version = "fixture 1".into();
+    team::preflight(&same_version, &mut |_| Ok("fixture 1".into())).unwrap();
+    let mut order = Vec::new();
+    let mut next = 0;
+    team::start(
+        same_version,
+        setup.dir.path(),
+        &mut no_layout,
+        &mut |cfg, root| {
+            order.push(cfg.role.clone());
+            let fake = &setup.fakes[next];
+            next += 1;
+            engine::launch(cfg, root, fake)
+        },
+    )
+    .unwrap();
+    assert_eq!(order, vec!["lead", "worker"]);
+}
+
+#[test]
+fn team_start_with_pacing_rejects_invalid_worker_initial_prompt_even_when_deferred() {
+    let dir = common::directory();
+    let socket = dir.path().join("herdr.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let state = base.join("state");
+    let text = format!(
+        r#"team = "defer-preflight"
+task = "issue-109"
+runtime = "tui"
+runtime_binary = "{FIXTURE}"
+runtime_version = "herdr 0.9.5"
+feedback_registry = "{base}/registry"
+evidence = "synthetic"
+dispatcher = "dispatcher"
+[host]
+socket = "{socket}"
+server_version = "0.9.4"
+[[roles]]
+role = "dispatcher"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+initial_prompt = "init-dispatcher"
+[[roles]]
+role = "worker"
+cwd = "{base}"
+agent = "antigravity"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+initial_prompt = "valid-placeholder"
+"#,
+        base = base.display(),
+        socket = socket.display(),
+    );
+    let mut invalid: team::Team = toml::from_str(&text).unwrap();
+    invalid.roles[1].initial_prompt = Some("line1\nline2".into());
+    let now_base = std::time::Instant::now();
+    let mut clock = team::Clock {
+        now: || now_base,
+        pause: |_: std::time::Duration| {},
+    };
+    let mut launched = 0usize;
+    let err = team::start_with_pacing(
+        invalid,
+        &state,
+        team::AntigravityPacing {
+            start_stagger: std::time::Duration::from_millis(100),
+            prompt_delay: std::time::Duration::from_millis(10_000),
+        },
+        &mut clock,
+        &mut no_layout,
+        &mut |_, _| {
+            launched += 1;
+            unreachable!("invalid deferred worker prompt must fail before any launch")
+        },
+        &mut |_, _| unreachable!(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("role worker"), "{err}");
+    assert!(err.contains("initial prompt"), "{err}");
+    assert_eq!(launched, 0);
+    assert!(!state.join("teams/defer-preflight").exists());
+    assert!(!base.join("registry").exists());
+
+    // Valid edited config succeeds and preserves deferred initial_prompt delivery.
+    let valid: team::Team = toml::from_str(&text).unwrap();
+    let mut fakes: Vec<_> = (0..2)
+        .map(|index| {
+            let mut fake = common::Fake::default();
+            fake.index = index;
+            fake
+        })
+        .collect();
+    let mut next = 0;
+    let mut delivered = Vec::new();
+    let mut ok_clock = team::Clock {
+        now: || now_base + std::time::Duration::from_secs(20),
+        pause: |_: std::time::Duration| {},
+    };
+    let result = team::start_with_pacing(
+        valid,
+        &state,
+        team::AntigravityPacing {
+            start_stagger: std::time::Duration::ZERO,
+            prompt_delay: std::time::Duration::from_millis(10_000),
+        },
+        &mut ok_clock,
+        &mut no_layout,
+        &mut |config, root| {
+            let fake = &mut fakes[next];
+            next += 1;
+            engine::launch(config, root, fake)
+        },
+        &mut |record, prompt| {
+            delivered.push((record.config.role.clone(), prompt.to_string()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        delivered,
+        vec![
+            ("dispatcher".into(), "init-dispatcher".into()),
+            ("worker".into(), "valid-placeholder".into()),
+        ]
+    );
+    assert_eq!(
+        result["roles"][1]["initial_prompt_delivery"],
+        "deferred-accepted"
+    );
+}
+
+#[test]
+fn team_start_keeps_launched_dispatcher_record_and_safe_stop_on_runtime_worker_failure() {
+    let setup = Setup::new();
+    *setup.fakes[1].fail.borrow_mut() = true;
+    let error = setup.start().unwrap_err().to_string();
+    assert!(error.contains("role worker start failed"), "{error}");
+    assert!(error.contains("already launched: [lead]"), "{error}");
+    let dir = setup.team_dir();
+    assert!(dir.join("roles/lead/launch/record.json").exists());
+    assert!(dir.join("roles/worker/context.json").exists());
+    let stopped = setup.stop().unwrap();
+    assert_eq!(stopped["roles"][0]["role"], "lead");
+    assert_eq!(
+        stopped["roles"][0]["result"],
+        "target-stopped-host-retained"
+    );
+    assert_eq!(stopped["roles"][1]["role"], "worker");
+    assert!(setup.socket.exists());
+}

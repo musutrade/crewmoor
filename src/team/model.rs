@@ -86,6 +86,27 @@ impl Team {
         self.validate_schema()?;
         self.validate_tool_policies()
     }
+    /// Full pre-launch static check shared by `team generate`, `team::preflight` and `team::start`.
+    pub(super) fn validate_for_launch(&self) -> Result<()> {
+        self.validate()?;
+        self.validate_launches()
+    }
+    fn validate_launches(&self) -> Result<()> {
+        for role in self.ordered() {
+            self.validate_role_launch(role)
+                .map_err(|error| format!("role {} launch config invalid: {error}", role.role))?;
+        }
+        Ok(())
+    }
+    fn validate_role_launch(&self, role: &Role) -> Result<()> {
+        // A validation-only copy: no instance is invented and no store is created.
+        // The future team-start STATE is not a generation input; only absoluteness matters here.
+        model::identifier(&role.agent_version)?;
+        let mut config =
+            self.launch_config(role, &self.feedback_registry, None, &Shared::default())?;
+        config.resolve_target()?;
+        config.validate()
+    }
     /// Pure structural validation (no external checker subprocess); safe for `stop`/`bind`.
     pub(crate) fn validate_schema(&self) -> Result<()> {
         crate::config::name(&self.team)?;
@@ -105,7 +126,9 @@ impl Team {
     fn validate_tool_policies(&self) -> Result<()> {
         for role in &self.roles {
             if let Some(policy) = &role.tool_policy {
-                policy.validate_role(&role.agent, &role.agent_args, &role.cwd)?;
+                policy
+                    .validate_role(&role.agent, &role.agent_args, &role.cwd)
+                    .map_err(|error| format!("role {} tool policy invalid: {error}", role.role))?;
             }
         }
         Ok(())
@@ -126,9 +149,12 @@ impl Team {
     fn validate_role_schemas(&self) -> Result<()> {
         for role in &self.roles {
             crate::config::name(&role.role)?;
-            message::validate_constraint(role.message_constraint.as_deref())?;
+            message::validate_constraint(role.message_constraint.as_deref()).map_err(|error| {
+                format!("role {} message_constraint invalid: {error}", role.role)
+            })?;
             if role.trust_cwd {
-                crate::config::validate_trust_cwd(&role.agent, &role.agent_args, &role.cwd)?;
+                crate::config::validate_trust_cwd(&role.agent, &role.agent_args, &role.cwd)
+                    .map_err(|error| format!("role {} trust_cwd invalid: {error}", role.role))?;
             }
         }
         crate::config::name(&self.dispatcher)

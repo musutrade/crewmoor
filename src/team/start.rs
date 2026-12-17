@@ -66,7 +66,7 @@ where
     N: FnMut() -> Instant,
     P: FnMut(Duration),
 {
-    team.validate()?;
+    team.validate_for_launch()?;
     team.check_placement(layout)?;
     let dir = create(&team, state)?;
     let mut roles = Vec::new();
@@ -211,10 +211,10 @@ fn start_role(
     }
     launch(config, &launch_root(dir, &role.role))
 }
-/// Re-check every role's configured versions before any team directory or container
-/// resource exists, so a disk upgrade after `team generate` never half-starts a team.
+/// Re-check every role's static launch config and configured versions before any team directory
+/// or container resource exists, so edited configs or disk upgrades never half-start a team.
 pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>) -> Result<()> {
-    team.validate()?;
+    team.validate_for_launch()?;
     let mut cache = std::collections::BTreeMap::<PathBuf, String>::new();
     let runtime = cached_version(&mut cache, &team.runtime_binary, version)?;
     if runtime != team.runtime_version {
