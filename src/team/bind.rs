@@ -23,14 +23,43 @@ pub fn bind(dir: &Path, worker: &str, transport: &impl Transport) -> Result<Valu
         "worker_session":binding.worker.native_session}),
     )
 }
-/// The binding, then the worker's reference to it so its Hook callback can forward.
+/// Publish the worker's Hook reference before the binding so a crash or failed write
+/// never leaves a dispatchable `binding.json` without forwarding; roll back the newly
+/// created reference if publishing `binding.json` fails.
 fn record_binding(team: &Team, path: &Path, binding: &Binding) -> Result<()> {
-    model::write_new(path, &serde_json::to_vec_pretty(binding)?)?;
-    feedback::model::write_binding_ref(
-        &team.feedback_registry,
-        &binding.worker.context.instance,
-        path,
-    )
+    let bytes = serde_json::to_vec_pretty(binding)?;
+    let instance = &binding.worker.context.instance;
+    feedback::model::write_binding_ref(&team.feedback_registry, instance, path).map_err(
+        |error| {
+            format!(
+                "failed to publish worker binding-ref (binding not written; fix and retry team bind): {error}"
+            )
+        },
+    )?;
+    if let Err(error) = model::write_new(path, &bytes) {
+        return Err(rollback_binding_ref(
+            &team.feedback_registry,
+            instance,
+            error,
+        ));
+    }
+    Ok(())
+}
+fn rollback_binding_ref(
+    registry: &Path,
+    instance: &str,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    match feedback::model::remove_binding_ref(registry, instance) {
+        Ok(()) => format!(
+            "failed to publish worker binding (rolled back binding-ref; fix and retry team bind): {error}"
+        )
+        .into(),
+        Err(cleanup) => format!(
+            "failed to publish worker binding ({error}) and failed to remove binding-ref ({cleanup}); inspect worker instance before retrying"
+        )
+        .into(),
+    }
 }
 fn binding_path(team: &Team, dir: &Path, worker: &str) -> Result<PathBuf> {
     if worker == team.dispatcher {
@@ -38,7 +67,7 @@ fn binding_path(team: &Team, dir: &Path, worker: &str) -> Result<PathBuf> {
     }
     team.role(worker)?;
     let path = role_dir(dir, worker).join("binding.json");
-    if path.exists() {
+    if path.symlink_metadata().is_ok() {
         return Err("worker binding already exists; never overwritten".into());
     }
     Ok(path)

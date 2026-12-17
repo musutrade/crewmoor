@@ -20,7 +20,11 @@ use crewmoor::{
     team,
 };
 use serde_json::{Value, json};
-use std::{fs, os::unix::net::UnixListener};
+use std::{
+    cell::Cell,
+    fs,
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+};
 
 const FIXTURE: &str = env!("CARGO_BIN_EXE_transport-fixture");
 
@@ -1754,4 +1758,234 @@ fn team_start_keeps_launched_dispatcher_record_and_safe_stop_on_runtime_worker_f
     );
     assert_eq!(stopped["roles"][1]["role"], "worker");
     assert!(setup.socket.exists());
+}
+
+#[test]
+fn team_bind_publish_failure_leaves_no_partial_binding_and_preserves_existing() {
+    let setup = Setup::new();
+    setup.start().unwrap();
+    setup.native_state();
+    assert!(setup.session_start("lead", AgentKind::Claude, "lead-session", "startup"));
+    assert!(setup.session_start("worker", AgentKind::Codex, "worker-session", "startup"));
+    let registry = setup.base().join("registry");
+    let worker_id = setup.instance("worker");
+    let lead_id = setup.instance("lead");
+    let worker_ref = registry
+        .join("instances")
+        .join(&worker_id)
+        .join("binding-ref.json");
+    let lead_sentinel = registry.join("instances").join(&lead_id).join("other.txt");
+    fs::write(&lead_sentinel, b"untouched").unwrap();
+    let binding_path = setup.team_dir().join("roles/worker/binding.json");
+
+    // 1. Blocked binding-ref.json (empty dir) must never leave a dispatchable binding.json.
+    fs::create_dir(&worker_ref).unwrap();
+    let err = team::bind(&setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("binding not written"), "{err}");
+    assert!(
+        !binding_path.exists(),
+        "failed bind must not leave a usable binding.json"
+    );
+    fs::remove_dir(&worker_ref).unwrap();
+
+    // 2. Second write failure (read-only role dir) rolls back newly created binding-ref.json.
+    let role_dir = setup.team_dir().join("roles/worker");
+    fs::set_permissions(&role_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let err = team::bind(&setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    fs::set_permissions(&role_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(err.contains("rolled back binding-ref"), "{err}");
+    assert!(!binding_path.exists());
+    assert!(
+        !worker_ref.exists(),
+        "failed second write must roll back newly created binding-ref.json"
+    );
+    assert_eq!(fs::read(&lead_sentinel).unwrap(), b"untouched");
+
+    // 3. Recovery: normal team bind succeeds after clearing the obstacle, and forwards notices.
+    team::bind(&setup.team_dir(), "worker", &Native).unwrap();
+    assert!(binding_path.is_file());
+    assert!(worker_ref.is_file());
+    let saved_binding = fs::read(&binding_path).unwrap();
+    let saved_ref = fs::read(&worker_ref).unwrap();
+    let session_end = json!({
+        "session_id": "worker-session",
+        "cwd": setup.base(),
+        "hook_event_name": "SessionEnd"
+    });
+    let outcome = feedback::process_hook_event(
+        "codex",
+        &registry,
+        &worker_id,
+        &serde_json::to_vec(&session_end).unwrap(),
+        &Native,
+    );
+    assert!(outcome.recorded);
+    assert!(
+        outcome.forward_error.is_none(),
+        "worker notice should forward through bound binding: {:?}",
+        outcome.forward_error
+    );
+    assert!(setup.socket.with_extension("submitted").exists());
+
+    // 4. Duplicate team bind is refused and preserves existing binding.json & binding-ref.json.
+    let dup = team::bind(&setup.team_dir(), "worker", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(dup.contains("already exists; never overwritten"), "{dup}");
+    assert_eq!(fs::read(&binding_path).unwrap(), saved_binding);
+    assert_eq!(fs::read(&worker_ref).unwrap(), saved_ref);
+    assert_eq!(fs::read(&lead_sentinel).unwrap(), b"untouched");
+
+    // 5. Session change after failed bind is refused on retry; never auto-adopts new session.
+    let changed = Setup::new();
+    changed.start().unwrap();
+    changed.native_state();
+    assert!(changed.session_start("lead", AgentKind::Claude, "lead-session", "startup"));
+    assert!(changed.session_start("worker", AgentKind::Codex, "worker-session", "startup"));
+    let changed_ref = changed
+        .base()
+        .join("registry/instances")
+        .join(changed.instance("worker"))
+        .join("binding-ref.json");
+    fs::create_dir(&changed_ref).unwrap();
+    assert!(team::bind(&changed.team_dir(), "worker", &Native).is_err());
+    fs::remove_dir(&changed_ref).unwrap();
+    assert!(!changed.session_start("worker", AgentKind::Codex, "worker-session-new", "clear"));
+    assert!(team::bind(&changed.team_dir(), "worker", &Native).is_err());
+    assert!(
+        !changed
+            .team_dir()
+            .join("roles/worker/binding.json")
+            .exists()
+    );
+    assert!(!changed_ref.exists());
+}
+
+struct PostPromptHookTransport<F> {
+    prompts: Cell<usize>,
+    on_prompt: F,
+}
+
+impl<F> PostPromptHookTransport<F> {
+    fn new(on_prompt: F) -> Self {
+        Self {
+            prompts: Cell::new(0),
+            on_prompt,
+        }
+    }
+}
+
+impl<F: Fn()> message::Transport for PostPromptHookTransport<F> {
+    fn call(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+        let is_prompt = args.first().map(String::as_str) == Some("agent")
+            && args.get(1).map(String::as_str) == Some("prompt");
+        if is_prompt {
+            self.prompts.set(self.prompts.get() + 1);
+        }
+        let value = Native.call(config, args)?;
+        if is_prompt {
+            (self.on_prompt)();
+        }
+        Ok(value)
+    }
+}
+
+#[test]
+fn tui_post_submit_recheck_reports_unconfirmed_on_session_change_and_keeps_halt_exception() {
+    // Case 1: Receiver (Codex without container agent_session) changes session during prompt.
+    let setup = Setup::new();
+    setup.start().unwrap();
+    setup.native_state();
+    assert!(setup.session_start("lead", AgentKind::Claude, "lead-session", "startup"));
+    assert!(setup.session_start("worker", AgentKind::Codex, "worker-session", "startup"));
+    team::bind(&setup.team_dir(), "worker", &Native).unwrap();
+    let binding: Binding = serde_json::from_slice(
+        &fs::read(setup.team_dir().join("roles/worker/binding.json")).unwrap(),
+    )
+    .unwrap();
+    let request = Message {
+        id: "tui-race-receiver".into(),
+        from: "lead".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "dispatch".into(),
+    };
+    let receiver_race = PostPromptHookTransport::new(|| {
+        assert!(!setup.session_start("worker", AgentKind::Codex, "worker-session-2", "clear"));
+    });
+    let err = message::send(&binding, &request, &receiver_race)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "receiver session change during TUI prompt must be submission-unconfirmed: {err}"
+    );
+    assert!(err.contains("do not automatically resend"), "{err}");
+    assert_eq!(receiver_race.prompts.get(), 1);
+    assert!(
+        !feedback::show(&setup.base().join("registry"), &setup.instance("worker")).unwrap()
+            ["latest_session_rejection"]
+            .is_null()
+    );
+
+    // Case 2: Halt notification keeps worker-skip exception when dispatcher is unchanged.
+    let halt = Message {
+        id: "tui-halt-ok".into(),
+        from: "worker".into(),
+        to: "lead".into(),
+        reply_to: None,
+        content: "halt: session-rejected".into(),
+    };
+    let halt_ok = PostPromptHookTransport::new(|| {});
+    let receipt = message::send_halt_to_dispatcher(&binding, &halt, &halt_ok).unwrap();
+    assert_eq!(receipt.transport, "accepted");
+    assert_eq!(halt_ok.prompts.get(), 1);
+
+    // Case 3: Halt notification still detects dispatcher session change during prompt.
+    let halt_race = PostPromptHookTransport::new(|| {
+        assert!(!setup.session_start("lead", AgentKind::Claude, "lead-session-2", "clear"));
+    });
+    let halt_err = message::send_halt_to_dispatcher(&binding, &halt, &halt_race)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        halt_err.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "dispatcher change during halt prompt must be submission-unconfirmed: {halt_err}"
+    );
+    assert!(
+        halt_err.contains("do not automatically resend"),
+        "{halt_err}"
+    );
+    assert_eq!(halt_race.prompts.get(), 1);
+
+    // Case 4: Sender (Claude lead) changes session during normal TUI prompt.
+    let sender_setup = Setup::new();
+    sender_setup.start().unwrap();
+    sender_setup.native_state();
+    assert!(sender_setup.session_start("lead", AgentKind::Claude, "lead-session", "startup"));
+    assert!(sender_setup.session_start("worker", AgentKind::Codex, "worker-session", "startup"));
+    team::bind(&sender_setup.team_dir(), "worker", &Native).unwrap();
+    let sender_binding: Binding = serde_json::from_slice(
+        &fs::read(sender_setup.team_dir().join("roles/worker/binding.json")).unwrap(),
+    )
+    .unwrap();
+    let sender_race = PostPromptHookTransport::new(|| {
+        assert!(!sender_setup.session_start("lead", AgentKind::Claude, "lead-session-2", "clear"));
+    });
+    let sender_err = message::send(&sender_binding, &request, &sender_race)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        sender_err.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "sender session change during TUI prompt must be submission-unconfirmed: {sender_err}"
+    );
+    assert!(
+        sender_err.contains("do not automatically resend"),
+        "{sender_err}"
+    );
+    assert_eq!(sender_race.prompts.get(), 1);
 }

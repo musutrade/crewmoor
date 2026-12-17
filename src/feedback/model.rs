@@ -116,6 +116,11 @@ pub fn write_binding_ref(registry: &Path, instance: &str, binding: &Path) -> Res
         })?,
     )
 }
+pub fn remove_binding_ref(registry: &Path, instance: &str) -> Result<()> {
+    let dir = instance_dir(registry, instance)?;
+    fs::remove_file(dir.join("binding-ref.json"))?;
+    Ok(())
+}
 pub fn load_binding_ref(registry: &Path, instance: &str) -> Result<Option<BindingRef>> {
     let dir = instance_dir(registry, instance)?;
     match fs::read(dir.join("binding-ref.json")) {

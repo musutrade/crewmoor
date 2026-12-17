@@ -467,13 +467,22 @@ fn hook_forward_subprocess_returns_empty_json_records_and_forwards() {
     let output = hook::run(
         "codex",
         fixture.dir.path(),
-        &[(feedback::INSTANCE_ENV, &fixture.worker_instance)],
+        &[
+            (feedback::INSTANCE_ENV, &fixture.worker_instance),
+            // Under parallel llvm-cov, 9 coverage-instrumented fixture calls can exceed 8 s.
+            ("CREWMOOR_FORWARD_BUDGET_MS", "25000"),
+        ],
         Some(&input),
     );
     assert!(output.status.success());
     assert_eq!(output.stdout, b"{}\n");
     let last = fixture.last_event();
-    assert_eq!(last["source"], "native-hook");
+    assert_eq!(
+        last["source"],
+        "native-hook",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(last["event"], "SessionEnd");
     assert_eq!(
         fixture.last_message_content()["record"]["event"],
@@ -680,7 +689,10 @@ fn a_subprocess_forward_failure_is_noted_once_and_reported_on_stderr() {
     let output = hook::run(
         "codex",
         fixture.dir.path(),
-        &[(feedback::INSTANCE_ENV, &fixture.worker_instance)],
+        &[
+            (feedback::INSTANCE_ENV, &fixture.worker_instance),
+            ("CREWMOOR_FORWARD_BUDGET_MS", "25000"),
+        ],
         Some(&serde_json::to_vec(&payload).unwrap()),
     );
     assert!(output.status.success());
