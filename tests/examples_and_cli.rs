@@ -80,9 +80,9 @@ fn verify_issue_team_skill(skill: &Path) {
         "SKILL.md",
         "scripts/team-status.py",
         "references/roles.json",
-        "assets/audit-rules.json",
-        "assets/dev-rules.json",
-        "assets/dispatcher-rules.json",
+        "references/tool-policy.md",
+        "references/troubleshooting.md",
+        "assets/restricted-rules.json",
         "assets/release-rules.json",
     ] {
         let text = fs::read_to_string(skill.join(rel)).unwrap();
