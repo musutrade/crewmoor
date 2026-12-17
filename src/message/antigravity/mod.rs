@@ -73,7 +73,6 @@ pub(super) fn send(
         .ok_or("missing bound Antigravity conversation")?;
     let directory = ticket_directory(&binding.config.feedback_registry)?;
     sweep(&directory);
-    let working = receiver_working(binding, recipient, transport)?;
     // Keep the literal ticket free of agy's y/n tool-confirmation keys.
     let ticket = Ticket {
         directory,
@@ -89,7 +88,7 @@ pub(super) fn send(
         created_ms,
         expires_ms: expiry(created_ms, transport.ticket_ttl()),
     })?;
-    submit(binding, recipient, &ticket, &wake, working, transport)
+    submit(binding, recipient, &ticket, &wake, transport)
 }
 
 fn expiry(created_ms: u64, lifetime: Duration) -> u64 {
@@ -102,7 +101,6 @@ fn submit(
     recipient: &Member,
     ticket: &Ticket,
     wake: &Wake,
-    working: bool,
     transport: &impl Transport,
 ) -> Result<Outcome> {
     if let Err(error) = trigger(binding, recipient, &ticket.prompt(), transport) {
@@ -112,12 +110,13 @@ fn submit(
     if let Err(error) = wake.wait(ticket, transport.claim_window()) {
         return ticket.withdraw(error);
     }
-    let current = if ticket.is_settled() {
-        working
-    } else {
-        receiver_working(binding, recipient, transport).unwrap_or(working)
-    };
-    ticket.settle(current)
+    if let Some(outcome) = ticket.settled()? {
+        return Ok(outcome);
+    }
+    match receiver_working(binding, recipient, transport) {
+        Ok(current) => ticket.settle(current),
+        Err(error) => ticket.withdraw_recheck(error),
+    }
 }
 
 /// Only a native report of `working` may keep an unclaimed ticket; anything else is unknown.
@@ -126,13 +125,25 @@ fn receiver_working(
     recipient: &Member,
     transport: &impl Transport,
 ) -> Result<bool> {
-    let value = super::binding::get(&binding.config, &recipient.handle, transport)?;
-    binding.verify(recipient, &value)?;
+    let value = verify_receiver(binding, recipient, transport)?;
     Ok(match binding.config.runtime {
         Runtime::Tui => tui_working(&binding.config.feedback_registry, recipient, &value),
         // hc 0.1.17 `terminal.get`: a native OSC 7501 report in status.state.
         Runtime::Core => value["reported"] == true && value["status"]["state"] == "working",
     })
+}
+
+fn verify_receiver(
+    binding: &Binding,
+    recipient: &Member,
+    transport: &impl Transport,
+) -> Result<Value> {
+    binding.guard()?;
+    feedback::require_unchanged(&binding.config.feedback_registry, &recipient.context)?;
+    let value = super::binding::get(&binding.config, &recipient.handle, transport)?;
+    binding.verify(recipient, &value)?;
+    super::tui::check_process(&binding.config, recipient, transport)?;
+    Ok(value)
 }
 
 fn tui_working(registry: &Path, recipient: &Member, agent: &Value) -> bool {
@@ -261,7 +272,8 @@ mod tests {
     use hook::ticket_batch;
     use std::{io, time::SystemTime};
     use ticket::{
-        CLAIMED, PENDING, REFUSED, REFUSED_ERROR, RETENTION, SOCKET, TOKEN_LENGTH, UNCLAIMED,
+        CLAIMED, EXPIRED_DURING_WAIT, FAILED, INJECTED, PENDING, REFUSED, REFUSED_ERROR, RETENTION,
+        REVOKED_DURING_WAIT, SOCKET, TOKEN_LENGTH, UNCLAIMED,
     };
     use wake::interrupted;
 
@@ -324,25 +336,63 @@ mod tests {
         other.publish(&pending("b", u64::MAX)).unwrap();
         claimed.publish(&pending("a", u64::MAX)).unwrap();
         assert!(claimed.finish(CLAIMED));
-        fs::write(directory.join("junk.pending"), b"not json").unwrap();
+        assert!(claimed.confirm(INJECTED));
         assert_eq!(revoke_instance(root.path(), "a").unwrap(), 1);
         assert!(!first.path(PENDING).exists());
         assert!(other.path(PENDING).exists());
-        assert!(claimed.path(CLAIMED).exists());
+        assert!(claimed.path(INJECTED).exists());
         assert_eq!(first.settle(false).unwrap_err().to_string(), UNCLAIMED);
+        assert_eq!(
+            first.settle(true).unwrap_err().to_string(),
+            REVOKED_DURING_WAIT
+        );
+    }
+
+    #[test]
+    fn revoke_instance_reports_malformed_pending_while_revoking_valid_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = ticket_directory(root.path()).unwrap();
+        let valid = ticket(&directory, &"7".repeat(TOKEN_LENGTH));
+        let other = ticket(&directory, &"8".repeat(TOKEN_LENGTH));
+        valid.publish(&pending("a", u64::MAX)).unwrap();
+        other.publish(&pending("b", u64::MAX)).unwrap();
+        fs::write(directory.join("junk.pending"), b"not json").unwrap();
+        let error = revoke_instance(root.path(), "a").unwrap_err().to_string();
+        assert!(error.contains("revocation incomplete"), "{error}");
+        assert!(!valid.path(PENDING).exists());
+        assert!(other.path(PENDING).exists());
     }
 
     #[test]
     fn settlement_prefers_the_hook_evidence() {
         let root = tempfile::tempdir().unwrap();
         let directory = ticket_directory(root.path()).unwrap();
-        let claimed = ticket(&directory, &"4".repeat(TOKEN_LENGTH));
-        claimed.publish(&pending("a", u64::MAX)).unwrap();
-        assert!(claimed.finish(CLAIMED));
-        assert_eq!(claimed.settle(false).unwrap(), Outcome::Injected);
+        let injected = ticket(&directory, &"4".repeat(TOKEN_LENGTH));
+        injected.publish(&pending("a", u64::MAX)).unwrap();
+        assert!(injected.finish(CLAIMED));
+        assert!(
+            injected
+                .settle(false)
+                .unwrap_err()
+                .to_string()
+                .starts_with(super::super::SUBMISSION_UNCONFIRMED)
+        );
+        assert!(injected.confirm(INJECTED));
+        assert_eq!(injected.settle(false).unwrap(), Outcome::Injected);
         assert_eq!(
-            claimed.withdraw("synthetic".into()).unwrap(),
+            injected.withdraw("synthetic".into()).unwrap(),
             Outcome::Injected
+        );
+        let failed = ticket(&directory, &"9".repeat(TOKEN_LENGTH));
+        failed.publish(&pending("a", u64::MAX)).unwrap();
+        assert!(failed.finish(CLAIMED));
+        assert!(failed.confirm(FAILED));
+        assert!(
+            failed
+                .settle(true)
+                .unwrap_err()
+                .to_string()
+                .starts_with(super::super::SUBMISSION_UNCONFIRMED)
         );
         let refused = ticket(&directory, &"5".repeat(TOKEN_LENGTH));
         refused.publish(&pending("a", u64::MAX)).unwrap();
@@ -355,6 +405,13 @@ mod tests {
         let error = queued.withdraw(NotStarted.into()).unwrap_err();
         assert!(error.is::<NotStarted>());
         assert!(!queued.path(PENDING).exists());
+        let expired = ticket(&directory, &"a".repeat(TOKEN_LENGTH));
+        expired.publish(&pending("a", 1)).unwrap();
+        assert_eq!(
+            expired.settle(true).unwrap_err().to_string(),
+            EXPIRED_DURING_WAIT
+        );
+        assert!(!expired.path(PENDING).exists());
     }
 
     #[test]

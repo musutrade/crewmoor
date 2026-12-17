@@ -5,6 +5,7 @@ mod forward;
 pub mod install;
 pub(crate) mod journal;
 pub(crate) mod model;
+pub(crate) use cli::antigravity_forward_budget;
 pub use cli::cli;
 pub use event::{ingest, report};
 pub use journal::{HOOK_REJECTED, REJECTED, registered_session, require_unchanged, show};
@@ -25,27 +26,49 @@ pub(crate) fn note_antigravity_invocation(
     registry: &Path,
     context: &Context,
     conversation: &str,
+    transport: &impl Transport,
 ) -> Result<()> {
-    let bound = journal::registered_session(registry, context)?;
-    if bound
-        .as_deref()
-        .is_some_and(|session| session != conversation)
-    {
-        journal::record(
-            registry,
-            context,
-            &Event {
-                received_ms: journal::now()?,
-                source: "native-hook".into(),
-                event: "PreInvocation".into(),
-                native_session_id: conversation.into(),
-                native: serde_json::json!({}),
-                summary: None,
-            },
-            false,
-        )?;
+    if !session_differs(registry, context, conversation)? {
+        return Ok(());
+    }
+    model::identifier(conversation)?;
+    let written = record_antigravity_mismatch(registry, context, conversation)?;
+    if let Some(error) = forward_written(registry, &context.instance, &written, transport) {
+        eprintln!("CrewMoor forward unconfirmed; not resent: {error}");
     }
     Ok(())
+}
+
+fn session_differs(registry: &Path, context: &Context, conversation: &str) -> Result<bool> {
+    let bound = journal::registered_session(registry, context)?;
+    Ok(bound
+        .as_deref()
+        .is_some_and(|session| session != conversation))
+}
+
+fn record_antigravity_mismatch(
+    registry: &Path,
+    context: &Context,
+    conversation: &str,
+) -> Result<Appended> {
+    // Persist the halt marker before acquiring the journal lock so lock contention cannot
+    // leave a confirmed root session switch able to dispatch on the old binding.
+    let marked = journal::mark_rejected(registry, context);
+    let event = Event {
+        received_ms: journal::now()?,
+        source: "native-hook".into(),
+        event: "PreInvocation".into(),
+        native_session_id: conversation.into(),
+        native: serde_json::json!({}),
+        summary: None,
+    };
+    match journal::record(registry, context, &event, false) {
+        Ok(written) => Ok(written),
+        Err(error) => {
+            marked?;
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn record_native(
@@ -157,18 +180,14 @@ fn forward_written(
 fn should_forward_recorded(event: &Event) -> bool {
     event.event == "SessionEnd"
 }
-/// Native Stop facts that explicitly report ongoing work or continuation stay local-only.
+/// Only an explicit `fully_idle: false` proves work continues after a native Stop.
+/// `continuation_active` records that this turn was triggered by an earlier Stop Hook.
 pub(super) fn is_non_idle_stop(event: &Event) -> bool {
     event
         .native
         .get("fully_idle")
         .and_then(serde_json::Value::as_bool)
         == Some(false)
-        || event
-            .native
-            .get("continuation_active")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
 }
 fn try_forward(
     registry: &Path,

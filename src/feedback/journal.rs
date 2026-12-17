@@ -60,6 +60,17 @@ fn record_rejection(root: &Path, event: &Event, expected: &str) -> Result<Append
     }
     Ok(Appended::Rejected(notice))
 }
+/// Mark the instance halted via `session-rejected.flag` without needing the journal lock.
+pub(crate) fn mark_rejected(registry: &Path, context: &Context) -> Result<()> {
+    let root = model::instance_dir(registry, &context.instance)?;
+    let flag = root.join(REJECTED_MARKER);
+    if let Err(error) = model::write_new(&flag, b"1")
+        && !flag.exists()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
 /// Append a fact about this callback's own forward, outside any session association.
 pub fn note(registry: &Path, instance: &str, event: &Event) -> Result<()> {
     let root = model::instance_dir(registry, instance)?;

@@ -439,13 +439,35 @@ fn antigravity_tui_cannot_send_as_the_bound_role_from_a_resumed_conversation() {
         "ordinary human prompt",
     );
     assert_eq!(result, json!({}));
+    let submitted = setup.socket.with_extension("submitted");
+    let forwarded: Value = serde_json::from_slice(&fs::read(&submitted).unwrap()).unwrap();
+    assert!(forwarded.to_string().contains("system_halt_notification"));
+    fs::remove_file(&submitted).unwrap();
     let mut outgoing = request("foreign-sender");
     std::mem::swap(&mut outgoing.from, &mut outgoing.to);
     let error = message::send(&binding, &outgoing, &Native)
         .unwrap_err()
         .to_string();
     assert!(error.contains("changed native session"));
-    assert!(!setup.socket.with_extension("submitted").exists());
+    assert!(!submitted.exists());
+}
+
+#[test]
+fn team_stop_reports_incomplete_ticket_revocation_while_still_stopping_owned_resources() {
+    let setup = Setup::new();
+    let binding = bind_antigravity(&setup);
+    let ticket_dir = binding
+        .config
+        .feedback_registry
+        .join(crewmoor::message::antigravity::TICKET_DIRECTORY);
+    fs::create_dir_all(&ticket_dir).unwrap();
+    fs::write(ticket_dir.join("corrupt.pending"), b"not json").unwrap();
+
+    let error = setup.stop().unwrap_err().to_string();
+    assert!(error.contains("team stop incomplete"), "{error}");
+    assert!(error.contains("revocation incomplete"), "{error}");
+    assert!(setup.record("lead").phase.is_stopped());
+    assert!(setup.record("worker").phase.is_stopped());
 }
 
 #[test]

@@ -49,23 +49,27 @@ unknown; it may already have been delivered. It is `not-submitted` when the send
 before the prompt call. Free-form error text is only written to stderr, never to disk. This
 record is not a session fact: `require_unchanged` and the session association ignore it.
 
-**Time bound.** The generated Codex and Claude Hook entries (and Antigravity `Stop`)
-specify a 10 s timeout. The callback's worker-forward deadline defaults to 8 s,
-configurable through `CREWMOOR_FORWARD_BUDGET_MS`, leaving margin inside the 10 s outer
-Hook timeout to record `native-hook-unconfirmed`, revoke any unclaimed Antigravity
-ticket, and return a neutral response. A call past that shared deadline is not started.
-The callback checks its context before reading stdin, and reads at most 1 MiB. On the
-core runtime `exchange_within` enforces a single wall-clock deadline across write and
-chunked reads, so a slow-drip peer cannot extend one call beyond it.
-For an Antigravity dispatcher the forward waits up to 6 s after the ticket submission
-for the Hook claim, capped by the remaining shared forwarding deadline. A dispatcher in
-a `working` turn yields `ticket-queued`, a successful forward; see
-[Antigravity CLI](messages.md#antigravity-cli).
+**Time bound.** The generated Codex, Claude and Antigravity (`SessionStart`, `Stop`,
+`PreInvocation`) Hook entries all specify a 10 s outer timeout. The callback's
+worker-forward deadline defaults to 8 s, configurable through
+`CREWMOOR_FORWARD_BUDGET_MS` (for installed Antigravity callbacks, shorter
+overrides apply and values above 8 s are capped at 8 s), leaving margin inside
+the 10 s outer Hook timeout to recheck receiver state, revoke any unclaimed
+Antigravity ticket, record `native-hook-unconfirmed`, and return a neutral
+response. A call past that shared deadline is not started. The callback checks its context before reading stdin, and
+reads at most 1 MiB. On the core runtime `exchange_within` enforces a single
+wall-clock deadline across write and chunked reads, so a slow-drip peer cannot extend
+one call beyond it. For an Antigravity dispatcher the forward waits up to 6 s after
+the ticket submission for the Hook claim, capped by the remaining shared forwarding
+deadline. A dispatcher in a `working` turn yields `ticket-queued`, a successful
+forward; see [Antigravity CLI](messages.md#antigravity-cli).
 
-**Halt path.** When a worker's session changes (e.g. `/clear`), the journal appends a
-`session-rejected` record and the normal `message::send` route would refuse it (the worker's
-`require_unchanged` fails). The halt path skips only the sender session check. It still requires
-`from` to be the bound worker and `to` its dispatcher, and marks the message
+**Halt path.** When a worker's session changes (e.g. `/clear` or switching to a
+resumed Antigravity root conversation), the journal appends a `session-rejected`
+record (including from Antigravity `SessionStart`, `Stop`, or `PreInvocation`) and
+the normal `message::send` route would refuse it (the worker's `require_unchanged`
+fails). The halt path skips only the sender session check. It still requires `from`
+to be the bound worker and `to` its dispatcher, and marks the message
 `"system_halt_notification": true`.
 
 Every rejected Hook appends its own `session-rejected` record, so after `/clear` each Hook
@@ -163,9 +167,10 @@ The following are **outside** this step:
 `tests/feedback_hook_forward.rs` covers:
 
 - Only bound workers forwarded; unbound instance is skipped.
-- Event filter: idle/unspecified Stop and SessionEnd forwarded; non-idle Stop
-  (`fully_idle: false` or `continuation_active: true`), SessionStart, and UserPromptSubmit
-  recorded locally without forwarding (session-rejected still forwards as halt).
+- Event filter: `SessionEnd` forwarded; `Stop` (all `fully_idle` /
+  `continuation_active` combinations), `SessionStart`, and `UserPromptSubmit`
+  recorded locally without forwarding (`session-rejected` from `SessionStart`,
+  `Stop`, `UserPromptSubmit`, or Antigravity `PreInvocation` still forwards as halt).
 - Halt exception: session-rejected forwarded with `system_halt_notification: true`.
 - Transport failure: the Stop is recorded, one `native-hook-unconfirmed` record is added,
   exactly one attempt is made, and a later normal send still works.
