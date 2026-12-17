@@ -90,6 +90,9 @@ pub fn prompt(
     text: &str,
     timeout: Duration,
 ) -> Result<PromptReceipt> {
+    if timeout.is_zero() {
+        return Err(crate::message::NotStarted.into());
+    }
     let endpoint = matched(config, member)?;
     endpoint.api(timeout)?.prompt(&endpoint.session_id, text)
 }

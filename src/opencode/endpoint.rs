@@ -11,7 +11,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -64,6 +64,13 @@ impl Endpoint {
     }
 
     pub fn verify(&self, timeout: Duration) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
+        self.verify_processes()?;
+        self.verify_server(deadline)?;
+        self.api_before(deadline)?.session(&self.session_id)
+    }
+
+    fn verify_processes(&self) -> Result<()> {
         for (subject, identity) in [
             ("opencode-launcher", &self.launcher),
             ("opencode-server", &self.server),
@@ -71,14 +78,25 @@ impl Endpoint {
         ] {
             process::same_as(subject, identity)?;
         }
-        let api = self.api(timeout)?;
-        let info = api.get("/api/info")?;
+        Ok(())
+    }
+
+    fn verify_server(&self, deadline: Instant) -> Result<()> {
+        let info = self.api_before(deadline)?.get("/api/info")?;
         if info["pid"].as_u64() != Some(u64::from(self.server.pid))
             || info["version"] != self.version
         {
             return Err("private OpenCode server identity/version differs".into());
         }
-        api.session(&self.session_id)
+        Ok(())
+    }
+
+    fn api_before(&self, deadline: Instant) -> Result<Api> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("private OpenCode endpoint verification timeout exhausted".into());
+        }
+        self.api(left)
     }
 
     pub fn save(&self, registry: &Path) -> Result<()> {
