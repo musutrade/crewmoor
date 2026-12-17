@@ -235,11 +235,7 @@ fn send_opencode<'a>(
     }
     let verified = submitted
         .and_then(|receipt| {
-            binding.guard()?;
-            binding.check(&binding.dispatcher, transport)?;
-            if !is_halt {
-                binding.check(&binding.worker, transport)?;
-            }
+            recheck_bound(binding, is_halt, transport)?;
             Ok(receipt)
         })
         .map_err(|error| {
@@ -251,6 +247,27 @@ fn send_opencode<'a>(
         native_turn: None,
         native_prompt: Some(verified),
     })
+}
+fn recheck_bound(binding: &Binding, is_halt: bool, transport: &impl Transport) -> Result<()> {
+    binding.guard()?;
+    binding.check(&binding.dispatcher, transport)?;
+    if !is_halt {
+        binding.check(&binding.worker, transport)?;
+    }
+    binding.guard()
+}
+fn tui_submitted(
+    binding: &Binding,
+    recipient: &Member,
+    value: &serde_json::Value,
+    is_halt: bool,
+    transport: &impl Transport,
+) -> Result<()> {
+    if value["type"] != "agent_prompted" {
+        return Err("missing native prompt acceptance".into());
+    }
+    binding.verify(recipient, &value["agent"])?;
+    recheck_bound(binding, is_halt, transport)
 }
 fn submission(
     binding: &Binding,
@@ -268,11 +285,7 @@ fn submission(
         if binding.config.runtime == crate::config::Runtime::Core {
             return core::submitted(binding, &value, is_halt, transport).map(Some);
         }
-        if value["type"] != "agent_prompted" {
-            return Err("missing native prompt acceptance".into());
-        }
-        binding.verify(recipient, &value["agent"])?;
-        binding.guard()?;
+        tui_submitted(binding, recipient, &value, is_halt, transport)?;
         Ok(None)
     });
     verified.map_err(|error| {
