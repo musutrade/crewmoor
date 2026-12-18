@@ -135,6 +135,27 @@ pub fn layout(app: &Binding) -> Result<Value> {
 pub fn exchange(socket: &std::path::Path, method: &str, params: Value) -> Result<Value> {
     exchange_within(socket, method, params, Duration::from_secs(10))
 }
+/// Failure after one or more request bytes were written to the core socket,
+/// so the core may still queue or execute the request.
+#[derive(Debug)]
+pub struct PostWriteError {
+    source: Box<dyn std::error::Error>,
+}
+impl PostWriteError {
+    pub fn new(source: Box<dyn std::error::Error>) -> Self {
+        Self { source }
+    }
+}
+impl std::fmt::Display for PostWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+impl std::error::Error for PostWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
 pub fn exchange_within(
     socket: &std::path::Path,
     method: &str,
@@ -142,13 +163,68 @@ pub fn exchange_within(
     limit: Duration,
 ) -> Result<Value> {
     let deadline = Instant::now() + limit;
-    let first = remaining_budget(deadline)?;
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_write_timeout(Some(first))?;
+    let mut stream = connect_stream(socket, deadline)?;
     let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-    stream.write_all(format!("{request}\n").as_bytes())?;
-    let line = read_line_until(&mut stream, deadline)?;
-    decode(serde_json::from_slice(&line)?)
+    write_request(&mut stream, format!("{request}\n").as_bytes())?;
+    read_reply(&mut stream, deadline)
+}
+fn connect_stream(socket: &std::path::Path, deadline: Instant) -> Result<UnixStream> {
+    let first = remaining_budget(deadline)?;
+    let stream = UnixStream::connect(socket)?;
+    stream.set_write_timeout(Some(first))?;
+    Ok(stream)
+}
+fn write_request(stream: &mut impl Write, mut bytes: &[u8]) -> Result<()> {
+    let mut wrote = 0usize;
+    while !bytes.is_empty() {
+        let count = write_step(stream, bytes, wrote)?;
+        wrote += count;
+        bytes = &bytes[count..];
+    }
+    Ok(())
+}
+fn write_step(stream: &mut impl Write, bytes: &[u8], wrote: usize) -> Result<usize> {
+    match stream.write(bytes) {
+        Ok(0) => Err(write_error(
+            io::Error::new(io::ErrorKind::WriteZero, "failed to write core RPC request"),
+            wrote,
+        )),
+        Ok(count) => Ok(count),
+        Err(error) => write_io_error(error, wrote),
+    }
+}
+fn write_io_error(error: io::Error, wrote: usize) -> Result<usize> {
+    if error.kind() == io::ErrorKind::Interrupted {
+        return Ok(0);
+    }
+    Err(write_error(error, wrote))
+}
+fn write_error(error: io::Error, wrote: usize) -> Box<dyn std::error::Error> {
+    if wrote == 0 {
+        error.into()
+    } else {
+        post_write(error.into())
+    }
+}
+fn read_reply(stream: &mut UnixStream, deadline: Instant) -> Result<Value> {
+    let line = read_line_until(stream, deadline).map_err(post_write)?;
+    let reply = serde_json::from_slice(&line).map_err(|error| post_write(error.into()))?;
+    decode_reply(reply)
+}
+fn decode_reply(reply: Value) -> Result<Value> {
+    match decode(reply) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if error.is::<crate::failure::NativeFailure>() {
+                Err(error)
+            } else {
+                Err(post_write(error))
+            }
+        }
+    }
+}
+fn post_write(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    Box::new(PostWriteError::new(error))
 }
 fn remaining_budget(deadline: Instant) -> Result<Duration> {
     deadline
@@ -325,4 +401,83 @@ pub fn existing_layout(app: &Binding, doc: &Value) -> Result<()> {
         tabs.as_array().ok_or("App tabs unavailable")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedWriter {
+        steps: VecDeque<io::Result<usize>>,
+        written: Vec<u8>,
+    }
+    impl ScriptedWriter {
+        fn new(steps: Vec<io::Result<usize>>) -> Self {
+            Self {
+                steps: steps.into(),
+                written: Vec::new(),
+            }
+        }
+    }
+    impl Write for ScriptedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let step = self.steps.pop_front().unwrap()?;
+            self.written.extend_from_slice(&buf[..step]);
+            Ok(step)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_request_distinguishes_zero_byte_and_partial_write_failures() {
+        let mut ok_writer = ScriptedWriter::new(vec![
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(2),
+            Ok(2),
+        ]);
+        write_request(&mut ok_writer, b"ping").unwrap();
+        assert_eq!(ok_writer.written, b"ping");
+
+        let mut pre_err =
+            ScriptedWriter::new(vec![Err(io::Error::from(io::ErrorKind::WouldBlock))]);
+        let error = write_request(&mut pre_err, b"ping").unwrap_err();
+        assert!(!error.is::<PostWriteError>());
+
+        let mut pre_zero = ScriptedWriter::new(vec![Ok(0)]);
+        let error = write_request(&mut pre_zero, b"ping").unwrap_err();
+        assert!(!error.is::<PostWriteError>());
+
+        let mut post_err =
+            ScriptedWriter::new(vec![Ok(2), Err(io::Error::from(io::ErrorKind::WouldBlock))]);
+        let error = write_request(&mut post_err, b"ping").unwrap_err();
+        assert!(error.is::<PostWriteError>());
+        assert!(error.source().is_some());
+
+        let mut post_zero = ScriptedWriter::new(vec![Ok(1), Ok(0)]);
+        let error = write_request(&mut post_zero, b"ping").unwrap_err();
+        assert!(error.is::<PostWriteError>());
+    }
+
+    #[test]
+    fn decode_reply_preserves_native_failure_and_marks_envelope_errors_post_write() {
+        let ok = decode_reply(json!({"jsonrpc":"2.0","id":1,"result":{"turn":3}})).unwrap();
+        assert_eq!(ok["turn"], 3);
+
+        let native = decode_reply(json!({
+            "jsonrpc":"2.0","id":1,
+            "error":{"code":-32000,"message":"blocked","data":{"kind":"blocked"}}
+        }))
+        .unwrap_err();
+        assert!(native.is::<crate::failure::NativeFailure>());
+        assert!(!native.is::<PostWriteError>());
+
+        let bad_envelope = decode_reply(json!({"jsonrpc":"1.0","id":1,"result":{}})).unwrap_err();
+        assert!(bad_envelope.is::<PostWriteError>());
+
+        let missing_result = decode_reply(json!({"jsonrpc":"2.0","id":1})).unwrap_err();
+        assert!(missing_result.is::<PostWriteError>());
+    }
 }

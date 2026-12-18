@@ -1199,3 +1199,108 @@ fn tui_antigravity_reply_injects_roles_full_reply_to_and_verbatim_body_once() {
         fs::read_to_string(fixture.binding.config.socket.with_extension("prompts")).unwrap();
     assert_eq!(prompts.lines().count(), 1);
 }
+
+struct MutatedPromptReply {
+    clock: Clock,
+    kind: &'static str,
+    shift_terminal: bool,
+}
+impl Transport for MutatedPromptReply {
+    fn call(&self, config: &Config, args: &[String]) -> crewmoor::Result<Value> {
+        let mut reply = self.clock.call(config, args)?;
+        if args.get(1).map(String::as_str) == Some("prompt") {
+            reply["type"] = json!(self.kind);
+            if self.shift_terminal {
+                reply["agent"]["terminal_id"] = json!("shifted-after-prompt");
+            }
+        }
+        Ok(reply)
+    }
+    fn claim_window(&self) -> Duration {
+        self.clock.claim_window()
+    }
+    fn ticket_ttl(&self) -> Duration {
+        self.clock.ticket_ttl()
+    }
+}
+
+struct PromptTimeoutTransport {
+    clock: Clock,
+    ticket: std::cell::RefCell<Option<String>>,
+}
+impl Transport for PromptTimeoutTransport {
+    fn call(&self, config: &Config, args: &[String]) -> crewmoor::Result<Value> {
+        if let [agent, prompt, _, ticket] = args
+            && agent == "agent"
+            && prompt == "prompt"
+        {
+            self.ticket.replace(Some(ticket.clone()));
+            return Err(crewmoor::failure::NativeFailure {
+                code: "timeout".into(),
+                message: "owned CLI 1 timed out; request outcome unknown; never resend".into(),
+            }
+            .into());
+        }
+        self.clock.call(config, args)
+    }
+    fn claim_window(&self) -> Duration {
+        self.clock.claim_window()
+    }
+    fn ticket_ttl(&self) -> Duration {
+        self.clock.ticket_ttl()
+    }
+}
+
+#[test]
+fn tui_post_prompt_verify_failure_and_timeout_keep_pending_ticket_for_late_claim() {
+    let fixture = Fixture::new("idle");
+
+    // 1. After agent_prompted, binding.verify failure must keep `.pending` and report unconfirmed.
+    let verify_fail = MutatedPromptReply {
+        clock: Clock::new(30, 600_000),
+        kind: "agent_prompted",
+        shift_terminal: true,
+    };
+    let err = fixture
+        .send("tui-verify-1", &verify_fail)
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+    assert!(!err.contains("task not released"), "{err}");
+    let ticket = fixture.last_ticket();
+    assert!(fixture.files(&ticket, "pending").exists());
+    let output = fixture.claim(CONVERSATION, &ticket);
+    assert!(output.get("terminationBehavior").is_none(), "{output}");
+    assert!(envelopes(&output)[0].contains("synthetic business body tui-verify-1"));
+
+    // 2. CLI timeout during agent prompt may have delivered the ticket: keep `.pending`.
+    let timed_out = PromptTimeoutTransport {
+        clock: Clock::new(30, 600_000),
+        ticket: std::cell::RefCell::new(None),
+    };
+    let err = fixture
+        .send("tui-timeout-1", &timed_out)
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+    assert!(!err.contains("task not released"), "{err}");
+    let ticket = timed_out.ticket.take().unwrap();
+    assert!(fixture.files(&ticket, "pending").exists());
+    let output = fixture.claim(CONVERSATION, &ticket);
+    assert!(output.get("terminationBehavior").is_none(), "{output}");
+    assert!(envelopes(&output)[0].contains("synthetic business body tui-timeout-1"));
+
+    // 3. Unacknowledged non-agent_prompted reply is pre-submission refusal: revoke immediately.
+    let unacked = MutatedPromptReply {
+        clock: Clock::new(30, 600_000),
+        kind: "unexpected_reply",
+        shift_terminal: false,
+    };
+    let err = fixture
+        .send("tui-unacked-1", &unacked)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+    assert!(err.contains("task not released"), "{err}");
+    assert!(!fixture.files(&fixture.last_ticket(), "pending").exists());
+}

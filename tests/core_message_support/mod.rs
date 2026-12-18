@@ -150,12 +150,26 @@ fn serve(listener: UnixListener, state: &Mutex<Value>, calls: &Mutex<Vec<Value>>
         assert_eq!(request["jsonrpc"], "2.0");
         assert_eq!(request["id"], 1);
         calls.lock().unwrap().push(request.clone());
-        if let Some(response) = respond(&request, &mut state.lock().unwrap()) {
-            stream
-                .write_all(format!("{response}\n").as_bytes())
-                .unwrap();
+        let (delay_ms, response) = handle_request(&request, state);
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        if let Some(response) = response {
+            let _ = stream.write_all(format!("{response}\n").as_bytes());
         }
     }
+}
+fn handle_request(request: &Value, state: &Mutex<Value>) -> (u64, Option<Value>) {
+    let mut locked = state.lock().unwrap();
+    let delay_ms = send_delay_ms(request, &locked);
+    let response = respond(request, &mut locked);
+    (delay_ms, response)
+}
+fn send_delay_ms(request: &Value, state: &Value) -> u64 {
+    if request["method"] == "terminal.send" {
+        return state["send_delay_ms"].as_u64().unwrap_or(0);
+    }
+    0
 }
 fn respond(request: &Value, state: &mut Value) -> Option<Value> {
     let result = match request["method"].as_str().unwrap() {
@@ -174,6 +188,8 @@ fn send_result(state: &mut Value) -> Option<Value> {
         "lost" => None,
         "blocked" => Some(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,
             "message":"native dialog needs attention","data":{"kind":"blocked"}}})),
+        "status-mismatch" => Some(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,
+            "message":"terminal status changed","data":{"kind":"status_mismatch"}}})),
         "missing-turn" => Some(json!({"jsonrpc":"2.0","id":1,"result":{}})),
         "changed-after-send" => {
             state["t1"]["created_ms"] = json!(2);

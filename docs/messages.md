@@ -291,7 +291,27 @@ injecting any body and without re-terminating in a loop. Ordinary prompts and
 newly injected tickets clear that record. A ticket batch never falls through to
 the model on its initial turn.
 
-**Outcome.** After submitting the ticket trigger, the sender waits for the Hook
+**Outcome.** Trigger failures are classified by phase. If submission fails
+before any trigger bytes are written (including `NotStarted` budget exhaustion,
+pre-send `terminal.get`/verification/guard failures, socket connect or 0-byte
+write errors) or the container explicitly refuses submission (such as
+`herdr-core` returning a JSON-RPC `"error"` like `blocked` or
+`status_mismatch`, or a TUI reply not acknowledging `agent_prompted`), the
+sender atomically revokes `<token>.pending` and reports `task not released`
+(`NotStarted` is returned unchanged). If submission becomes ambiguous after
+request bytes were written or a prompt was acknowledged (`herdr-core`
+`terminal.send` partial write error, read timeout/`WouldBlock`/`os error 11`,
+EOF, malformed reply, missing `turn`, or TUI `agent prompt` timeout or
+post-`agent_prompted` verification failure), the sender **never** revokes
+`<token>.pending`: it still waits up to `claim_window` (`0s` when a `Bounded`
+forward budget is already spent), converges to `hook-injected` if the Hook
+confirms `.injected` in time, or keeps `<token>.pending` claimable until
+`expires_ms` (or `team stop` revocation) so a late delivery after `draft_wait`
+can still be claimed by `PreInvocation`, and reports
+`message submission unconfirmed: ...; do not automatically resend` (`--compact`:
+`结果未确认 · ...（切勿自动重发）`).
+
+After a confirmed trigger submission, the sender waits for the Hook
 settlement (up to 10 s for `message send`; up to 6 s for a Hook forward from
 `SessionStart`, `Stop`, `SessionEnd` or `PreInvocation`, capped by the remaining
 8 s default shared forwarding deadline so recheck, revocation, unconfirmed notes
@@ -323,9 +343,9 @@ Missing facts mean unknown, which revokes.
 | --- | --- |
 | `transport: hook-injected` | The matching Hook claimed the ticket, wrote and flushed `injectSteps`, and confirmed `.injected`. |
 | `transport: ticket-queued` | A native report showed the receiver `working` and `<token>.pending` still exists and has not expired. Under Antigravity CLI 1.5.32 `queuedMessages` settings ([CLI settings reference](https://antigravity.google/docs/cli/reference/#configuration-keys-settingsjson)), `"queue"` (default) holds the follow-up line until the current turn ends, whereas `"send-immediately"` may insert it at an in-turn step boundary (which can claim the ticket mid-turn — returning `hook-injected` if within the wait window, or claiming after `ticket-queued` at the next step boundary, while later `invocationNum > 0` callbacks pass through once settled). The ticket stays claimable until `expires_ms`, then can never be released. |
-| error `... task not released` | No native report showed the receiver `working` and nothing claimed the ticket in the window, the ticket was revoked or expired before queuing, the receiver identity/session changed, or submission failed. The sender atomically removed `<token>.pending` (or confirmed it was already gone), so a later Hook can only terminate. |
+| error `... task not released` | No native report showed the receiver `working` and nothing claimed the ticket in the window, the ticket was revoked or expired before queuing, the receiver identity/session changed, or submission failed before any trigger bytes were written / was explicitly refused by the container (e.g. `herdr-core` JSON-RPC `"error"` such as `blocked` or `status_mismatch`). The sender atomically removed `<token>.pending` (or confirmed it was already gone), so a later Hook can only terminate. |
 | error `... different instance or conversation` | The Hook refused the ticket (`.refused`); the binding is retained. |
-| error `message submission unconfirmed: ...` | The Hook claimed the ticket (`.claimed`/`.failed`) without confirmed write+flush, or pending ticket verification/revocation failed due to I/O or parse errors. Do not automatically resend. |
+| error `message submission unconfirmed: ...` | Trigger submission became ambiguous after request bytes were written or a prompt was acknowledged (e.g. `herdr-core` `terminal.send` read timeout / `WouldBlock` / EOF / malformed reply / missing `turn`, or TUI `agent prompt` timeout / post-`agent_prompted` verification failure) and the Hook did not settle within the wait window — `<token>.pending` stays claimable until `expires_ms` (or `team stop`) so a late terminal delivery can still be claimed by `PreInvocation`; or the Hook claimed the ticket (`.claimed`/`.failed`) without confirmed write+flush; or pending ticket verification/revocation failed due to I/O or parse errors. Do not automatically resend (`--compact` renders `结果未确认 · ...（切勿自动重发）`). |
 
 If the Hook confirms injection during revocation, the injection wins and the
 result is `hook-injected`; if it claimed the ticket without confirmed write+flush,
