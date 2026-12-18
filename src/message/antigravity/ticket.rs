@@ -107,13 +107,26 @@ impl Ticket {
         }
         Ok(None)
     }
-    /// Trigger failed: nothing may be released later.
+    /// Trigger failed before request bytes were written or was explicitly refused: nothing may be released later.
     pub(super) fn withdraw(&self, error: Box<dyn std::error::Error>) -> Result<Outcome> {
         match self.revoke()? {
             Some(outcome) => Ok(outcome),
             None if error.is::<NotStarted>() => Err(error),
             None => Err(format!("{error}; Antigravity ticket revoked; task not released").into()),
         }
+    }
+    /// Trigger outcome is unknown after request bytes were written (or prompt acknowledged):
+    /// report any settled Hook state, otherwise keep `.pending` claimable for late delivery.
+    pub(super) fn unconfirmed_trigger(
+        &self,
+        error: &(dyn std::error::Error + 'static),
+    ) -> Result<Outcome> {
+        if let Some(outcome) = self.settled()? {
+            return Ok(outcome);
+        }
+        Err(unconfirmed(&format!(
+            "{error}; Antigravity ticket kept pending for late delivery"
+        )))
     }
     /// Post-submit receiver recheck failed: withdraw any unclaimed ticket and never resend.
     pub(super) fn withdraw_recheck(&self, error: Box<dyn std::error::Error>) -> Result<Outcome> {

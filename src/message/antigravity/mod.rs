@@ -97,6 +97,15 @@ fn expiry(created_ms: u64, lifetime: Duration) -> u64 {
     created_ms.saturating_add(lifetime)
 }
 
+/// Trigger failure phase used to decide whether `.pending` may be revoked safely.
+pub(super) enum TriggerFailure {
+    /// Failed before any trigger bytes were written, or the container explicitly refused submission.
+    PreWrite(Box<dyn std::error::Error>),
+    /// Trigger submission may already be in flight (post-write read timeout, EOF, malformed reply,
+    /// missing receipt turn, or post-prompt verification/timeout error).
+    Ambiguous(Box<dyn std::error::Error>),
+}
+
 fn submit(
     binding: &Binding,
     recipient: &Member,
@@ -104,9 +113,22 @@ fn submit(
     wake: &Wake,
     transport: &impl Transport,
 ) -> Result<Outcome> {
-    if let Err(error) = trigger(binding, recipient, &ticket.prompt(), transport) {
-        return ticket.withdraw(error);
+    match trigger(binding, recipient, &ticket.prompt(), transport) {
+        Ok(()) => finish_submitted(binding, recipient, ticket, wake, transport),
+        Err(TriggerFailure::PreWrite(error)) => ticket.withdraw(error),
+        Err(TriggerFailure::Ambiguous(error)) => {
+            settle_ambiguous(ticket, wake, transport.claim_window(), error)
+        }
     }
+}
+
+fn finish_submitted(
+    binding: &Binding,
+    recipient: &Member,
+    ticket: &Ticket,
+    wake: &Wake,
+    transport: &impl Transport,
+) -> Result<Outcome> {
     // The window starts after submission; route checks never shorten it.
     if let Err(error) = wake.wait(ticket, transport.claim_window()) {
         return ticket.withdraw(error);
@@ -118,6 +140,17 @@ fn submit(
         Ok(current) => ticket.settle(current),
         Err(error) => ticket.withdraw_recheck(error),
     }
+}
+
+fn settle_ambiguous(
+    ticket: &Ticket,
+    wake: &Wake,
+    window: Duration,
+    error: Box<dyn std::error::Error>,
+) -> Result<Outcome> {
+    // Even if waiting fails, never revoke a ticket whose trigger may already be in flight.
+    let _ = wake.wait(ticket, window);
+    ticket.unconfirmed_trigger(error.as_ref())
 }
 
 /// Only a native report of `working` may keep an unclaimed ticket; anything else is unknown.
@@ -271,19 +304,43 @@ fn trigger(
     recipient: &Member,
     ticket: &str,
     transport: &impl Transport,
-) -> Result<()> {
+) -> std::result::Result<(), TriggerFailure> {
     match binding.config.runtime {
-        Runtime::Tui => {
-            let reply = transport.call(
-                &binding.config,
-                &strings(&["agent", "prompt", &recipient.handle, ticket]),
-            )?;
-            if reply["type"] != "agent_prompted" {
-                return Err("Herdr did not acknowledge the Antigravity ticket".into());
-            }
-            binding.verify(recipient, &reply["agent"])
-        }
+        Runtime::Tui => tui_trigger(binding, recipient, ticket, transport),
         Runtime::Core => super::core::antigravity_trigger(binding, recipient, ticket, transport),
+    }
+}
+
+fn tui_trigger(
+    binding: &Binding,
+    recipient: &Member,
+    ticket: &str,
+    transport: &impl Transport,
+) -> std::result::Result<(), TriggerFailure> {
+    let reply = transport
+        .call(
+            &binding.config,
+            &strings(&["agent", "prompt", &recipient.handle, ticket]),
+        )
+        .map_err(classify_tui_error)?;
+    if reply["type"] != "agent_prompted" {
+        return Err(TriggerFailure::Ambiguous(
+            "Herdr did not acknowledge the Antigravity ticket".into(),
+        ));
+    }
+    binding
+        .verify(recipient, &reply["agent"])
+        .map_err(TriggerFailure::Ambiguous)
+}
+
+fn classify_tui_error(error: Box<dyn std::error::Error>) -> TriggerFailure {
+    if error.is::<NotStarted>()
+        || error.is::<crate::transport::SpawnError>()
+        || super::pre_write_refusal(error.as_ref()).is_some()
+    {
+        TriggerFailure::PreWrite(error)
+    } else {
+        TriggerFailure::Ambiguous(error)
     }
 }
 
@@ -473,5 +530,47 @@ mod tests {
         assert!(ticket_batch(" \n ").is_none());
         assert!(interrupted(io::Error::from(io::ErrorKind::Interrupted)).is_ok());
         assert!(interrupted(io::Error::from(io::ErrorKind::Other)).is_err());
+    }
+
+    #[test]
+    fn unconfirmed_trigger_settles_hook_evidence_or_keeps_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = ticket_directory(root.path()).unwrap();
+        let timeout = io::Error::from(io::ErrorKind::WouldBlock);
+
+        let pending_ticket = ticket(&directory, &"b".repeat(TOKEN_LENGTH));
+        pending_ticket.publish(&pending("a", u64::MAX)).unwrap();
+        let err = pending_ticket
+            .unconfirmed_trigger(&timeout)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(super::super::SUBMISSION_UNCONFIRMED),
+            "{err}"
+        );
+        assert!(err.contains("do not automatically resend"), "{err}");
+        assert!(!err.contains("ticket revoked"), "{err}");
+        assert!(!err.contains("task not released"), "{err}");
+        assert!(pending_ticket.path(PENDING).exists());
+
+        let injected = ticket(&directory, &"c".repeat(TOKEN_LENGTH));
+        injected.publish(&pending("a", u64::MAX)).unwrap();
+        assert!(injected.finish(CLAIMED));
+        assert!(injected.confirm(INJECTED));
+        assert_eq!(
+            injected.unconfirmed_trigger(&timeout).unwrap(),
+            Outcome::Injected
+        );
+
+        let refused = ticket(&directory, &"d".repeat(TOKEN_LENGTH));
+        refused.publish(&pending("a", u64::MAX)).unwrap();
+        assert!(refused.finish(REFUSED));
+        assert_eq!(
+            refused
+                .unconfirmed_trigger(&timeout)
+                .unwrap_err()
+                .to_string(),
+            REFUSED_ERROR
+        );
     }
 }

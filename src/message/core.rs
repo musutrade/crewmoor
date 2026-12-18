@@ -177,16 +177,39 @@ pub(super) fn antigravity_trigger(
     recipient: &Member,
     ticket: &str,
     transport: &impl Transport,
-) -> Result<()> {
+) -> std::result::Result<(), super::antigravity::TriggerFailure> {
+    let args = prepare_antigravity_send(binding, recipient, ticket, transport)
+        .map_err(super::antigravity::TriggerFailure::PreWrite)?;
+    let receipt = transport
+        .call(&binding.config, &args)
+        .map_err(classify_core_send_error)?;
+    if receipt["turn"].as_u64().is_none() {
+        return Err(super::antigravity::TriggerFailure::Ambiguous(
+            "missing core ticket submission receipt".into(),
+        ));
+    }
+    Ok(())
+}
+fn prepare_antigravity_send(
+    binding: &Binding,
+    recipient: &Member,
+    ticket: &str,
+    transport: &impl Transport,
+) -> Result<Vec<String>> {
     let value = transport.call(&binding.config, &strings(&["get", &recipient.handle]))?;
     binding.verify(recipient, &value)?;
     let args = antigravity_input(&value, &recipient.handle, ticket)?;
     binding.guard()?;
-    let receipt = transport.call(&binding.config, &args)?;
-    receipt["turn"]
-        .as_u64()
-        .ok_or("missing core ticket submission receipt")?;
-    Ok(())
+    Ok(args)
+}
+fn classify_core_send_error(
+    error: Box<dyn std::error::Error>,
+) -> super::antigravity::TriggerFailure {
+    if error.is::<crate::app::PostWriteError>() {
+        super::antigravity::TriggerFailure::Ambiguous(error)
+    } else {
+        super::antigravity::TriggerFailure::PreWrite(error)
+    }
 }
 fn antigravity_input(value: &Value, terminal: &str, ticket: &str) -> Result<Vec<String>> {
     if value["reported"] == true {

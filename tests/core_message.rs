@@ -894,3 +894,306 @@ fn core_antigravity_reply_delivers_roles_body_and_reply_to_in_single_hook_inject
     assert!(text.contains("团队 core-message-test · 消息 reply-core-77 · 回复 req-core-77"));
     assert!(text.contains(&reply.content));
 }
+
+struct CoreLimits {
+    rpc: std::time::Duration,
+    window: std::time::Duration,
+}
+impl Transport for CoreLimits {
+    fn call(
+        &self,
+        config: &message::Config,
+        args: &[String],
+    ) -> crewmoor::Result<serde_json::Value> {
+        message::Bounded::new(self.rpc).call(config, args)
+    }
+    fn claim_window(&self) -> std::time::Duration {
+        self.window
+    }
+}
+
+struct BreakSocketOnSend;
+impl Transport for BreakSocketOnSend {
+    fn call(
+        &self,
+        config: &message::Config,
+        args: &[String],
+    ) -> crewmoor::Result<serde_json::Value> {
+        if args.first().map(String::as_str) == Some("send") {
+            let mut broken: message::Config =
+                serde_json::from_value(serde_json::to_value(config)?)?;
+            broken.socket = config.socket.with_extension("missing");
+            return Native.call(&broken, args);
+        }
+        Native.call(config, args)
+    }
+}
+
+fn pending_ticket_files(registry: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = fs::read_dir(registry.join(message::antigravity::TICKET_DIRECTORY)) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pending"))
+        .collect()
+}
+
+struct CoreTimeoutThenHook {
+    rpc: std::time::Duration,
+    window: std::time::Duration,
+    instance: String,
+    deliver: std::cell::RefCell<Option<std::thread::JoinHandle<(String, serde_json::Value)>>>,
+}
+impl CoreTimeoutThenHook {
+    fn spawn_late_hook(&self, registry: std::path::PathBuf, ticket: String) {
+        let instance = self.instance.clone();
+        let handle = std::thread::spawn(move || {
+            let reply = agy_hook::callback(&registry, &instance, "native-worker", &ticket);
+            (ticket, reply)
+        });
+        self.deliver.replace(Some(handle));
+    }
+}
+impl Transport for CoreTimeoutThenHook {
+    fn call(
+        &self,
+        config: &message::Config,
+        args: &[String],
+    ) -> crewmoor::Result<serde_json::Value> {
+        let result = message::Bounded::new(self.rpc).call(config, args);
+        if is_postwrite_send(&result, args) {
+            self.spawn_late_hook(config.feedback_registry.clone(), args[2].clone());
+        }
+        result
+    }
+    fn claim_window(&self) -> std::time::Duration {
+        self.window
+    }
+}
+fn is_postwrite_send(result: &crewmoor::Result<serde_json::Value>, args: &[String]) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|error| error.is::<crewmoor::app::PostWriteError>())
+        && args.first().map(String::as_str) == Some("send")
+}
+
+#[test]
+fn core_postwrite_timeout_converges_to_hook_injected_when_claimed_in_window() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    set_antigravity_status(&fixture, "idle");
+    fixture.state.lock().unwrap()["send_delay_ms"] = json!(400);
+
+    let msg = request();
+    let transport = CoreTimeoutThenHook {
+        rpc: std::time::Duration::from_millis(100),
+        window: std::time::Duration::from_secs(3),
+        instance: binding.worker.context.instance.clone(),
+        deliver: std::cell::RefCell::new(None),
+    };
+    let receipt = message::send(&binding, &msg, &transport).unwrap();
+    assert_eq!(receipt.transport, "hook-injected");
+    let sends = fixture.sends();
+    assert_eq!(sends.len(), 1);
+    let (ticket, output) = transport.deliver.take().unwrap().join().unwrap();
+    assert_eq!(sends[0]["text"], ticket);
+    assert!(output.get("terminationBehavior").is_none());
+    let text = output["injectSteps"][0]["userMessage"].as_str().unwrap();
+    assert_eq!(text, receipt.envelope.render().unwrap());
+    assert!(pending_ticket_files(fixture.dir.path()).is_empty());
+}
+
+#[test]
+fn core_invalid_error_envelopes_keep_pending_ticket_for_late_hook_delivery() {
+    for mode in ["null-error", "both-result-and-error"] {
+        let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+        let binding = fixture.bind();
+        set_antigravity_status(&fixture, "idle");
+        fixture.state.lock().unwrap()["mode"] = json!(mode);
+
+        let msg = request();
+        let error = message::send(&binding, &msg, &ShortWindow)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(message::SUBMISSION_UNCONFIRMED),
+            "{mode}: {error}"
+        );
+        assert!(!error.contains("ticket revoked"), "{mode}: {error}");
+        assert!(!error.contains("task not released"), "{mode}: {error}");
+
+        let ticket = fixture.sends()[0]["text"].as_str().unwrap().to_owned();
+        let token = ticket.strip_prefix("CM-").unwrap();
+        let pending = fixture
+            .dir
+            .path()
+            .join(message::antigravity::TICKET_DIRECTORY)
+            .join(format!("{token}.pending"));
+        assert!(pending.exists(), "{mode}: pending ticket must remain");
+
+        let output = agy_hook::callback(
+            fixture.dir.path(),
+            &binding.worker.context.instance,
+            "native-worker",
+            &ticket,
+        );
+        assert!(output.get("terminationBehavior").is_none(), "{output}");
+        let text = output["injectSteps"][0]["userMessage"].as_str().unwrap();
+        assert!(text.contains(&msg.content), "{text}");
+        assert!(!pending.exists());
+    }
+}
+
+#[test]
+fn core_postwrite_timeout_past_window_keeps_pending_ticket_for_late_hook_delivery() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    set_antigravity_status(&fixture, "idle");
+    fixture.state.lock().unwrap()["send_delay_ms"] = json!(350);
+
+    let msg = request();
+    let transport = CoreLimits {
+        rpc: std::time::Duration::from_millis(100),
+        window: std::time::Duration::from_millis(50),
+    };
+    let error = message::send(&binding, &msg, &transport)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "{error}"
+    );
+    assert!(error.contains("do not automatically resend"), "{error}");
+    assert!(!error.contains("ticket revoked"), "{error}");
+    assert!(!error.contains("task not released"), "{error}");
+
+    let compact = message::format_send_error(&msg, &error);
+    assert!(compact.contains("结果未确认"), "{compact}");
+    assert!(compact.contains("切勿自动重发"), "{compact}");
+    assert!(!compact.contains("已拒绝"), "{compact}");
+    assert!(!compact.contains("ticket revoked"), "{compact}");
+    assert!(!compact.contains("task not released"), "{compact}");
+
+    let sends = fixture.sends();
+    assert_eq!(sends.len(), 1);
+    let ticket = sends[0]["text"].as_str().unwrap();
+    let token = ticket.strip_prefix("CM-").unwrap();
+    let pending = fixture
+        .dir
+        .path()
+        .join(message::antigravity::TICKET_DIRECTORY)
+        .join(format!("{token}.pending"));
+    assert!(
+        pending.exists(),
+        "pending ticket must survive post-write timeout"
+    );
+
+    let output = agy_hook::callback(
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        "native-worker",
+        ticket,
+    );
+    assert!(output.get("terminationBehavior").is_none(), "{output}");
+    assert!(!output.to_string().contains("CrewMoor task unavailable"));
+    let text = output["injectSteps"][0]["userMessage"].as_str().unwrap();
+    assert!(
+        text.starts_with("【CrewMoor】dispatcher → worker\n"),
+        "{text}"
+    );
+    assert!(text.contains(&msg.content), "{text}");
+    assert!(!pending.exists());
+}
+
+#[test]
+fn core_bounded_postwrite_timeout_returns_promptly_and_keeps_pending_ticket() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    set_antigravity_status(&fixture, "idle");
+    fixture.state.lock().unwrap()["send_delay_ms"] = json!(350);
+
+    let started = std::time::Instant::now();
+    let bounded = message::Bounded::new(std::time::Duration::from_millis(120));
+    let error = message::send(&binding, &request(), &bounded)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "bounded post-write timeout must not wait beyond budget: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        error.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "{error}"
+    );
+    assert!(!error.contains("task not released"), "{error}");
+
+    let ticket = fixture.sends()[0]["text"].as_str().unwrap().to_owned();
+    let output = agy_hook::callback(
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        "native-worker",
+        &ticket,
+    );
+    assert!(output.get("terminationBehavior").is_none(), "{output}");
+    assert!(output["injectSteps"][0]["userMessage"].as_str().is_some());
+}
+
+#[test]
+fn core_missing_turn_receipt_keeps_pending_ticket_and_reports_unconfirmed() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    set_antigravity_status(&fixture, "idle");
+    fixture.state.lock().unwrap()["mode"] = json!("missing-turn");
+
+    let error = message::send(&binding, &request(), &ShortWindow)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "{error}"
+    );
+    assert!(!error.contains("task not released"), "{error}");
+    let ticket = fixture.sends()[0]["text"].as_str().unwrap().to_owned();
+    let output = agy_hook::callback(
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        "native-worker",
+        &ticket,
+    );
+    assert!(output.get("terminationBehavior").is_none(), "{output}");
+    assert!(output["injectSteps"][0]["userMessage"].as_str().is_some());
+}
+
+#[test]
+fn core_prewrite_connect_failure_and_jsonrpc_refusals_revoke_pending_ticket() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    set_antigravity_status(&fixture, "idle");
+
+    let connect_err = message::send(&binding, &request(), &BreakSocketOnSend)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !connect_err.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "{connect_err}"
+    );
+    assert!(connect_err.contains("task not released"), "{connect_err}");
+    assert!(fixture.sends().is_empty());
+    assert!(pending_ticket_files(fixture.dir.path()).is_empty());
+
+    for (mode, expected) in [
+        ("blocked", "native dialog needs attention"),
+        ("status-mismatch", "terminal status changed"),
+    ] {
+        fixture.state.lock().unwrap()["mode"] = json!(mode);
+        let err = message::send(&binding, &request(), &ShortWindow)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+        assert!(err.contains(expected), "{err}");
+        assert!(err.contains("task not released"), "{err}");
+        assert!(pending_ticket_files(fixture.dir.path()).is_empty());
+    }
+}
