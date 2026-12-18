@@ -184,18 +184,33 @@ fn respond(request: &Value, state: &mut Value) -> Option<Value> {
     Some(json!({"jsonrpc":"2.0","id":1,"result":result}))
 }
 fn send_result(state: &mut Value) -> Option<Value> {
-    match state["mode"].as_str().unwrap_or("") {
-        "lost" => None,
+    let mode = state["mode"].as_str().unwrap_or("");
+    if let Some(invalid) = invalid_send_result(mode) {
+        return invalid;
+    }
+    match mode {
         "blocked" => Some(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,
             "message":"native dialog needs attention","data":{"kind":"blocked"}}})),
         "status-mismatch" => Some(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,
             "message":"terminal status changed","data":{"kind":"status_mismatch"}}})),
-        "missing-turn" => Some(json!({"jsonrpc":"2.0","id":1,"result":{}})),
         "changed-after-send" => {
             state["t1"]["created_ms"] = json!(2);
             Some(accepted())
         }
         _ => Some(accepted()),
+    }
+}
+fn invalid_send_result(mode: &str) -> Option<Option<Value>> {
+    match mode {
+        "lost" => Some(None),
+        "missing-turn" => Some(Some(json!({"jsonrpc":"2.0","id":1,"result":{}}))),
+        "null-error" => Some(Some(json!({"jsonrpc":"2.0","id":1,"error":null}))),
+        "both-result-and-error" => Some(Some(json!({
+            "jsonrpc":"2.0","id":1,
+            "result":{"turn":1},
+            "error":{"code":-32000,"message":"blocked"}
+        }))),
+        _ => None,
     }
 }
 fn accepted() -> Value {

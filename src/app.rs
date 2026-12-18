@@ -264,22 +264,40 @@ fn append_chunk(line: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<bool> 
     Ok(false)
 }
 pub fn decode(reply: Value) -> Result<Value> {
-    if reply["jsonrpc"] != "2.0" || reply["id"] != 1 {
+    if !valid_envelope(&reply) {
         return Err("invalid core RPC envelope".into());
     }
-    if let Some(error) = reply.get("error") {
-        return Err(Box::new(crate::failure::NativeFailure {
-            code: error["data"]["kind"].as_str().unwrap_or("unknown").into(),
-            message: error["message"]
-                .as_str()
-                .unwrap_or("core RPC failed")
-                .into(),
-        }));
+    match (reply.get("result"), reply.get("error")) {
+        (Some(result), None) => Ok(result.clone()),
+        (None, Some(error)) => Err(decode_error(error)),
+        (None, None) => Err("missing core RPC result".into()),
+        (Some(_), Some(_)) => Err("invalid core RPC envelope".into()),
     }
-    Ok(reply
-        .get("result")
-        .ok_or("missing core RPC result")?
-        .clone())
+}
+fn valid_envelope(reply: &Value) -> bool {
+    reply["jsonrpc"] == "2.0" && reply["id"] == 1
+}
+fn decode_error(error: &Value) -> Box<dyn std::error::Error> {
+    let Some(native) = parse_native_error(error) else {
+        return "invalid core RPC envelope".into();
+    };
+    Box::new(native)
+}
+fn parse_native_error(error: &Value) -> Option<crate::failure::NativeFailure> {
+    let object = error.as_object()?;
+    if !object.get("code").is_some_and(Value::is_i64) {
+        return None;
+    }
+    let message = object.get("message").and_then(Value::as_str)?;
+    let code = object
+        .get("data")
+        .and_then(|data| data.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    Some(crate::failure::NativeFailure {
+        code: code.into(),
+        message: message.into(),
+    })
 }
 /// Strip inherited launcher context in the new child, never alter the existing core.
 /// Native core terminal/session routing, authentication, tools and proxies are retained.
@@ -479,5 +497,32 @@ mod tests {
 
         let missing_result = decode_reply(json!({"jsonrpc":"2.0","id":1})).unwrap_err();
         assert!(missing_result.is::<PostWriteError>());
+
+        let null_error = decode_reply(json!({"jsonrpc":"2.0","id":1,"error":null})).unwrap_err();
+        assert!(null_error.is::<PostWriteError>());
+        assert!(!null_error.is::<crate::failure::NativeFailure>());
+
+        let both = decode_reply(json!({
+            "jsonrpc":"2.0","id":1,
+            "result":{"turn":1},
+            "error":{"code":-32000,"message":"blocked"}
+        }))
+        .unwrap_err();
+        assert!(both.is::<PostWriteError>());
+        assert!(!both.is::<crate::failure::NativeFailure>());
+
+        let bad_code = decode_reply(json!({
+            "jsonrpc":"2.0","id":1,
+            "error":{"code":"bad","message":"blocked"}
+        }))
+        .unwrap_err();
+        assert!(bad_code.is::<PostWriteError>());
+
+        let missing_message = decode_reply(json!({
+            "jsonrpc":"2.0","id":1,
+            "error":{"code":-32000}
+        }))
+        .unwrap_err();
+        assert!(missing_message.is::<PostWriteError>());
     }
 }

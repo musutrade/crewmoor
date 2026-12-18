@@ -399,11 +399,15 @@ fn idle_receiver_timeout_revokes_the_ticket_so_a_late_hook_cannot_release_it() {
 #[test]
 fn failed_submission_withdraws_the_ticket_before_returning() {
     let fixture = Fixture::new("working");
-    fixture.set("prompt_failure", json!(true));
+    fixture.set("prompt_failure", json!("agent_blocked"));
     let error = fixture
         .send("failed-1", &Clock::new(30, 600_000))
         .unwrap_err()
         .to_string();
+    assert!(
+        !error.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "{error}"
+    );
     assert!(error.contains("task not released"), "{error}");
     let ticket = fixture.last_ticket();
     assert!(!fixture.files(&ticket, "pending").exists());
@@ -1251,11 +1255,69 @@ impl Transport for PromptTimeoutTransport {
     }
 }
 
+struct BreakBinaryOnPrompt {
+    clock: Clock,
+}
+impl Transport for BreakBinaryOnPrompt {
+    fn call(&self, config: &Config, args: &[String]) -> crewmoor::Result<Value> {
+        if args.get(1).map(String::as_str) == Some("prompt") {
+            let mut broken: Config =
+                serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+            broken.runtime_binary = config.socket.with_extension("missing-bin");
+            return self.clock.call(&broken, args);
+        }
+        self.clock.call(config, args)
+    }
+    fn claim_window(&self) -> Duration {
+        self.clock.claim_window()
+    }
+    fn ticket_ttl(&self) -> Duration {
+        self.clock.ticket_ttl()
+    }
+}
+
+struct BadJsonOnPrompt {
+    clock: Clock,
+    ticket: std::cell::RefCell<Option<String>>,
+}
+impl Transport for BadJsonOnPrompt {
+    fn call(&self, config: &Config, args: &[String]) -> crewmoor::Result<Value> {
+        if args.get(1).map(String::as_str) == Some("prompt") {
+            self.ticket.replace(Some(args[3].clone()));
+            set_socket_mode(&config.socket, "bad-json");
+        }
+        self.clock.call(config, args)
+    }
+    fn claim_window(&self) -> Duration {
+        self.clock.claim_window()
+    }
+    fn ticket_ttl(&self) -> Duration {
+        self.clock.ticket_ttl()
+    }
+}
+
+fn set_socket_mode(socket: &Path, mode: &str) {
+    let path = socket.with_extension("json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["mode"] = json!(mode);
+    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+}
+
+fn assert_unconfirmed_late_claim(fixture: &Fixture, id: &str, err: &str, ticket: &str) {
+    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+    assert!(!err.contains("ticket revoked"), "{err}");
+    assert!(!err.contains("task not released"), "{err}");
+    assert!(fixture.files(ticket, "pending").exists());
+    let output = fixture.claim(CONVERSATION, ticket);
+    assert!(output.get("terminationBehavior").is_none(), "{output}");
+    assert!(envelopes(&output)[0].contains(&format!("synthetic business body {id}")));
+}
+
 #[test]
-fn tui_post_prompt_verify_failure_and_timeout_keep_pending_ticket_for_late_claim() {
+fn tui_post_spawn_ambiguous_outcomes_keep_pending_ticket_and_pre_spawn_revokes() {
     let fixture = Fixture::new("idle");
 
-    // 1. After agent_prompted, binding.verify failure must keep `.pending` and report unconfirmed.
+    // 1. After agent_prompted, binding.verify failure keeps `.pending` and reports unconfirmed.
     let verify_fail = MutatedPromptReply {
         clock: Clock::new(30, 600_000),
         kind: "agent_prompted",
@@ -1265,13 +1327,7 @@ fn tui_post_prompt_verify_failure_and_timeout_keep_pending_ticket_for_late_claim
         .send("tui-verify-1", &verify_fail)
         .unwrap_err()
         .to_string();
-    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
-    assert!(!err.contains("task not released"), "{err}");
-    let ticket = fixture.last_ticket();
-    assert!(fixture.files(&ticket, "pending").exists());
-    let output = fixture.claim(CONVERSATION, &ticket);
-    assert!(output.get("terminationBehavior").is_none(), "{output}");
-    assert!(envelopes(&output)[0].contains("synthetic business body tui-verify-1"));
+    assert_unconfirmed_late_claim(&fixture, "tui-verify-1", &err, &fixture.last_ticket());
 
     // 2. CLI timeout during agent prompt may have delivered the ticket: keep `.pending`.
     let timed_out = PromptTimeoutTransport {
@@ -1282,15 +1338,19 @@ fn tui_post_prompt_verify_failure_and_timeout_keep_pending_ticket_for_late_claim
         .send("tui-timeout-1", &timed_out)
         .unwrap_err()
         .to_string();
-    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
-    assert!(!err.contains("task not released"), "{err}");
     let ticket = timed_out.ticket.take().unwrap();
-    assert!(fixture.files(&ticket, "pending").exists());
-    let output = fixture.claim(CONVERSATION, &ticket);
-    assert!(output.get("terminationBehavior").is_none(), "{output}");
-    assert!(envelopes(&output)[0].contains("synthetic business body tui-timeout-1"));
+    assert_unconfirmed_late_claim(&fixture, "tui-timeout-1", &err, &ticket);
 
-    // 3. Unacknowledged non-agent_prompted reply is pre-submission refusal: revoke immediately.
+    // 3. Unstructured post-spawn CLI failure (`unknown`) keeps `.pending` for late claim.
+    fixture.set("prompt_failure", json!(true));
+    let err = fixture
+        .send("tui-unknown-1", &Clock::new(30, 600_000))
+        .unwrap_err()
+        .to_string();
+    fixture.set("prompt_failure", json!(false));
+    assert_unconfirmed_late_claim(&fixture, "tui-unknown-1", &err, &fixture.last_ticket());
+
+    // 4. Unexpected non-agent_prompted reply after child started keeps `.pending`.
     let unacked = MutatedPromptReply {
         clock: Clock::new(30, 600_000),
         kind: "unexpected_reply",
@@ -1300,7 +1360,42 @@ fn tui_post_prompt_verify_failure_and_timeout_keep_pending_ticket_for_late_claim
         .send("tui-unacked-1", &unacked)
         .unwrap_err()
         .to_string();
+    assert_unconfirmed_late_claim(&fixture, "tui-unacked-1", &err, &fixture.last_ticket());
+
+    // 5. Post-spawn stdout decode failure (`bad-json`) keeps `.pending` for late claim.
+    let bad_json = BadJsonOnPrompt {
+        clock: Clock::new(30, 600_000),
+        ticket: std::cell::RefCell::new(None),
+    };
+    let err = fixture
+        .send("tui-bad-json-1", &bad_json)
+        .unwrap_err()
+        .to_string();
+    fixture.set("mode", json!(""));
+    let ticket = bad_json.ticket.take().unwrap();
+    assert_unconfirmed_late_claim(&fixture, "tui-bad-json-1", &err, &ticket);
+
+    // 6. Pre-spawn CLI failure (`SpawnError`) proves nothing was sent: revoke immediately.
+    let pre_spawn = BreakBinaryOnPrompt {
+        clock: Clock::new(30, 600_000),
+    };
+    let err = fixture
+        .send("tui-prespawn-1", &pre_spawn)
+        .unwrap_err()
+        .to_string();
     assert!(!err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
     assert!(err.contains("task not released"), "{err}");
-    assert!(!fixture.files(&fixture.last_ticket(), "pending").exists());
+    let pending: Vec<_> = fs::read_dir(fixture.tickets())
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                == Some("pending")
+        })
+        .collect();
+    assert!(pending.is_empty());
 }

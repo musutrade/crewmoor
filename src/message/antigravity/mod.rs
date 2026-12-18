@@ -324,7 +324,7 @@ fn tui_trigger(
         )
         .map_err(classify_tui_error)?;
     if reply["type"] != "agent_prompted" {
-        return Err(TriggerFailure::PreWrite(
+        return Err(TriggerFailure::Ambiguous(
             "Herdr did not acknowledge the Antigravity ticket".into(),
         ));
     }
@@ -334,10 +334,13 @@ fn tui_trigger(
 }
 
 fn classify_tui_error(error: Box<dyn std::error::Error>) -> TriggerFailure {
-    if crate::failure::code(error.as_ref()) == "timeout" {
-        TriggerFailure::Ambiguous(error)
-    } else {
+    if error.is::<NotStarted>()
+        || error.is::<crate::transport::SpawnError>()
+        || super::pre_write_refusal(error.as_ref()).is_some()
+    {
         TriggerFailure::PreWrite(error)
+    } else {
+        TriggerFailure::Ambiguous(error)
     }
 }
 
