@@ -41,20 +41,37 @@ impl Policy {
         args: &[String],
         cwd: &std::path::Path,
     ) -> Result<()> {
+        self.validate_raw_role(kind)?;
         let resolved = self.resolve(cwd);
         resolved.validate()?;
         crate::config::validate_args(kind, args)?;
+        resolved.validate_resolved_role(kind, args, cwd)
+    }
+    fn validate_raw_role(&self, kind: &crate::config::AgentKind) -> Result<()> {
+        if *kind == crate::config::AgentKind::Codex
+            && let Some(store) = &self.session_store
+        {
+            crate::config::absolute(store)?;
+        }
+        Ok(())
+    }
+    fn validate_resolved_role(
+        &self,
+        kind: &crate::config::AgentKind,
+        args: &[String],
+        cwd: &std::path::Path,
+    ) -> Result<()> {
         match kind {
             crate::config::AgentKind::Antigravity => {
-                resolved.reject_session_fields("Antigravity")?;
-                antigravity::validate(cwd, &resolved.checker)
+                self.reject_session_fields("Antigravity")?;
+                antigravity::validate(cwd, &self.checker)
             }
-            crate::config::AgentKind::Codex => resolved.validate_codex(args),
+            crate::config::AgentKind::Codex => self.validate_codex(args),
             crate::config::AgentKind::Claude => {
-                resolved.reject_session_fields("Claude")?;
+                self.reject_session_fields("Claude")?;
                 claude::validate(args, cwd)
             }
-            crate::config::AgentKind::OpenCode => resolved.validate_opencode(),
+            crate::config::AgentKind::OpenCode => self.validate_opencode(),
         }
     }
     fn validate_codex(&self, args: &[String]) -> Result<()> {

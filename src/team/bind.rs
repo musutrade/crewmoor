@@ -104,15 +104,10 @@ fn preflight_all(
     transport: &impl Transport,
 ) -> Result<Vec<(String, PathBuf, Binding)>> {
     check_pending_sessions(team, dir, pending)?;
-    let mut prepared = Vec::with_capacity(pending.len());
     let mut failures = Vec::new();
-    for worker in pending {
-        let path = role_dir(dir, worker).join("binding.json");
-        match prepare_binding(team, dir, worker, transport) {
-            Ok(binding) => prepared.push((worker.clone(), path, binding)),
-            Err(error) => failures.push(format!("{worker}: {error}")),
-        }
-    }
+    let dispatcher_ok = check_dispatcher_endpoint(team, dir, &pending[0], transport, &mut failures);
+    let prepared =
+        check_worker_endpoints(team, dir, pending, dispatcher_ok, transport, &mut failures);
     if !failures.is_empty() {
         return Err(format!(
             "team bind --all preflight failed (nothing written): {}",
@@ -121,6 +116,55 @@ fn preflight_all(
         .into());
     }
     Ok(prepared)
+}
+fn check_dispatcher_endpoint(
+    team: &Team,
+    dir: &Path,
+    sample_worker: &str,
+    transport: &impl Transport,
+    failures: &mut Vec<String>,
+) -> bool {
+    let result = verify_endpoint(team, dir, sample_worker, true, transport);
+    if let Err(error) = result {
+        failures.push(format!("{}: {error}", team.dispatcher));
+        return false;
+    }
+    true
+}
+fn check_worker_endpoints(
+    team: &Team,
+    dir: &Path,
+    pending: &[String],
+    dispatcher_ok: bool,
+    transport: &impl Transport,
+    failures: &mut Vec<String>,
+) -> Vec<(String, PathBuf, Binding)> {
+    let mut prepared = Vec::with_capacity(pending.len());
+    for worker in pending {
+        if !dispatcher_ok {
+            if let Err(error) = verify_endpoint(team, dir, worker, false, transport) {
+                failures.push(format!("{worker}: {error}"));
+            }
+            continue;
+        }
+        let path = role_dir(dir, worker).join("binding.json");
+        match prepare_binding(team, dir, worker, transport) {
+            Ok(binding) => prepared.push((worker.clone(), path, binding)),
+            Err(error) => failures.push(format!("{worker}: {error}")),
+        }
+    }
+    prepared
+}
+fn verify_endpoint(
+    team: &Team,
+    dir: &Path,
+    worker: &str,
+    is_dispatcher: bool,
+    transport: &impl Transport,
+) -> Result<()> {
+    let member =
+        Binding::verify_peer(message_config(team, dir, worker)?, is_dispatcher, transport)?;
+    launched(dir, &member)
 }
 fn check_pending_sessions(team: &Team, dir: &Path, pending: &[String]) -> Result<()> {
     let mut missing = Vec::new();
@@ -279,9 +323,12 @@ pub(super) fn peer(dir: &Path, role: &str) -> Result<Peer> {
 }
 /// The bound pane/process must be exactly what this team directory launched.
 pub(super) fn launched(dir: &Path, member: &message::Member) -> Result<()> {
-    let record = Record::load(&launch_root(dir, &member.context.registration.role))?;
+    let role = &member.context.registration.role;
+    let record = Record::load(&launch_root(dir, role))?;
     if !same_resource(&record, member) {
-        return Err("bound Agent is not the resource launched by this team".into());
+        return Err(
+            format!("role {role}: bound Agent is not the resource launched by this team").into(),
+        );
     }
     Ok(())
 }

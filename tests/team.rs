@@ -2543,7 +2543,7 @@ agent_version = "fixture 1"
             _ => &self.fakes[2],
         }
     }
-    fn write_native_state(&self, bad_audit_pid: bool) {
+    fn write_native_state(&self, bad_pid_role: Option<&str>) {
         let mut state = json!({"processes":{}});
         for role in ["lead", "dev", "audit"] {
             let record = Record::load(&team::launch_root(&self.team_dir(), role)).unwrap();
@@ -2557,7 +2557,7 @@ agent_version = "fixture 1"
             if kind == "claude" {
                 agent["agent_session"] = json!({"kind": "id", "value": format!("{role}-session")});
             }
-            let pid = if bad_audit_pid && role == "audit" {
+            let pid = if bad_pid_role == Some(role) {
                 Some(std::process::id())
             } else {
                 common::child_pid(&fake.agent)
@@ -2603,7 +2603,7 @@ fn read_bindings_store(store: &std::path::Path) -> Value {
 fn team_bind_all_preflights_atomically_binds_remaining_and_is_idempotent() {
     let setup = MultiSetup::new();
     setup.start(false);
-    setup.write_native_state(false);
+    setup.write_native_state(None);
     let dir = setup.team_dir();
 
     // Missing sessions across dispatcher and workers: 0 files written, missing roles listed.
@@ -2652,7 +2652,7 @@ fn team_bind_all_preflights_atomically_binds_remaining_and_is_idempotent() {
 fn team_bind_all_preflight_rejects_container_mismatch_with_zero_writes() {
     let setup = MultiSetup::new();
     setup.start(false);
-    setup.write_native_state(true);
+    setup.write_native_state(Some("audit"));
     setup.session_start("lead", AgentKind::Claude, "lead-session");
     setup.session_start("dev", AgentKind::Claude, "dev-session");
     setup.session_start("audit", AgentKind::Codex, "audit-session");
@@ -2668,10 +2668,44 @@ fn team_bind_all_preflight_rejects_container_mismatch_with_zero_writes() {
 }
 
 #[test]
+fn team_bind_all_attributes_dispatcher_process_mismatch_to_dispatcher_with_zero_writes() {
+    let setup = MultiSetup::new();
+    setup.start(false);
+    setup.write_native_state(Some("lead"));
+    setup.session_start("lead", AgentKind::Claude, "lead-session");
+    setup.session_start("dev", AgentKind::Claude, "dev-session");
+    setup.session_start("audit", AgentKind::Codex, "audit-session");
+    let dir = setup.team_dir();
+
+    let err = team::bind_all(&dir, &Native).unwrap_err().to_string();
+    assert!(err.contains("(nothing written): lead: "), "{err}");
+    assert!(
+        !err.contains("; dev:") && !err.contains("; audit:"),
+        "{err}"
+    );
+    assert!(!dir.join("roles/dev/binding.json").exists());
+    assert!(!dir.join("roles/audit/binding.json").exists());
+}
+
+#[test]
 fn codex_session_store_binds_updates_and_ends_across_team_lifecycle() {
     let setup = MultiSetup::new();
+    let realistic_rules = json!({
+        "base_dir": setup.base(),
+        "entries": [
+            {"argv": ["cargo", "test"], "label": "cargo test"},
+            {"argv": ["python3"], "label": "python runner"}
+        ],
+        "allow": [],
+        "feedback": {"reason": "r", "responsibility": "o", "next": "n"}
+    });
+    fs::write(
+        setup.base().join("external-rules.json"),
+        realistic_rules.to_string(),
+    )
+    .unwrap();
     setup.start(true);
-    setup.write_native_state(false);
+    setup.write_native_state(None);
     let dir = setup.team_dir();
 
     // Launch must not inject CLI hooks.PreToolUse or TOOL_RULE_HOOK_* env vars.
@@ -2763,7 +2797,7 @@ fn codex_session_store_binds_updates_and_ends_across_team_lifecycle() {
 fn codex_session_store_bind_rejects_ended_or_mismatched_and_stop_reports_checker_failure() {
     let setup = MultiSetup::new();
     setup.start(true);
-    setup.write_native_state(false);
+    setup.write_native_state(None);
     let dir = setup.team_dir();
     setup.session_start("lead", AgentKind::Codex, "lead-codex");
     setup.session_start("dev", AgentKind::Claude, "dev-session");

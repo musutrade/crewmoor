@@ -560,6 +560,21 @@ fn codex_session_store_skips_cli_hook_and_env_injection_and_rejects_opencode_fie
     bad_store.session_store = Some(not_dir);
     assert!(bad_store.validate().is_err());
 
+    // Codex relative session_store must be rejected before cwd.join, even if cwd/<rel> exists.
+    fs::create_dir(root.join("relative-store")).unwrap();
+    let mut rel_store = policy.clone();
+    rel_store.session_store = Some("relative-store".into());
+    assert!(
+        tool_policy::prepare(
+            &fixture.config,
+            &rel_store,
+            &root.join("b-rel"),
+            &fixture.context
+        )
+        .is_err()
+    );
+    assert!(rel_store.validate().is_err());
+
     // Reject session_store on Claude / Antigravity and bad guard shapes.
     let claude = Fixture::new(AgentKind::Claude);
     assert!(

@@ -74,8 +74,8 @@ pub(super) struct Snapshot {
     pub policy: Option<Value>,
 }
 pub fn prepare(config: &Config, policy: &Policy, root: &Path, context: &Context) -> Result<Guard> {
-    let policy = policy.resolve(&config.cwd);
     policy.validate_role(&config.agent, &config.agent_args, &config.cwd)?;
+    let policy = policy.resolve(&config.cwd);
     let snapshot = write_context(config, root, context)?;
     let mut guard = Guard {
         snapshot,

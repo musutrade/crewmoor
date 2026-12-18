@@ -56,9 +56,20 @@ fn validate_allow_entries(doc: &Value) -> crewmoor::Result<()> {
 fn session_control(cmd: &str, args: &[String]) -> crewmoor::Result<()> {
     let store_dir = Path::new(args.get(2).ok_or("missing session store")?);
     let (host, op) = parse_session_op(cmd);
+    check_simulated_failure(store_dir, cmd, op)?;
+    let output = execute_session_op(store_dir, host, op)?;
+    println!("{output}");
+    Ok(())
+}
+
+fn check_simulated_failure(store_dir: &Path, cmd: &str, op: &str) -> crewmoor::Result<()> {
     if store_dir.join(format!("fail-{op}")).exists() {
         return Err(format!("simulated {cmd} failure").into());
     }
+    Ok(())
+}
+
+fn execute_session_op(store_dir: &Path, host: &str, op: &str) -> crewmoor::Result<Value> {
     let req = read_stdin_json()?;
     let key = session_key(host, &req)?;
     let mut store = load_store(store_dir)?;
@@ -66,8 +77,7 @@ fn session_control(cmd: &str, args: &[String]) -> crewmoor::Result<()> {
     if op != "session-show" {
         save_store(store_dir, &store)?;
     }
-    println!("{output}");
-    Ok(())
+    Ok(output)
 }
 
 fn parse_session_op(cmd: &str) -> (&'static str, &str) {

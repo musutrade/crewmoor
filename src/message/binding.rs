@@ -142,6 +142,22 @@ impl Binding {
         self.config.team_config = Some(path);
         Ok(())
     }
+    /// Capture and verify one endpoint (dispatcher or worker) for role-attributed preflight.
+    pub(crate) fn verify_peer(
+        mut config: Config,
+        is_dispatcher: bool,
+        transport: &impl Transport,
+    ) -> Result<Member> {
+        config.validate()?;
+        config.socket = config.socket.canonicalize()?;
+        super::core::instance(&config, transport)?;
+        let peer = if is_dispatcher {
+            &config.dispatcher
+        } else {
+            &config.worker
+        };
+        capture(&config, peer, transport)
+    }
     pub fn bind(mut config: Config, transport: &impl Transport) -> Result<Self> {
         config.validate()?;
         config.socket = config.socket.canonicalize()?;

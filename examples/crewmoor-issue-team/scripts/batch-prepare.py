@@ -123,26 +123,69 @@ def detect_contact() -> dict:
     return {"runtime": "unknown", "command_hint": "report to configurator"}
 
 
-def check_repo_baseline(repo: Path, allow_dirty: bool) -> str:
-    inside = must_run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], label="git check").strip()
+def check_repo_baseline(
+    repo: Path,
+    allow_dirty: bool,
+    expected_base: str | None = None,
+) -> str:
+    inside = must_run(
+        ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
+        label="git check",
+    ).strip()
     if inside != "true":
         raise RuntimeError(f"not a git work tree: {repo}")
     status = must_run(["git", "-C", str(repo), "status", "--porcelain"], label="git status").strip()
     if status and not allow_dirty:
-        raise RuntimeError(f"main repository has uncommitted changes; pass --allow-dirty-main to read HEAD only:\n{status}")
-    return must_run(["git", "-C", str(repo), "rev-parse", "HEAD"], label="git rev-parse HEAD").strip()
+        raise RuntimeError(
+            f"main repository has uncommitted changes; pass --allow-dirty-main to read HEAD only:\n{status}"
+        )
+    head_sha = must_run(["git", "-C", str(repo), "rev-parse", "HEAD"], label="git rev-parse HEAD").strip()
+    if expected_base:
+        expected_sha = must_run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"{expected_base}^{{commit}}"],
+            label="git expected base",
+        ).strip()
+        if head_sha != expected_sha:
+            raise RuntimeError(
+                f"main repository HEAD ({head_sha}) differs from expected base {expected_base} ({expected_sha})"
+            )
+    if not allow_dirty:
+        rc, upstream_ref, _ = run_cmd(
+            ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]
+        )
+        upstream = upstream_ref.strip()
+        if rc == 0 and upstream:
+            upstream_sha = must_run(
+                ["git", "-C", str(repo), "rev-parse", upstream],
+                label="git upstream rev-parse",
+            ).strip()
+            if head_sha != upstream_sha:
+                raise RuntimeError(
+                    f"main repository HEAD ({head_sha}) is not synchronized with upstream {upstream} ({upstream_sha}); sync main first or pass --allow-dirty-main"
+                )
+    return head_sha
 
 
-def fetch_issue(issue_num: int, issue_json_file: Path | None, github_repo: str | None) -> dict:
+def fetch_issue(
+    repo: Path,
+    issue_num: int,
+    issue_json_file: Path | None,
+    github_repo: str | None,
+) -> dict:
     if issue_json_file is not None:
         data = load_json(issue_json_file)
     else:
         cmd = ["gh", "issue", "view", str(issue_num), "--json", "number,title,body,url,state,comments"]
         if github_repo:
             cmd.extend(["--repo", github_repo])
-        data = json.loads(must_run(cmd, label="gh issue view"))
+        data = json.loads(must_run(cmd, cwd=repo, label="gh issue view"))
     if not isinstance(data, dict) or not str(data.get("title", "")).strip():
         raise RuntimeError("issue snapshot is empty or missing title")
+    if "number" in data and data["number"] is not None:
+        if int(data["number"]) != issue_num:
+            raise RuntimeError(
+                f"issue snapshot number ({data['number']}) does not match requested --issue {issue_num}"
+            )
     return data
 
 
@@ -229,6 +272,20 @@ def build_role_rules(
     return doc
 
 
+def resolve_probes(contract: dict, role_name: str) -> list[dict]:
+    probes_cfg = contract.get("preflight_probes") or {}
+    key = "release" if role_name == "release" else "restricted"
+    probes = probes_cfg.get(key)
+    if probes:
+        return list(probes)
+    if role_name == "release":
+        return [
+            {"command": "cargo clean --help", "expect": "deny"},
+            {"command": "cargo test --help", "expect": "allow"},
+        ]
+    return [{"command": "cargo test --help", "expect": "deny"}]
+
+
 def validate_and_probe_rules(
     checker: str,
     role_name: str,
@@ -238,13 +295,7 @@ def validate_and_probe_rules(
     contract: dict,
 ) -> list[dict]:
     must_run([checker, "validate", str(rules_path)], label=f"validate rules ({role_name})")
-    probes_cfg = contract.get("preflight_probes") or {}
-    key = "release" if role_name == "release" else "restricted"
-    probes = probes_cfg.get(key) or (
-        [{"command": "cargo clean --help", "expect": "deny"}, {"command": "cargo test --help", "expect": "allow"}]
-        if role_name == "release"
-        else [{"command": "cargo test --help", "expect": "deny"}]
-    )
+    probes = resolve_probes(contract, role_name)
     sim_env = {k: v for k, v in os.environ.items() if not k.startswith("TOOL_RULE_HOOK_")}
     sim_env["TOOL_RULE_HOOK_RULES"] = str(rules_path)
     results = []
@@ -293,19 +344,48 @@ def posix_single_quote(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
+def ensure_inside_worktree(worktree: Path, target: Path, label: str) -> None:
+    if target.is_symlink():
+        raise RuntimeError(f"refusing symlink {label}: {target}")
+    wt_real = worktree.resolve()
+    if target.exists():
+        real = target.resolve()
+        try:
+            real.relative_to(wt_real)
+        except ValueError as exc:
+            raise RuntimeError(f"refusing {label} outside worktree: {target}") from exc
+
+
+def ensure_local_exclude(worktree: Path, entry: str) -> tuple[bool, str]:
+    rc, _, _ = run_cmd(["git", "-C", str(worktree), "check-ignore", "-q", entry])
+    if rc == 0:
+        return False, ""
+    raw_exclude = must_run(
+        ["git", "-C", str(worktree), "rev-parse", "--git-path", "info/exclude"],
+        label="git info/exclude",
+    ).strip()
+    ex_file = Path(raw_exclude)
+    if not ex_file.is_absolute():
+        ex_file = (worktree / ex_file).resolve()
+    ex_file.parent.mkdir(parents=True, exist_ok=True)
+    raw_text = ex_file.read_text(encoding="utf-8") if ex_file.is_file() else ""
+    existing_lines = raw_text.splitlines()
+    if entry in existing_lines:
+        return False, ""
+    with ex_file.open("a", encoding="utf-8") as handle:
+        if raw_text and not raw_text.endswith("\n"):
+            handle.write("\n")
+        handle.write(f"{entry}\n")
+    return True, str(ex_file)
+
+
 def merge_antigravity_hook(worktree: Path, checker: str) -> dict:
     agents_dir = worktree / ".agents"
     hooks_path = agents_dir / "hooks.json"
-    created_dir = not agents_dir.exists()
-    created_file = not hooks_path.exists()
-    agents_dir.mkdir(parents=True, exist_ok=True)
-    doc: dict = {}
-    if not created_file:
-        doc = json.loads(hooks_path.read_text(encoding="utf-8"))
-        if not isinstance(doc, dict):
-            raise RuntimeError(f"existing {hooks_path} must be a JSON object")
-    had_block = HOOK_BLOCK_KEY in doc
-    doc[HOOK_BLOCK_KEY] = {
+    ensure_inside_worktree(worktree, agents_dir, ".agents directory")
+    ensure_inside_worktree(worktree, hooks_path, ".agents/hooks.json")
+
+    desired_block = {
         "PreToolUse": [
             {
                 "matcher": "^run_command$",
@@ -319,47 +399,94 @@ def merge_antigravity_hook(worktree: Path, checker: str) -> dict:
             }
         ]
     }
-    hooks_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    added_exclude = False
-    exclude_path = ""
-    if created_file:
-        rc, _, _ = run_cmd(["git", "-C", str(worktree), "check-ignore", "-q", ".agents/hooks.json"])
-        if rc != 0:
-            raw_exclude = must_run(
-                ["git", "-C", str(worktree), "rev-parse", "--git-path", "info/exclude"],
-                label="git info/exclude",
-            ).strip()
-            ex_file = Path(raw_exclude)
-            if not ex_file.is_absolute():
-                ex_file = (worktree / ex_file).resolve()
-            ex_file.parent.mkdir(parents=True, exist_ok=True)
-            existing_lines = ex_file.read_text(encoding="utf-8").splitlines() if ex_file.is_file() else []
-            if ".agents/hooks.json" not in existing_lines:
-                with ex_file.open("a", encoding="utf-8") as handle:
-                    if existing_lines and not ex_file.read_text(encoding="utf-8").endswith("\n"):
-                        handle.write("\n")
-                    handle.write(".agents/hooks.json\n")
-                added_exclude = True
-                exclude_path = str(ex_file)
+    if hooks_path.exists():
+        if not hooks_path.is_file():
+            raise RuntimeError(f"existing {hooks_path} is not a regular file")
+        original_content = hooks_path.read_text(encoding="utf-8")
+        doc = json.loads(original_content)
+        if not isinstance(doc, dict):
+            raise RuntimeError(f"existing {hooks_path} must be a JSON object")
+        if HOOK_BLOCK_KEY in doc:
+            if doc[HOOK_BLOCK_KEY] == desired_block:
+                return {
+                    "action": "unchanged",
+                    "worktree": str(worktree),
+                    "hooks_path": str(hooks_path),
+                    "created_dir": False,
+                    "created_file": False,
+                    "block_key": HOOK_BLOCK_KEY,
+                    "original_content": original_content,
+                    "written_content": original_content,
+                    "added_exclude": False,
+                    "exclude_path": "",
+                    "exclude_entry": ".agents/hooks.json",
+                }
+            raise RuntimeError(
+                f"conflicting {HOOK_BLOCK_KEY} block already exists in {hooks_path}; refusing to overwrite"
+            )
+        rc_tracked, _, _ = run_cmd(
+            ["git", "-C", str(worktree), "ls-files", "--error-unmatch", ".agents/hooks.json"]
+        )
+        if rc_tracked == 0:
+            raise RuntimeError(
+                f"tracked {hooks_path} lacks {HOOK_BLOCK_KEY}; refusing to dirty worktree"
+            )
+        doc[HOOK_BLOCK_KEY] = desired_block
+        written_content = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+        hooks_path.write_text(written_content, encoding="utf-8")
+        added_exclude, exclude_path = ensure_local_exclude(worktree, ".agents/hooks.json")
+        return {
+            "action": "merged",
+            "worktree": str(worktree),
+            "hooks_path": str(hooks_path),
+            "created_dir": False,
+            "created_file": False,
+            "block_key": HOOK_BLOCK_KEY,
+            "original_content": original_content,
+            "written_content": written_content,
+            "added_exclude": added_exclude,
+            "exclude_path": exclude_path,
+            "exclude_entry": ".agents/hooks.json",
+        }
+
+    created_dir = not agents_dir.exists()
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    written_content = json.dumps({HOOK_BLOCK_KEY: desired_block}, ensure_ascii=False, indent=2) + "\n"
+    hooks_path.write_text(written_content, encoding="utf-8")
+    added_exclude, exclude_path = ensure_local_exclude(worktree, ".agents/hooks.json")
     return {
+        "action": "created",
         "worktree": str(worktree),
         "hooks_path": str(hooks_path),
         "created_dir": created_dir,
-        "created_file": created_file,
-        "had_block": had_block,
+        "created_file": True,
         "block_key": HOOK_BLOCK_KEY,
+        "original_content": None,
+        "written_content": written_content,
         "added_exclude": added_exclude,
         "exclude_path": exclude_path,
         "exclude_entry": ".agents/hooks.json",
     }
 
 
+def write_meta(meta_path: Path, payload: dict) -> None:
+    meta_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def toml_escape(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def build_initial_prompt(role_cfg: dict, batch_dir: Path, repo: Path, branch: str, base_sha: str, issue_num: int, contact: dict) -> str:
+def build_initial_prompt(
+    role_cfg: dict,
+    batch_dir: Path,
+    repo: Path,
+    branch: str,
+    base_sha: str,
+    issue_num: int,
+    contact: dict,
+) -> str:
     role = role_cfg["role"]
     target_dir = batch_dir / "targets" / role
     parts = [
@@ -368,7 +495,9 @@ def build_initial_prompt(role_cfg: dict, batch_dir: Path, repo: Path, branch: st
         f"当前角色规则为 {batch_dir / 'rules' / f'{role}.json'}，私有 CARGO_TARGET_DIR={target_dir}。",
     ]
     if role == "dispatcher":
-        parts.append(f"配置方联系入口：{contact.get('command_hint', '配置方')}；worker 空闲压缩由你执行 crewmoor team compact，你自己空闲前联系配置方。")
+        parts.append(
+            f"配置方联系入口：{contact.get('command_hint', '配置方')}；worker 空闲压缩由你执行 crewmoor team compact，你自己空闲前联系配置方。"
+        )
     parts.append(
         "本轮仅做初始化：先读 brief.md、issues 文件及当前角色规则，核对任务、分支、规则和状态，交接前不做业务、不轮询，不要启用 Stop That Shit，禁用 invoke_subagent、run_workflow 和 swarm；首个业务轮次前先执行 brief.md 规定的无副作用前置自检探针。"
     )
@@ -438,6 +567,42 @@ def render_team_template(
     return "\n".join(lines) + "\n"
 
 
+def format_probe_summary(contract: dict) -> list[str]:
+    restricted = resolve_probes(contract, "dev")
+    release = resolve_probes(contract, "release")
+    r_text = "、".join(f"`{p['command']}` 预期 `{p['expect']}`" for p in restricted)
+    rel_text = "、".join(f"`{p['command']}` 预期 `{p['expect']}`" for p in release)
+    return [
+        f"- 受限角色（`dispatcher`/`dev`/`audit`）前置探针：{r_text}。",
+        f"- 发布角色（`release`）前置探针：{rel_text}。",
+    ]
+
+
+def format_profile_gates(profile_name: str, profile: dict, contract: dict) -> list[str]:
+    lines = [
+        f"- 授权阶段链：`{' -> '.join(profile['stages'])}`（终点 `{profile['terminal_stage']}`）。",
+        "- 强制卡点 1：`audit` PASS 且 `release` 本地完整门禁 PASS 后暂停推送与开 PR，回调配置方独立验收。",
+    ]
+    if profile_name == "local":
+        lines.append("- 本档位为 `local`：在配置方完成卡点 1 验收后收口停下，不推送远端、不开 PR、不执行本机发布。")
+    elif profile_name == "pr":
+        lines.append("- 本档位为 `pr`：获卡点 1 放行后推分支、开 PR 并等待 CI 全绿后停下汇报，不自动合并、不执行本机发布。")
+    else:
+        local_rel = contract.get("local_release") or {}
+        rel_note = (
+            "并按项目契约执行本机发布与双路径 SHA256 核验"
+            if local_rel.get("enabled")
+            else "（本项目未定义本机发布步骤）"
+        )
+        lines.append(
+            f"- 本档位为 `full`：CI 全绿后 `--squash` 合并（禁 `--delete-branch`，合并后单独删远端分支）{rel_note}。"
+        )
+        lines.append(
+            "- 强制卡点 2：合并与适用本机发布完成后回调配置方核验，获清理指令后各角色清空私有 `targets/<role>` 并核对 worktree 干净，由配置方执行 `batch-disband.py`。"
+        )
+    return lines
+
+
 def render_brief(
     *,
     batch: str,
@@ -457,7 +622,9 @@ def render_brief(
     profile = profiles_doc["profiles"][profile_name]
     issue_num = issue.get("number")
     title = issue.get("title")
-    allow_lines = [f"  - `{' '.join(a)}`" for a in extra_allow] or ["  - （按需报调度由配置方通过 `crewmoor team allow-rule` 精确放行）"]
+    allow_lines = [f"  - `{' '.join(a)}`" for a in extra_allow] or [
+        "  - （按需报调度由配置方通过 `crewmoor team allow-rule` 精确放行）"
+    ]
     gate_lines = [
         f"- **{g['name']}**：`{g['command']}`" + ("（干净子环境）" if g.get("clean_env") else "")
         for g in (contract.get("full_gates") or [])
@@ -489,12 +656,12 @@ def render_brief(
             "- 完整门禁（仅 `release` 执行）：",
             *gate_lines,
             "",
-            "## 首轮前置自检（Inline Pre-flight Probe）与共同约束",
+            "## 首轮前置自检（Inline Pre-flight Probe）、交付档位与共同约束",
             "",
-            "- 每个角色在首个业务命令前，本轮首个工具调用必须先执行项目契约规定的无副作用探针（受限角色 `cargo test --help` 预期拒绝；发布角色 `cargo clean --help` 预期拒绝、`cargo test --help` 预期放行）；未按预期拒绝立即停机报配置方，确认生效后同轮推进业务并在交接回执附实证。",
+            "- 每个角色在首个业务命令前，本轮首个工具调用必须先执行下列无副作用探针；未按预期拒绝立即停机报配置方，确认生效后同轮推进业务并在交接回执附实证：",
+            *format_probe_summary(contract),
             "- 按 `crewmoor-team-flow` 使用 `crewmoor message send --compact` 单次主动交接，不轮询；`reply_to` 填原请求消息 ID；严禁派生子会话，Antigravity 禁用 `invoke_subagent`、`run_workflow` 和 `swarm`，不启用 Stop That Shit。",
-            "- 强制卡点 1：`audit` PASS 且 `release` 本地完整门禁 PASS 后暂停推送与开 PR，回调配置方独立验收。",
-            "- 强制卡点 2：达到交付终点并完成适用本机发布后回调配置方核验，获清理指令后清空私有 `targets/<role>` 并核对 worktree 干净，由配置方执行 `batch-disband.py`。",
+            *format_profile_gates(profile_name, profile, contract),
             "",
         ]
     )
@@ -509,15 +676,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", choices=["full", "pr", "local"], default="full")
     parser.add_argument("--runtime", choices=["core", "tui"], default="core")
     parser.add_argument("--tui-socket", type=Path, help="Existing Herdr TUI socket (runtime=tui)")
-    parser.add_argument("--allow", action="append", default=[], help="Exact argv (JSON array or command) to pre-allow for dev/audit")
+    parser.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        help="Exact argv (JSON array or command) to pre-allow for dev/audit",
+    )
     parser.add_argument("--crewmoor", default=default_crewmoor())
     parser.add_argument("--checker", default=default_checker())
     parser.add_argument("--codex-store", type=Path, default=DEFAULT_CODEX_STORE)
     parser.add_argument("--no-codex-store", action="store_true")
     parser.add_argument("--state-root", type=Path, default=Path.home() / ".local/state/crewmoor")
     parser.add_argument("--feedback-registry", type=Path)
-    parser.add_argument("--issue-json-file", type=Path, help="Read issue JSON from local file (offline/test mode)")
+    parser.add_argument(
+        "--issue-json-file",
+        type=Path,
+        help="Read issue JSON from local file (offline/test mode)",
+    )
     parser.add_argument("--github-repo", help="Explicit OWNER/REPO for gh issue view")
+    parser.add_argument("--expected-base", help="Optional expected baseline commit/ref SHA")
     parser.add_argument("--allow-dirty-main", action="store_true")
     parser.add_argument("--date", default=date.today().isoformat(), help="Absolute YYYY-MM-DD date")
     args = parser.parse_args(argv)
@@ -526,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.runtime == "tui" and not args.tui_socket:
         parser.error("--tui-socket is required when --runtime tui")
 
-    base_sha = check_repo_baseline(repo, args.allow_dirty_main)
+    base_sha = check_repo_baseline(repo, args.allow_dirty_main, args.expected_base)
     contract, contract_source = load_project_contract(repo)
     profiles_doc = load_json(SKILL_DIR / "references" / "delivery-profiles.json")
     roles = load_json(SKILL_DIR / "references" / "roles.json")
@@ -535,7 +712,7 @@ def main(argv: list[str] | None = None) -> int:
     batch = sanitize_name(args.batch) if args.batch else default_batch_name(repo.name, args.issue, args.date)
     branch = args.branch or f"feat/issue-{args.issue}"
     gh_repo = args.github_repo or contract.get("github_repo")
-    issue = fetch_issue(args.issue, args.issue_json_file, gh_repo)
+    issue = fetch_issue(repo, args.issue, args.issue_json_file, gh_repo)
     extra_allow = parse_allow_specs(args.allow)
     contact = detect_contact()
 
@@ -547,26 +724,53 @@ def main(argv: list[str] | None = None) -> int:
 
     for sub in ("config", "rules", "messages", "evidence", "reports", "issues", "worktrees", "targets"):
         (batch_dir / sub).mkdir(parents=True, exist_ok=False)
-    for role_cfg in roles:
-        (batch_dir / "targets" / role_cfg["role"]).mkdir(parents=True, exist_ok=False)
+    targets_map = {r["role"]: str(batch_dir / "targets" / r["role"]) for r in roles}
+    for t_dir in targets_map.values():
+        Path(t_dir).mkdir(parents=True, exist_ok=False)
 
     issue_json_path = batch_dir / "issues" / f"{args.issue}.json"
     issue_md_path = batch_dir / "issues" / f"{args.issue}.md"
     issue_json_path.write_text(json.dumps(issue, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     issue_md_path.write_text(render_issue_markdown(issue), encoding="utf-8")
 
+    meta_path = batch_dir / "config" / "batch-meta.json"
     worktrees: dict[str, str] = {}
     hook_records: list[dict] = []
+    partial_meta = {
+        "status": "preparing",
+        "batch": batch,
+        "date": args.date,
+        "repo": str(repo),
+        "base_sha": base_sha,
+        "branch": branch,
+        "issue": args.issue,
+        "profile": args.profile,
+        "runtime": args.runtime,
+        "batch_dir": str(batch_dir),
+        "worktrees": worktrees,
+        "targets": targets_map,
+        "hook_records": hook_records,
+    }
+
     for role_cfg in roles:
         role = role_cfg["role"]
         wt = batch_dir / "worktrees" / role
         if role == "dev":
-            must_run(["git", "-C", str(repo), "worktree", "add", "-b", branch, str(wt), base_sha], label="git worktree add dev")
+            must_run(
+                ["git", "-C", str(repo), "worktree", "add", "-b", branch, str(wt), base_sha],
+                label="git worktree add dev",
+            )
         else:
-            must_run(["git", "-C", str(repo), "worktree", "add", "--detach", str(wt), base_sha], label=f"git worktree add {role}")
+            must_run(
+                ["git", "-C", str(repo), "worktree", "add", "--detach", str(wt), base_sha],
+                label=f"git worktree add {role}",
+            )
         worktrees[role] = str(wt)
         if role_cfg["agent"] == "antigravity":
-            hook_records.append(merge_antigravity_hook(wt, args.checker))
+            rec = merge_antigravity_hook(wt, args.checker)
+            hook_records.append(rec)
+            if rec.get("added_exclude") or rec.get("action") in ("created", "merged"):
+                write_meta(meta_path, partial_meta)
 
     probe_summary: dict[str, list[dict]] = {}
     rules_files: dict[str, str] = {}
@@ -608,7 +812,10 @@ def main(argv: list[str] | None = None) -> int:
     app_target_path: Path | None = None
     if args.runtime == "core":
         app_target_path = batch_dir / "config" / "app-target.toml"
-        must_run([args.crewmoor, "app-target", "generate", "--output", str(app_target_path)], label="app-target generate")
+        must_run(
+            [args.crewmoor, "app-target", "generate", "--output", str(app_target_path)],
+            label="app-target generate",
+        )
 
     template_path = batch_dir / "config" / "team-template.toml"
     team_toml_path = batch_dir / "config" / "team.toml"
@@ -637,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     manifest = {
+        "status": "ready",
         "batch": batch,
         "date": args.date,
         "repo": str(repo),
@@ -658,13 +866,12 @@ def main(argv: list[str] | None = None) -> int:
         "team_template": str(template_path),
         "team_toml": str(team_toml_path),
         "worktrees": worktrees,
-        "targets": {r["role"]: str(batch_dir / "targets" / r["role"]) for r in roles},
+        "targets": targets_map,
         "rules": rules_files,
         "synthetic_probes": probe_summary,
         "hook_records": hook_records,
     }
-    meta_path = batch_dir / "config" / "batch-meta.json"
-    meta_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_meta(meta_path, manifest)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     return 0
 

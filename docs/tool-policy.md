@@ -113,7 +113,7 @@ To authorize one exact targeted command for a guarded role without hand-editing 
 crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>
 ```
 
-CrewMoor validates that `ROLE` belongs to `TEAM_DIR` and has `tool_guard.rules`, idempotently appends `ARGV` to `allow` (and `skip_source` when `--skip-source` is passed) in a private temporary file, delegates full rule validation and atomic replacement to `<checker> rules-update`, and—when `session_store` is configured and the role's Codex or OpenCode session is active (`ended == false`)—atomically refreshes the store snapshot with `expected_revision` via `codex-session-update` or `session-update`. Existing running teams and installed declarations are never silently rewritten.
+CrewMoor validates that `ROLE` belongs to `TEAM_DIR` and has `tool_guard.rules`, idempotently appends `ARGV` to `allow` (and `skip_source` when `--skip-source` is passed) in a private temporary file, delegates full rule validation and atomic replacement to `<checker> rules-update`, and—when `session_store` is configured and the role's Codex or OpenCode session is active (`ended == false`)—atomically refreshes the store snapshot with `expected_revision` via `codex-session-update` or `session-update`. Note that `tool-rule-hook` requires every `allow` and `skip_source` entry to strictly extend an existing `entries` prefix in that role's rules document; CrewMoor does not duplicate scanner rules or relax that prefix boundary. Existing running teams and installed declarations are never silently rewritten.
 
 ## Antigravity CLI workspace hook
 

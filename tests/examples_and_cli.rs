@@ -188,55 +188,118 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
     assert!(engine::cli(&["unknown-subcommand".into()]).is_err());
 }
 
+struct ScriptEnv {
+    prepare: std::path::PathBuf,
+    disband: std::path::PathBuf,
+    crewmoor: std::path::PathBuf,
+    checker: std::path::PathBuf,
+    codex_store: std::path::PathBuf,
+}
+
+impl ScriptEnv {
+    fn new(root: &Path) -> Self {
+        let (crewmoor, checker) = write_script_mocks(root);
+        let codex_store = root.join("codex-store");
+        fs::create_dir(&codex_store).unwrap();
+        let scripts =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/crewmoor-issue-team/scripts");
+        Self {
+            prepare: scripts.join("batch-prepare.py"),
+            disband: scripts.join("batch-disband.py"),
+            crewmoor,
+            checker,
+            codex_store,
+        }
+    }
+    fn run_prepare(
+        &self,
+        repo: &Path,
+        state_root: &Path,
+        issue_json: &Path,
+        batch: &str,
+        branch: &str,
+        profile: &str,
+    ) -> std::process::Output {
+        Command::new("python3")
+            .arg("-B")
+            .arg(&self.prepare)
+            .args(["--repo", repo.to_str().unwrap()])
+            .args(["--issue", "122", "--batch", batch, "--branch", branch])
+            .args(["--profile", profile, "--runtime", "core"])
+            .args(["--allow", "cargo test --locked --test team"])
+            .args(["--crewmoor", self.crewmoor.to_str().unwrap()])
+            .args(["--checker", self.checker.to_str().unwrap()])
+            .args(["--codex-store", self.codex_store.to_str().unwrap()])
+            .args(["--state-root", state_root.to_str().unwrap()])
+            .args(["--issue-json-file", issue_json.to_str().unwrap()])
+            .args(["--date", "2026-12-18"])
+            .env("HC_TERMINAL_ID", "t69")
+            .output()
+            .unwrap()
+    }
+    fn run_disband(
+        &self,
+        team_dir: &Path,
+        batch_dir: &Path,
+        envs: &[(&str, &str)],
+    ) -> std::process::Output {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-B")
+            .arg(&self.disband)
+            .arg(team_dir)
+            .arg(batch_dir)
+            .args(["--crewmoor", self.crewmoor.to_str().unwrap()])
+            .args(["--checker", self.checker.to_str().unwrap()]);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+}
+
 #[test]
 fn batch_prepare_and_disband_scripts_prepare_reject_dirty_and_clean_disband() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = init_temp_repo(tmp.path());
-    let (mock_crewmoor, mock_checker) = write_script_mocks(tmp.path());
-    let codex_store = tmp.path().join("codex-store");
-    fs::create_dir(&codex_store).unwrap();
-    let issue_json = tmp.path().join("issue-122.json");
-    fs::write(
-        &issue_json,
-        r#"{"number":122,"title":"Streamline workflow","body":"Details","url":"https://example.invalid/122","state":"OPEN","comments":[]}"#,
-    )
-    .unwrap();
-
-    let scripts =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/crewmoor-issue-team/scripts");
+    let env = ScriptEnv::new(tmp.path());
+    let stop_log = tmp.path().join("stop.log");
+    let issue_json = write_issue_json(tmp.path(), 122);
     let state_root = tmp.path().join("state");
-    let prep_out = run_batch_prepare(
-        &scripts.join("batch-prepare.py"),
+
+    let prep_out = env.run_prepare(
         &repo,
         &state_root,
         &issue_json,
-        &mock_crewmoor,
-        &mock_checker,
-        &codex_store,
+        "test122",
+        "feat/issue-122",
+        "full",
+    );
+    assert!(
+        prep_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prep_out.stderr)
     );
     let manifest: serde_json::Value = serde_json::from_slice(&prep_out.stdout).unwrap();
     let batch_dir = Path::new(manifest["batch_dir"].as_str().unwrap());
     assert_prepared_batch(&manifest, batch_dir);
 
-    let team_dir = seed_mock_team_dir(&state_root, &codex_store);
-    let disband = scripts.join("batch-disband.py");
-    assert_disband_rejects_dirty(
-        &disband,
+    let team_dir = seed_mock_team_dir(&state_root, batch_dir, &env.codex_store, "test122");
+    assert_disband_rejects_ownership_and_missing(
+        &env,
         &team_dir,
         batch_dir,
-        &mock_crewmoor,
-        &mock_checker,
+        &state_root,
+        &stop_log,
     );
+    assert_disband_rejects_dirty(&env, &team_dir, batch_dir, &stop_log);
+    assert_disband_rejects_modified_hook(&env, &team_dir, batch_dir, &stop_log);
+    assert_disband_rejects_feedback_failure(&env, &team_dir, batch_dir);
 
-    let clean = Command::new("python3")
-        .arg("-B")
-        .arg(&disband)
-        .arg(&team_dir)
-        .arg(batch_dir)
-        .args(["--crewmoor", mock_crewmoor.to_str().unwrap()])
-        .args(["--checker", mock_checker.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let clean = env.run_disband(
+        &team_dir,
+        batch_dir,
+        &[("MOCK_FEEDBACK_MODE", "context_registration")],
+    );
     assert!(
         clean.status.success(),
         "{}",
@@ -245,36 +308,58 @@ fn batch_prepare_and_disband_scripts_prepare_reject_dirty_and_clean_disband() {
     let summary: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
     assert_eq!(summary["disbanded"], true);
     assert_eq!(summary["codex_store_checks"][0]["status"], "ended");
+    assert_eq!(summary["codex_store_checks"][0]["session"], "codex-reg-1");
     assert!(!batch_dir.join("worktrees").exists());
     assert!(!batch_dir.join("targets").exists());
     assert!(batch_dir.join("brief.md").is_file());
     assert!(batch_dir.join("issues/122.md").is_file());
 }
 
+#[test]
+fn batch_prepare_checks_hooks_symlinks_upstream_sync_issue_number_and_profiles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = ScriptEnv::new(tmp.path());
+    assert_prepare_rejects_behind_upstream(&env, tmp.path());
+    assert_prepare_hook_edge_cases(&env, tmp.path());
+    assert_prepare_profiles_and_issue_mismatch(&env, tmp.path());
+}
+
+fn write_issue_json(root: &Path, number: u32) -> std::path::PathBuf {
+    let issue_json = root.join(format!("issue-{number}.json"));
+    fs::write(
+        &issue_json,
+        serde_json::json!({
+            "number": number,
+            "title": "Streamline workflow",
+            "body": "Details",
+            "url": format!("https://example.invalid/{number}"),
+            "state": "OPEN",
+            "comments": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    issue_json
+}
+
+fn git_ok(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed in {}", dir.display());
+}
+
 fn init_temp_repo(root: &Path) -> std::path::PathBuf {
     let repo = root.join("crewmoor");
     fs::create_dir(&repo).unwrap();
-    for args in [
-        vec!["init", "-q"],
-        vec!["config", "user.name", "Test"],
-        vec!["config", "user.email", "test@example.invalid"],
-    ] {
-        let status = Command::new("git")
-            .current_dir(&repo)
-            .args(&args)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
-    }
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    git_ok(&repo, &["config", "user.email", "test@example.invalid"]);
     fs::write(repo.join("README.md"), "# test\n").unwrap();
-    for args in [vec!["add", "README.md"], vec!["commit", "-q", "-m", "init"]] {
-        let status = Command::new("git")
-            .current_dir(&repo)
-            .args(&args)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
-    }
+    git_ok(&repo, &["add", "README.md"]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
     repo
 }
 
@@ -284,18 +369,32 @@ fn write_script_mocks(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     fs::write(
         &crewmoor,
         r#"#!/usr/bin/env python3
-import json, pathlib, shutil, sys
+import json, os, pathlib, shutil, sys
 args = sys.argv[1:]
 if args[:2] == ["app-target", "generate"]:
     out = pathlib.Path(args[args.index("--output") + 1])
     out.write_text('session = "default"\n', encoding="utf-8")
 elif args[:2] == ["team", "generate"]:
+    if os.environ.get("MOCK_FAIL_GENERATE") == "1":
+        sys.stderr.write("simulated team generate failure\n")
+        sys.exit(1)
     out = pathlib.Path(args[args.index("--output") + 1])
     shutil.copyfile(args[2], out)
 elif args[:2] == ["team", "stop"]:
+    log = os.environ.get("MOCK_STOP_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(args[2] + "\n")
     print(json.dumps({"team_dir": args[2], "roles": []}))
 elif args[:2] == ["feedback", "show"]:
-    print(json.dumps({"events": [{"event": "SessionStart", "native_session_id": "codex-ses-1"}]}))
+    mode = os.environ.get("MOCK_FEEDBACK_MODE", "event")
+    if mode == "fail":
+        sys.stderr.write("simulated journal lock timeout\n")
+        sys.exit(1)
+    if mode == "context_registration":
+        print(json.dumps({"context": {"registration": {"native_session_id": "codex-reg-1"}}, "events": []}))
+    else:
+        print(json.dumps({"events": [{"event": "SessionStart", "native_session_id": "codex-ses-1"}]}))
 else:
     sys.exit(1)
 "#,
@@ -336,46 +435,6 @@ else:
     (crewmoor, checker)
 }
 
-fn run_batch_prepare(
-    script: &Path,
-    repo: &Path,
-    state_root: &Path,
-    issue_json: &Path,
-    crewmoor: &Path,
-    checker: &Path,
-    codex_store: &Path,
-) -> std::process::Output {
-    let out = Command::new("python3")
-        .arg("-B")
-        .arg(script)
-        .args(["--repo", repo.to_str().unwrap()])
-        .args([
-            "--issue",
-            "122",
-            "--batch",
-            "test122",
-            "--branch",
-            "feat/issue-122",
-        ])
-        .args(["--profile", "full", "--runtime", "core"])
-        .args(["--allow", "cargo test --locked --test team"])
-        .args(["--crewmoor", crewmoor.to_str().unwrap()])
-        .args(["--checker", checker.to_str().unwrap()])
-        .args(["--codex-store", codex_store.to_str().unwrap()])
-        .args(["--state-root", state_root.to_str().unwrap()])
-        .args(["--issue-json-file", issue_json.to_str().unwrap()])
-        .args(["--date", "2026-12-18"])
-        .env("HC_TERMINAL_ID", "t69")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
-
 fn assert_prepared_batch(manifest: &serde_json::Value, batch_dir: &Path) {
     assert_eq!(manifest["profile"], "full");
     assert_eq!(manifest["contact"]["terminal_id"], "t69");
@@ -400,16 +459,29 @@ fn assert_prepared_batch(manifest: &serde_json::Value, batch_dir: &Path) {
     let template = fs::read_to_string(batch_dir.join("config/team-template.toml")).unwrap();
     assert!(template.contains("session_store ="));
     assert!(batch_dir.join("worktrees/dev/.agents/hooks.json").is_file());
+    let brief = fs::read_to_string(batch_dir.join("brief.md")).unwrap();
+    assert!(brief.contains("强制卡点 1") && brief.contains("强制卡点 2"));
 }
 
-fn seed_mock_team_dir(state_root: &Path, codex_store: &Path) -> std::path::PathBuf {
-    let team_dir = state_root.join("teams/test122");
+fn seed_mock_team_dir(
+    state_root: &Path,
+    batch_dir: &Path,
+    codex_store: &Path,
+    team_name: &str,
+) -> std::path::PathBuf {
+    let team_dir = state_root.join(format!("teams/{team_name}"));
     fs::create_dir_all(team_dir.join("roles/audit/launch")).unwrap();
     fs::write(
         team_dir.join("team.json"),
         serde_json::json!({
+            "team": team_name,
             "feedback_registry": state_root.join("feedback"),
-            "roles": [{"role": "audit", "agent": "codex"}]
+            "roles": [
+                {"role": "dispatcher", "agent": "antigravity", "cwd": batch_dir.join("worktrees/dispatcher")},
+                {"role": "dev", "agent": "antigravity", "cwd": batch_dir.join("worktrees/dev")},
+                {"role": "audit", "agent": "codex", "cwd": batch_dir.join("worktrees/audit")},
+                {"role": "release", "agent": "antigravity", "cwd": batch_dir.join("worktrees/release")}
+            ]
         })
         .to_string(),
     )
@@ -427,42 +499,272 @@ fn seed_mock_team_dir(state_root: &Path, codex_store: &Path) -> std::path::PathB
     team_dir
 }
 
-fn assert_disband_rejects_dirty(
-    disband: &Path,
+fn assert_disband_rejects_ownership_and_missing(
+    env: &ScriptEnv,
     team_dir: &Path,
     batch_dir: &Path,
-    crewmoor: &Path,
-    checker: &Path,
+    state_root: &Path,
+    stop_log: &Path,
 ) {
+    let envs = [("MOCK_STOP_LOG", stop_log.to_str().unwrap())];
+    let missing_batch = state_root.join("batches/nonexistent");
+    let out1 = env.run_disband(team_dir, &missing_batch, &envs);
+    assert!(!out1.status.success());
+    assert!(String::from_utf8_lossy(&out1.stderr).contains("missing batch-meta.json"));
+    assert!(!stop_log.exists());
+
+    let wrong_team = seed_mock_team_dir(state_root, batch_dir, &env.codex_store, "other-team");
+    let out2 = env.run_disband(&wrong_team, batch_dir, &envs);
+    assert!(!out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("team/batch mismatch"));
+    assert!(!stop_log.exists());
+
+    let target_release = batch_dir.join("targets/release");
+    fs::remove_dir(&target_release).unwrap();
+    let out3 = env.run_disband(team_dir, batch_dir, &envs);
+    assert!(!out3.status.success());
+    assert!(String::from_utf8_lossy(&out3.stderr).contains("missing target directory"));
+    assert!(!stop_log.exists());
+    fs::create_dir(&target_release).unwrap();
+}
+
+fn assert_disband_rejects_dirty(
+    env: &ScriptEnv,
+    team_dir: &Path,
+    batch_dir: &Path,
+    stop_log: &Path,
+) {
+    let envs = [("MOCK_STOP_LOG", stop_log.to_str().unwrap())];
     let dirty_wt = batch_dir.join("worktrees/dev/dirty.txt");
     fs::write(&dirty_wt, "uncommitted").unwrap();
-    let out1 = Command::new("python3")
-        .arg("-B")
-        .arg(disband)
-        .arg(team_dir)
-        .arg(batch_dir)
-        .args(["--crewmoor", crewmoor.to_str().unwrap()])
-        .args(["--checker", checker.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let out1 = env.run_disband(team_dir, batch_dir, &envs);
     assert!(!out1.status.success());
     assert!(String::from_utf8_lossy(&out1.stderr).contains("dirty worktree"));
-    assert!(batch_dir.join("worktrees/dev").is_dir());
+    assert!(!stop_log.exists());
     fs::remove_file(&dirty_wt).unwrap();
 
     let dirty_target = batch_dir.join("targets/dev/artifact.o");
     fs::write(&dirty_target, "bin").unwrap();
-    let out2 = Command::new("python3")
-        .arg("-B")
-        .arg(disband)
-        .arg(team_dir)
-        .arg(batch_dir)
-        .args(["--crewmoor", crewmoor.to_str().unwrap()])
-        .args(["--checker", checker.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let out2 = env.run_disband(team_dir, batch_dir, &envs);
     assert!(!out2.status.success());
     assert!(String::from_utf8_lossy(&out2.stderr).contains("non-empty target"));
-    assert!(batch_dir.join("worktrees/dev").is_dir());
+    assert!(!stop_log.exists());
     fs::remove_file(&dirty_target).unwrap();
+}
+
+fn assert_disband_rejects_modified_hook(
+    env: &ScriptEnv,
+    team_dir: &Path,
+    batch_dir: &Path,
+    stop_log: &Path,
+) {
+    let envs = [("MOCK_STOP_LOG", stop_log.to_str().unwrap())];
+    let hook_path = batch_dir.join("worktrees/dev/.agents/hooks.json");
+    let original = fs::read_to_string(&hook_path).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&original).unwrap();
+    doc["user-custom-block"] = serde_json::json!({"PreToolUse": []});
+    fs::write(&hook_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let out = env.run_disband(team_dir, batch_dir, &envs);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("modified after preparation"));
+    assert!(hook_path.is_file());
+    assert!(!stop_log.exists());
+    fs::write(&hook_path, original).unwrap();
+}
+
+fn assert_disband_rejects_feedback_failure(env: &ScriptEnv, team_dir: &Path, batch_dir: &Path) {
+    let out = env.run_disband(team_dir, batch_dir, &[("MOCK_FEEDBACK_MODE", "fail")]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("feedback show failed"));
+    assert!(batch_dir.join("worktrees/dev/.agents/hooks.json").is_file());
+    assert!(batch_dir.join("worktrees/dev").is_dir());
+}
+
+fn assert_prepare_rejects_behind_upstream(env: &ScriptEnv, root: &Path) {
+    let bare = root.join("origin.git");
+    fs::create_dir(&bare).unwrap();
+    git_ok(&bare, &["init", "--bare", "-q"]);
+    let work = root.join("sync-repo");
+    fs::create_dir(&work).unwrap();
+    git_ok(&work, &["init", "-q"]);
+    git_ok(&work, &["config", "user.name", "Test"]);
+    git_ok(&work, &["config", "user.email", "test@example.invalid"]);
+    fs::write(work.join("f.txt"), "v1\n").unwrap();
+    git_ok(&work, &["add", "f.txt"]);
+    git_ok(&work, &["commit", "-q", "-m", "v1"]);
+    git_ok(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_ok(&work, &["push", "-q", "-u", "origin", "HEAD"]);
+    fs::write(work.join("f.txt"), "v2\n").unwrap();
+    git_ok(&work, &["commit", "-q", "-am", "v2"]);
+    git_ok(&work, &["push", "-q", "origin", "HEAD"]);
+    git_ok(&work, &["reset", "--hard", "-q", "HEAD~1"]);
+
+    let issue = write_issue_json(root, 122);
+    let out = env.run_prepare(
+        &work,
+        &root.join("sync-state"),
+        &issue,
+        "sync122",
+        "feat/sync-122",
+        "full",
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not synchronized with upstream"));
+}
+
+fn assert_prepare_hook_edge_cases(env: &ScriptEnv, root: &Path) {
+    let issue = write_issue_json(root, 122);
+    let eq_repo = root.join("eq-repo");
+    fs::create_dir(&eq_repo).unwrap();
+    git_ok(&eq_repo, &["init", "-q"]);
+    git_ok(&eq_repo, &["config", "user.name", "Test"]);
+    git_ok(&eq_repo, &["config", "user.email", "test@example.invalid"]);
+    fs::create_dir(eq_repo.join(".agents")).unwrap();
+    let eq_text = format!(
+        "{{\"crewmoor-tool-rule-hook-v1\":{{\"PreToolUse\":[{{\"matcher\":\"^run_command$\",\"hooks\":[{{\"type\":\"command\",\"command\":\"'{}' antigravity-hook\",\"timeout\":10}}]}}]}}}}\n",
+        env.checker.display()
+    );
+    fs::write(eq_repo.join(".agents/hooks.json"), &eq_text).unwrap();
+    git_ok(&eq_repo, &["add", ".agents/hooks.json"]);
+    git_ok(&eq_repo, &["commit", "-q", "-m", "eq hook"]);
+    let eq_out = env.run_prepare(
+        &eq_repo,
+        &root.join("eq-state"),
+        &issue,
+        "eq122",
+        "feat/eq-122",
+        "local",
+    );
+    assert!(
+        eq_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&eq_out.stderr)
+    );
+    let eq_dev_hook = root.join("eq-state/batches/eq122/worktrees/dev/.agents/hooks.json");
+    assert_eq!(fs::read_to_string(eq_dev_hook).unwrap(), eq_text);
+
+    let conflict_text = "{\"crewmoor-tool-rule-hook-v1\":{\"PreToolUse\":[]}}\n";
+    fs::write(eq_repo.join(".agents/hooks.json"), conflict_text).unwrap();
+    git_ok(&eq_repo, &["commit", "-q", "-am", "conflict hook"]);
+    let conflict_out = env.run_prepare(
+        &eq_repo,
+        &root.join("cf-state"),
+        &issue,
+        "cf122",
+        "feat/cf-122",
+        "local",
+    );
+    assert!(!conflict_out.status.success());
+    assert!(String::from_utf8_lossy(&conflict_out.stderr).contains("conflicting"));
+
+    let sym_repo = root.join("sym-repo");
+    fs::create_dir(&sym_repo).unwrap();
+    git_ok(&sym_repo, &["init", "-q"]);
+    git_ok(&sym_repo, &["config", "user.name", "Test"]);
+    git_ok(&sym_repo, &["config", "user.email", "test@example.invalid"]);
+    fs::create_dir(sym_repo.join(".agents")).unwrap();
+    let outside = root.join("outside.json");
+    fs::write(&outside, "{}").unwrap();
+    std::os::unix::fs::symlink(&outside, sym_repo.join(".agents/hooks.json")).unwrap();
+    git_ok(&sym_repo, &["add", ".agents/hooks.json"]);
+    git_ok(&sym_repo, &["commit", "-q", "-m", "symlink hook"]);
+    let sym_out = env.run_prepare(
+        &sym_repo,
+        &root.join("sym-state"),
+        &issue,
+        "sym122",
+        "feat/sym-122",
+        "local",
+    );
+    assert!(!sym_out.status.success());
+    assert!(String::from_utf8_lossy(&sym_out.stderr).contains("symlink"));
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
+
+    let fail_repo = root.join("fail-gen-repo");
+    fs::create_dir(&fail_repo).unwrap();
+    git_ok(&fail_repo, &["init", "-q"]);
+    git_ok(&fail_repo, &["config", "user.name", "Test"]);
+    git_ok(
+        &fail_repo,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    fs::write(fail_repo.join("a.txt"), "a\n").unwrap();
+    git_ok(&fail_repo, &["add", "a.txt"]);
+    git_ok(&fail_repo, &["commit", "-q", "-m", "init"]);
+    let fail_out = Command::new("python3")
+        .arg("-B")
+        .arg(&env.prepare)
+        .args(["--repo", fail_repo.to_str().unwrap()])
+        .args([
+            "--issue",
+            "122",
+            "--batch",
+            "fg122",
+            "--branch",
+            "feat/fg-122",
+        ])
+        .args(["--profile", "local", "--runtime", "core"])
+        .args(["--crewmoor", env.crewmoor.to_str().unwrap()])
+        .args(["--checker", env.checker.to_str().unwrap()])
+        .args(["--codex-store", env.codex_store.to_str().unwrap()])
+        .args(["--state-root", root.join("fg-state").to_str().unwrap()])
+        .args(["--issue-json-file", issue.to_str().unwrap()])
+        .env("MOCK_FAIL_GENERATE", "1")
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    let partial_meta: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join("fg-state/batches/fg122/config/batch-meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        partial_meta["hook_records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["added_exclude"] == true)
+    );
+}
+
+fn assert_prepare_profiles_and_issue_mismatch(env: &ScriptEnv, root: &Path) {
+    let repo = root.join("prof-repo");
+    fs::create_dir(&repo).unwrap();
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    git_ok(&repo, &["config", "user.email", "test@example.invalid"]);
+    fs::write(repo.join("README.md"), "# p\n").unwrap();
+    git_ok(&repo, &["add", "README.md"]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    let wrong_issue = write_issue_json(root, 999);
+    let bad = env.run_prepare(
+        &repo,
+        &root.join("bad-issue-state"),
+        &wrong_issue,
+        "bad122",
+        "feat/bad-122",
+        "pr",
+    );
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("does not match requested --issue"));
+
+    let ok_issue = write_issue_json(root, 122);
+    let pr_out = env.run_prepare(
+        &repo,
+        &root.join("pr-state"),
+        &ok_issue,
+        "pr122",
+        "feat/pr-122",
+        "pr",
+    );
+    assert!(
+        pr_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pr_out.stderr)
+    );
+    let pr_brief = fs::read_to_string(root.join("pr-state/batches/pr122/brief.md")).unwrap();
+    assert!(pr_brief.contains("强制卡点 1"));
+    assert!(!pr_brief.contains("强制卡点 2"));
+    assert!(pr_brief.contains("本档位为 `pr`"));
 }
