@@ -275,7 +275,7 @@ fn write_event_with(
         return append_stream(&path, &bytes, write_fn);
     }
     let mut file = open_journal_rw(&path)?;
-    let start_len = reconcile_unterminated_tail(root, &mut file)?;
+    let start_len = reconcile_unterminated_tail(root, &path, &mut file)?;
     commit_bytes(&mut file, start_len, &bytes, write_fn)
 }
 
@@ -302,12 +302,12 @@ fn open_journal_rw(path: &Path) -> Result<fs::File> {
         .open(path)?)
 }
 
-fn reconcile_unterminated_tail(root: &Path, file: &mut fs::File) -> Result<u64> {
+fn reconcile_unterminated_tail(root: &Path, path: &Path, file: &mut fs::File) -> Result<u64> {
     let len = file.metadata()?.len();
     if len == 0 || ends_with_newline(file, len)? {
         return Ok(len);
     }
-    quarantine_unterminated_tail(root, file)
+    apply_unterminated_tail(root, path, file)
 }
 
 fn ends_with_newline(file: &mut fs::File, len: u64) -> Result<bool> {
@@ -317,20 +317,72 @@ fn ends_with_newline(file: &mut fs::File, len: u64) -> Result<bool> {
     Ok(byte[0] == b'\n')
 }
 
-fn quarantine_unterminated_tail(root: &Path, file: &mut fs::File) -> Result<u64> {
-    let (complete_len, tail) = read_unterminated_tail(file)?;
-    super::repair::quarantine_partial_tail(root, &tail)?;
-    file.set_len(complete_len)?;
-    file.sync_all()?;
-    Ok(complete_len)
+fn apply_unterminated_tail(root: &Path, path: &Path, file: &mut fs::File) -> Result<u64> {
+    let (all, complete) = read_journal_with_tail(file)?;
+    let plan = super::repair::plan_unterminated_tail(&all[complete..]);
+    ensure_tail_safe(root, path, &plan)?;
+    quarantine_tail_if_needed(root, plan.unrecovered.as_deref())?;
+    rewrite_tail_boundary(root, path, file, &all[..complete], &plan.recovered_bytes)
 }
 
-fn read_unterminated_tail(file: &mut fs::File) -> Result<(u64, Vec<u8>)> {
+fn ensure_tail_safe(root: &Path, path: &Path, plan: &super::repair::TailPlan) -> Result<()> {
+    if plan.blocks_without_flag && !root.join(REJECTED_MARKER).exists() {
+        return Err(format!(
+            "refusing to truncate unterminated feedback journal tail in {}: fragment may contain session-rejected halt evidence without session-rejected.flag; run `crewmoor feedback repair REGISTRY INSTANCE` to inspect",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn quarantine_tail_if_needed(root: &Path, raw: Option<&[u8]>) -> Result<()> {
+    if let Some(bytes) = raw {
+        super::repair::quarantine_partial_tail(root, bytes)?;
+    }
+    Ok(())
+}
+
+fn rewrite_tail_boundary(
+    root: &Path,
+    path: &Path,
+    file: &mut fs::File,
+    prefix: &[u8],
+    recovered: &[u8],
+) -> Result<u64> {
+    if recovered.is_empty() {
+        return truncate_tail(file, prefix.len() as u64);
+    }
+    replace_tail_with_recovered(root, path, file, prefix, recovered)
+}
+
+fn truncate_tail(file: &mut fs::File, len: u64) -> Result<u64> {
+    file.set_len(len)?;
+    file.sync_all()?;
+    Ok(len)
+}
+
+fn replace_tail_with_recovered(
+    root: &Path,
+    path: &Path,
+    file: &mut fs::File,
+    prefix: &[u8],
+    recovered: &[u8],
+) -> Result<u64> {
+    let mut updated = Vec::with_capacity(prefix.len() + recovered.len());
+    updated.extend_from_slice(prefix);
+    updated.extend_from_slice(recovered);
+    crate::fs_util::replace_atomic(root, "events.jsonl", &updated, true)?;
+    *file = open_journal_rw(path)?;
+    Ok(updated.len() as u64)
+}
+
+fn read_journal_with_tail(file: &mut fs::File) -> Result<(Vec<u8>, usize)> {
     file.seek(SeekFrom::Start(0))?;
     let mut all = Vec::new();
     file.read_to_end(&mut all)?;
     let complete = last_newline_end(&all);
-    Ok((complete as u64, all[complete..].to_vec()))
+    Ok((all, complete))
 }
 
 fn last_newline_end(bytes: &[u8]) -> usize {

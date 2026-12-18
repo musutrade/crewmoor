@@ -1,7 +1,7 @@
 //! Explicit quarantine and repair for corrupt feedback journals (Issue #61).
 use super::{
     journal::{
-        Event, REJECTED_MARKER, is_hook_rejection, journal_path, now, strip_line_ending,
+        Event, REJECTED, REJECTED_MARKER, is_hook_rejection, journal_path, now, strip_line_ending,
         validate_event_shape,
     },
     model,
@@ -57,7 +57,33 @@ impl Fragment {
             | Self::UnterminatedTail { line, raw } => (*line, raw.as_slice()),
             Self::SplicedBoundary { .. } => return None,
         };
-        contains_bytes(raw, b"session-reject").then_some(line)
+        has_top_level_rejection_source(raw).then_some(line)
+    }
+}
+
+pub(super) struct TailPlan {
+    pub recovered_bytes: Vec<u8>,
+    pub unrecovered: Option<Vec<u8>>,
+    pub blocks_without_flag: bool,
+}
+
+pub(super) fn plan_unterminated_tail(tail: &[u8]) -> TailPlan {
+    let split = split_spliced_line(strip_line_ending(tail));
+    let mut recovered_bytes = Vec::new();
+    let mut has_hook_rejection = false;
+    for (slice, event) in split.recovered {
+        recovered_bytes.extend_from_slice(slice);
+        recovered_bytes.push(b'\n');
+        has_hook_rejection |= is_hook_rejection(&event);
+    }
+    let blocks_without_flag = !has_hook_rejection
+        && split
+            .unrecovered
+            .is_some_and(has_top_level_rejection_source);
+    TailPlan {
+        recovered_bytes,
+        unrecovered: split.unrecovered.map(ToOwned::to_owned),
+        blocks_without_flag,
     }
 }
 
@@ -201,10 +227,7 @@ fn next_physical_line(raw: &[u8], start: usize) -> LineSlice<'_> {
 
 fn classify_line(plan: &mut RepairPlan, line_no: usize, slice: LineSlice<'_>) {
     if !slice.terminated {
-        plan.fragments.push(Fragment::UnterminatedTail {
-            line: line_no,
-            raw: slice.raw.to_vec(),
-        });
+        classify_unterminated_tail(plan, line_no, slice.body, slice.raw);
         return;
     }
     if let Some(event) = parse_valid_event(slice.body) {
@@ -212,6 +235,24 @@ fn classify_line(plan: &mut RepairPlan, line_no: usize, slice: LineSlice<'_>) {
         return;
     }
     classify_corrupt_line(plan, line_no, slice.body);
+}
+
+fn classify_unterminated_tail(plan: &mut RepairPlan, line_no: usize, body: &[u8], raw: &[u8]) {
+    let split = split_spliced_line(body);
+    if split.recovered.is_empty() {
+        plan.fragments.push(Fragment::UnterminatedTail {
+            line: line_no,
+            raw: raw.to_vec(),
+        });
+        return;
+    }
+    let (recovered_bytes, recovered_events) = plan.record_recovered(split.recovered);
+    plan.fragments.push(fragment_from_split(
+        line_no,
+        split.unrecovered,
+        recovered_bytes,
+        recovered_events,
+    ));
 }
 
 fn classify_corrupt_line(plan: &mut RepairPlan, line_no: usize, body: &[u8]) {
@@ -314,10 +355,86 @@ fn parse_valid_event(bytes: &[u8]) -> Option<Event> {
     Some(event)
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+fn has_top_level_rejection_source(raw: &[u8]) -> bool {
+    let pos = skip_ws(raw, 0);
+    if raw.get(pos) != Some(&b'{') {
+        return false;
+    }
+    scan_object_fields(raw, pos + 1)
+}
+
+fn scan_object_fields(raw: &[u8], mut pos: usize) -> bool {
+    while let Some((key, val_pos)) = next_object_field(raw, pos) {
+        if key == "source" {
+            return is_rejection_source_value(raw, val_pos);
+        }
+        let Some(next) = after_json_value(raw, val_pos) else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
+
+fn next_object_field(raw: &[u8], pos: usize) -> Option<(String, usize)> {
+    let key_start = skip_ws(raw, pos);
+    let (key, after_key) = parse_closed_string(raw, key_start)?;
+    let colon = skip_ws(raw, after_key);
+    (raw.get(colon) == Some(&b':')).then(|| (key, skip_ws(raw, colon + 1)))
+}
+
+fn is_rejection_source_value(raw: &[u8], pos: usize) -> bool {
+    if raw.get(pos) != Some(&b'"') {
+        return false;
+    }
+    match find_string_end(raw, pos) {
+        Some(end) => decode_string(&raw[pos..=end]).is_some_and(|s| s == REJECTED),
+        None => REJECTED.as_bytes().starts_with(&raw[pos + 1..]),
+    }
+}
+
+fn parse_closed_string(raw: &[u8], pos: usize) -> Option<(String, usize)> {
+    if raw.get(pos) != Some(&b'"') {
+        return None;
+    }
+    let end = find_string_end(raw, pos)?;
+    Some((decode_string(&raw[pos..=end])?, end + 1))
+}
+
+fn decode_string(slice: &[u8]) -> Option<String> {
+    serde_json::from_slice(slice).ok()
+}
+
+fn find_string_end(raw: &[u8], quote_pos: usize) -> Option<usize> {
+    let mut idx = quote_pos + 1;
+    while idx < raw.len() {
+        match raw[idx] {
+            b'\\' => idx += 2,
+            b'"' => return Some(idx),
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+fn after_json_value(raw: &[u8], pos: usize) -> Option<usize> {
+    let end = skip_json_value(raw, pos)?;
+    let sep = skip_ws(raw, end);
+    (raw.get(sep) == Some(&b',')).then_some(sep + 1)
+}
+
+fn skip_json_value(raw: &[u8], pos: usize) -> Option<usize> {
+    let mut stream =
+        serde_json::Deserializer::from_slice(&raw[pos..]).into_iter::<serde::de::IgnoredAny>();
+    stream.next()?.ok()?;
+    Some(pos + stream.byte_offset())
+}
+
+fn skip_ws(raw: &[u8], mut pos: usize) -> usize {
+    while raw.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        pos += 1;
+    }
+    pos
 }
 
 fn apply_plan(root: &Path, journal: &Path, raw: &[u8], plan: RepairPlan) -> Result<Value> {

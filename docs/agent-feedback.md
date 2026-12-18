@@ -139,11 +139,16 @@ crewmoor feedback repair /absolute/registry INSTANCE
 Under `operation.lock`, each journal append rolls back any partial bytes written
 when the write fails (for example on `ENOSPC`) and surfaces both the write error
 and any secondary rollback error. If a prior crash left an unterminated trailing
-fragment in `events.jsonl`, the next normal append quarantines those raw bytes
-under `instances/<instance>/quarantine/partial-tail-*.raw` (mode `0600`, file and
-parent directory synced) and truncates back to the last complete newline boundary
-before writing the new event, preventing a new Hook event from being spliced onto
-a half-written line.
+fragment in `events.jsonl`, the next normal append inspects the tail before
+modifying the file: complete valid `Event` objects (such as a `session-rejected`
+record missing only its trailing `\n`) are preserved verbatim with newline
+boundaries restored via atomic replacement; an unrecoverable tail whose top-level
+`source` is `"session-rejected"` or a truncated prefix of it is refused without
+truncating when `session-rejected.flag` is absent; other confirmed non-rejection
+partial tails are quarantined under `instances/<instance>/quarantine/partial-tail-*.raw`
+(mode `0600`, file and parent directory synced) and truncated back to the last
+complete newline boundary before writing the new event, preventing a new Hook
+event from being spliced onto a half-written line.
 
 Regular readers (`feedback show`, `require_unchanged`, `message send`, and
 `latest_*` queries) share the same strict per-line `Event` validator (including
@@ -166,12 +171,15 @@ the original backup and raw quarantined fragments under
 `instances/<instance>/quarantine/repair-<ms>-<id>/`, preserves all intact lines
 byte-for-byte, and recovers verbatim complete `Event` JSON objects (including
 back-to-back complete records missing a newline such as a complete
-`session-rejected` followed by `Stop`, or complete trailing events spliced onto
-an incomplete prefix) without fabricating missing fields. If an unrecoverable
-fragment mentions `session-rejected` and neither `session-rejected.flag` nor any
-retained `native-hook` `session-rejected` event exists, `repair` saves forensic
-evidence (`repaired: false`) and refuses to replace `events.jsonl` so halt
-safety is never silently cleared. Otherwise it atomically replaces `events.jsonl`
+`session-rejected` followed by `Stop`, unterminated complete records missing
+only `\n`, or complete trailing events spliced onto an incomplete prefix)
+without fabricating missing fields. If an unrecoverable fragment has top-level
+`source` equal to `"session-rejected"` or a truncated prefix of it (ignoring
+nested objects and non-`source` body text such as `agent-report` summaries) and
+neither `session-rejected.flag` nor any retained `native-hook`
+`session-rejected` event exists, `repair` saves forensic evidence
+(`repaired: false`) and refuses to replace `events.jsonl` so halt safety is
+never silently cleared. Otherwise it atomically replaces `events.jsonl`
 (syncing both the staged file and parent directory) and writes `report.json`
 with `repaired: true` only after replacement succeeds. It never modifies
 `context.json`, `native-session.json`, `session-rejected.flag`, or `binding.json`,
