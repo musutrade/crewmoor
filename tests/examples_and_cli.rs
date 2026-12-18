@@ -291,6 +291,13 @@ fn batch_prepare_and_disband_scripts_prepare_reject_dirty_and_clean_disband() {
         &state_root,
         &stop_log,
     );
+    assert_disband_rejects_target_alias_and_foreign_hook(
+        &env,
+        &team_dir,
+        batch_dir,
+        tmp.path(),
+        &stop_log,
+    );
     assert_disband_rejects_dirty(&env, &team_dir, batch_dir, &stop_log);
     assert_disband_rejects_modified_hook(&env, &team_dir, batch_dir, &stop_log);
     assert_disband_rejects_feedback_failure(&env, &team_dir, batch_dir);
@@ -526,6 +533,67 @@ fn assert_disband_rejects_ownership_and_missing(
     assert!(String::from_utf8_lossy(&out3.stderr).contains("missing target directory"));
     assert!(!stop_log.exists());
     fs::create_dir(&target_release).unwrap();
+}
+
+fn assert_disband_rejects_target_alias_and_foreign_hook(
+    env: &ScriptEnv,
+    team_dir: &Path,
+    batch_dir: &Path,
+    root: &Path,
+    stop_log: &Path,
+) {
+    let envs = [("MOCK_STOP_LOG", stop_log.to_str().unwrap())];
+    let meta_path = batch_dir.join("config/batch-meta.json");
+    let orig_meta = fs::read_to_string(&meta_path).unwrap();
+
+    // 1. Alias targets.release -> targets/dev while real targets/release/artifact.o exists.
+    let release_artifact = batch_dir.join("targets/release/artifact.o");
+    fs::write(&release_artifact, "leftover").unwrap();
+    let mut aliased: serde_json::Value = serde_json::from_str(&orig_meta).unwrap();
+    aliased["targets"]["release"] = aliased["targets"]["dev"].clone();
+    fs::write(&meta_path, serde_json::to_string_pretty(&aliased).unwrap()).unwrap();
+    let out1 = env.run_disband(team_dir, batch_dir, &envs);
+    assert!(!out1.status.success());
+    assert!(
+        String::from_utf8_lossy(&out1.stderr).contains("target path for role release must equal")
+    );
+    assert!(!stop_log.exists());
+    assert!(release_artifact.is_file());
+    assert!(batch_dir.join("worktrees/dev").is_dir());
+    fs::remove_file(&release_artifact).unwrap();
+    fs::write(&meta_path, &orig_meta).unwrap();
+
+    // 2. Foreign batch's complete created hook record mixed into hook_records.
+    let foreign_wt = root.join("foreign-batch/worktrees/dev");
+    let foreign_hook = foreign_wt.join(".agents/hooks.json");
+    fs::create_dir_all(foreign_hook.parent().unwrap()).unwrap();
+    let foreign_content = "{\"crewmoor-tool-rule-hook-v1\":{}}\n";
+    fs::write(&foreign_hook, foreign_content).unwrap();
+    let mut mixed: serde_json::Value = serde_json::from_str(&orig_meta).unwrap();
+    mixed["hook_records"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "action": "created",
+            "worktree": foreign_wt,
+            "hooks_path": foreign_hook,
+            "created_dir": true,
+            "created_file": true,
+            "block_key": "crewmoor-tool-rule-hook-v1",
+            "original_content": null,
+            "written_content": foreign_content,
+            "added_exclude": false,
+            "exclude_path": "",
+            "exclude_entry": ".agents/hooks.json"
+        }));
+    fs::write(&meta_path, serde_json::to_string_pretty(&mixed).unwrap()).unwrap();
+    let out2 = env.run_disband(team_dir, batch_dir, &envs);
+    assert!(!out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("not an approved batch worktree"));
+    assert!(!stop_log.exists());
+    assert!(foreign_hook.is_file());
+    assert!(batch_dir.join("worktrees/dev").is_dir());
+    fs::write(&meta_path, &orig_meta).unwrap();
 }
 
 fn assert_disband_rejects_dirty(
@@ -767,4 +835,27 @@ fn assert_prepare_profiles_and_issue_mismatch(env: &ScriptEnv, root: &Path) {
     assert!(pr_brief.contains("强制卡点 1"));
     assert!(!pr_brief.contains("强制卡点 2"));
     assert!(pr_brief.contains("本档位为 `pr`"));
+
+    // Omitted/null issue number in --issue-json-file falls back to --issue (never issues/None.md).
+    let null_num_issue = root.join("issue-null-num.json");
+    fs::write(
+        &null_num_issue,
+        r#"{"number":null,"title":"Null number fallback","body":"Body","url":"https://example.invalid/122","state":"OPEN","comments":[]}"#,
+    )
+    .unwrap();
+    let local_out = env.run_prepare(
+        &repo,
+        &root.join("nullnum-state"),
+        &null_num_issue,
+        "nn122",
+        "feat/nn-122",
+        "local",
+    );
+    assert!(
+        local_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&local_out.stderr)
+    );
+    let nn_brief = fs::read_to_string(root.join("nullnum-state/batches/nn122/brief.md")).unwrap();
+    assert!(nn_brief.contains("issues/122.md") && !nn_brief.contains("issues/None.md"));
 }

@@ -19,6 +19,7 @@ import subprocess
 import sys
 
 HOOK_BLOCK_KEY = "crewmoor-tool-rule-hook-v1"
+EXPECTED_ROLES = ("dispatcher", "dev", "audit", "release")
 
 
 def run_cmd(
@@ -88,48 +89,65 @@ def verify_ownership(
         errors.append("batch-meta.json missing worktrees or targets map")
         return [], []
 
-    expected_roles = {r.get("role") for r in team_roles if isinstance(r, dict) and r.get("role")}
-    if expected_roles != set(meta_wts.keys()) or expected_roles != set(meta_targets.keys()):
+    expected_roles = set(EXPECTED_ROLES)
+    team_role_map = {
+        r["role"]: r for r in team_roles if isinstance(r, dict) and isinstance(r.get("role"), str)
+    }
+    if (
+        len(team_role_map) != len(team_roles)
+        or set(team_role_map.keys()) != expected_roles
+        or set(meta_wts.keys()) != expected_roles
+        or set(meta_targets.keys()) != expected_roles
+    ):
         errors.append(
-            f"role set mismatch between team.json ({sorted(expected_roles)}), "
-            f"worktrees ({sorted(meta_wts.keys())}) and targets ({sorted(meta_targets.keys())})"
+            f"role set must equal {sorted(expected_roles)}: "
+            f"team.json={sorted(team_role_map.keys())}, "
+            f"worktrees={sorted(meta_wts.keys())}, targets={sorted(meta_targets.keys())}"
         )
 
-    wt_root = (batch_dir / "worktrees").resolve()
-    target_root = (batch_dir / "targets").resolve()
     worktrees: list[Path] = []
     targets: list[Path] = []
-    for role_cfg in team_roles:
-        role = role_cfg.get("role")
-        if not role:
-            continue
+    for role in EXPECTED_ROLES:
+        role_cfg = team_role_map.get(role) or {}
         raw_wt = meta_wts.get(role)
         raw_target = meta_targets.get(role)
         role_cwd = role_cfg.get("cwd")
+        expected_wt = (batch_dir / "worktrees" / role).resolve()
+        expected_target = (batch_dir / "targets" / role).resolve()
+
         if not raw_wt:
             errors.append(f"missing worktree entry for role {role}")
         else:
-            wt = Path(raw_wt)
-            if not wt.is_dir():
-                errors.append(f"missing worktree directory for role {role}: {wt}")
-            elif not is_within(wt, wt_root):
-                errors.append(f"worktree for role {role} escapes batch worktrees dir: {wt}")
-            elif not role_cwd or Path(role_cwd).resolve() != wt.resolve():
+            wt_raw = Path(raw_wt)
+            if wt_raw.is_symlink():
+                errors.append(f"refusing symlink worktree directory for role {role}: {wt_raw}")
+            elif not wt_raw.is_dir():
+                errors.append(f"missing worktree directory for role {role}: {wt_raw}")
+            elif wt_raw.resolve() != expected_wt:
                 errors.append(
-                    f"worktree mismatch for role {role}: team.json cwd={role_cwd!r}, batch-meta={raw_wt!r}"
+                    f"worktree path for role {role} must equal {expected_wt}, got {wt_raw}"
+                )
+            elif not role_cwd or Path(role_cwd).resolve() != expected_wt:
+                errors.append(
+                    f"worktree mismatch for role {role}: team.json cwd={role_cwd!r}, expected={expected_wt}"
                 )
             else:
-                worktrees.append(wt.resolve())
+                worktrees.append(expected_wt)
+
         if not raw_target:
             errors.append(f"missing target entry for role {role}")
         else:
-            target = Path(raw_target)
-            if not target.is_dir():
-                errors.append(f"missing target directory for role {role}: {target}")
-            elif not is_within(target, target_root):
-                errors.append(f"target dir for role {role} escapes batch targets dir: {target}")
+            target_raw = Path(raw_target)
+            if target_raw.is_symlink():
+                errors.append(f"refusing symlink target directory for role {role}: {target_raw}")
+            elif not target_raw.is_dir():
+                errors.append(f"missing target directory for role {role}: {target_raw}")
+            elif target_raw.resolve() != expected_target:
+                errors.append(
+                    f"target path for role {role} must equal {expected_target}, got {target_raw}"
+                )
             else:
-                targets.append(target.resolve())
+                targets.append(expected_target)
     return worktrees, targets
 
 
@@ -146,19 +164,39 @@ def preflight_clean(worktrees: list[Path], targets: list[Path], errors: list[str
             errors.append(f"non-empty target directory ({target}): {', '.join(leftovers[:10])}")
 
 
-def preflight_hooks(hook_records: list[dict], errors: list[str]) -> None:
+def verify_hook_record_target(rec: dict, approved_worktrees: set[Path]) -> tuple[Path | None, str | None]:
+    raw_wt = rec.get("worktree")
+    raw_hook = rec.get("hooks_path")
+    if not raw_wt or not raw_hook:
+        return None, f"incomplete hook record missing worktree or hooks_path: {rec!r}"
+    wt = Path(raw_wt).resolve()
+    if wt not in approved_worktrees:
+        return None, f"hook record worktree is not an approved batch worktree: {raw_wt}"
+    hooks_path = Path(raw_hook)
+    if hooks_path.is_symlink() or hooks_path.parent.is_symlink():
+        return None, f"refusing symlink hook path: {hooks_path}"
+    expected_hook = wt / ".agents" / "hooks.json"
+    if hooks_path.parent.resolve() != expected_hook.parent.resolve() or hooks_path.name != "hooks.json":
+        return None, f"hook path does not match approved worktree hook file ({expected_hook}): {hooks_path}"
+    return hooks_path, None
+
+
+def preflight_hooks(
+    hook_records: list[dict],
+    approved_worktrees: set[Path],
+    errors: list[str],
+) -> None:
     for rec in hook_records:
-        action = rec.get("action")
-        if action == "unchanged":
+        hooks_path, err = verify_hook_record_target(rec, approved_worktrees)
+        if err is not None:
+            errors.append(err)
             continue
-        hooks_path = Path(rec["hooks_path"])
-        wt = Path(rec["worktree"]).resolve()
-        if hooks_path.is_symlink() or hooks_path.parent.is_symlink():
-            errors.append(f"refusing symlink hook path: {hooks_path}")
+        assert hooks_path is not None
+        if rec.get("action") == "unchanged":
             continue
         if not hooks_path.exists():
             continue
-        if not hooks_path.is_file() or not is_within(hooks_path, wt):
+        if not hooks_path.is_file():
             errors.append(f"invalid hook file location: {hooks_path}")
             continue
         expected = rec.get("written_content")
@@ -246,15 +284,16 @@ def verify_codex_stores_ended(
     return checked
 
 
-def rollback_hooks(hook_records: list[dict]) -> list[str]:
+def rollback_hooks(hook_records: list[dict], approved_worktrees: set[Path]) -> list[str]:
     reverted: list[str] = []
     for rec in hook_records:
+        hooks_path, err = verify_hook_record_target(rec, approved_worktrees)
+        if err is not None:
+            raise RuntimeError(f"hook rollback refused: {err}")
+        assert hooks_path is not None
         action = rec.get("action")
         if action == "unchanged":
             continue
-        hooks_path = Path(rec["hooks_path"])
-        if hooks_path.is_symlink() or hooks_path.parent.is_symlink():
-            raise RuntimeError(f"refusing symlink hook path during rollback: {hooks_path}")
         if hooks_path.is_file():
             expected = rec.get("written_content")
             if expected is None or hooks_path.read_text(encoding="utf-8") != expected:
@@ -316,10 +355,12 @@ def main(argv: list[str] | None = None) -> int:
     team = load_required_json(team_dir / "team.json", "team.json", errors)
     worktrees: list[Path] = []
     targets: list[Path] = []
+    approved_worktrees: set[Path] = set()
     if meta is not None and team is not None:
         worktrees, targets = verify_ownership(team_dir, batch_dir, meta, team, errors)
+        approved_worktrees = set(worktrees)
         preflight_clean(worktrees, targets, errors)
-        preflight_hooks(meta.get("hook_records") or [], errors)
+        preflight_hooks(meta.get("hook_records") or [], approved_worktrees, errors)
     if errors:
         print(
             json.dumps(
@@ -355,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     codex_checks = verify_codex_stores_ended(team_dir, team, crewmoor, checker, args.codex_store)
 
     # 4. Roll back only batch-created temporary `.agents/hooks.json` additions.
-    reverted_hooks = rollback_hooks(meta.get("hook_records") or [])
+    reverted_hooks = rollback_hooks(meta.get("hook_records") or [], approved_worktrees)
 
     # 5. Remove worktrees via git worktree remove.
     removed_worktrees: list[str] = []

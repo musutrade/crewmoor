@@ -186,6 +186,8 @@ def fetch_issue(
             raise RuntimeError(
                 f"issue snapshot number ({data['number']}) does not match requested --issue {issue_num}"
             )
+    else:
+        data["number"] = issue_num
     return data
 
 
