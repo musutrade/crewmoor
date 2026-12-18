@@ -94,7 +94,7 @@ fn call_within(config: &Config, args: &[String], limit: Duration) -> Result<Valu
         return super::core::call(config, args, limit);
     }
     let mut cmd = crate::native::endpoint_command(&config.runtime_binary, &config.socket);
-    let output = crate::transport::output(cmd.args(args), limit)?;
+    let output = crate::transport::output_piped(cmd.args(args), limit)?;
     if !output.status.success() {
         let value = serde_json::from_slice(&output.stderr).unwrap_or(Value::Null);
         return Err(NativeFailure::decode(&value).into());

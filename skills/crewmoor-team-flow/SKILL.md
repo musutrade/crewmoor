@@ -62,14 +62,20 @@ Agent 实际收到、guard 调用及配置生效；不能确认的事实报 unkn
 - `reply_to`：回复所针对的原消息 ID；新请求可省略或为 null，不填写角色名。
 - `content`：非空、至多 16384 字节的 UTF-8 文本。
 
-发送者把平铺 JSON 写入本批消息文件，再用任务给定的准确 CLI / binding 路径发送（**每条消息仅执行一次**，在 `--compact` 与默认/`--json` 之间二选一，勿连续执行两条命令导致重复发送）：
+发送者既可以把平铺 JSON 写入本批消息文件，也可以直接通过 `stdin`（`MESSAGE` 参数写 `-`，纯内存读取、不创建消息输入文件或 stdin/TUI 输出捕获临时文件；Antigravity 通道既有注册表票据机制不变）提交，使用任务给定的准确 CLI / binding 路径发送（**每条消息仅执行一次**，在 `--compact` 与默认/`--json` 之间二选一，勿连续执行两条命令导致重复发送）：
 
 ```bash
+# 文件模式（常规角色）
 "$CREWMOOR" message send --compact "$BINDING" "$MESSAGE_FILE"
+
+# stdin 模式（只读审计等不写消息文件的角色，使用管道直传，避免落地临时文件）
+printf '%s\n' '{"id":"audit-feedback-001","from":"audit","to":"dispatcher","reply_to":"original-request-id","content":"审计结论与必要依据"}' |
+  "$CREWMOOR" message send --compact "$BINDING" -
 ```
 
 - 上述 `--compact` 适合人类/Agent，单行输出双方角色、完整消息 ID 与实际传输结果。
-- 需要脚本解析完整 `Receipt` JSON 时，改用不带 `--compact` 的默认形式或显式 `--json`：`"$CREWMOOR" message send --json "$BINDING" "$MESSAGE_FILE"`。
+- 需要脚本解析完整 `Receipt` JSON 时，改用不带 `--compact` 的默认形式或显式 `--json`：`"$CREWMOOR" message send --json "$BINDING" "$MESSAGE_FILE"`（或用 `-` 替代 `"$MESSAGE_FILE"`）。
+- `stdin` 模式与文件模式共用同一 `Message` 校验（`content` 限制为 1..16384 UTF-8 字节，原始 `stdin` JSON 上限 256 KiB）和角色/会话/容器/socket 核对；示例中的角色名、消息 ID、`reply_to` 与 binding 路径必须替换为真实任务值。不写消息文件不等于自动免审批，CLI 执行、读取既有 binding/上下文及访问团队 socket 仍受既有只读/审批约束；传输受理、对方实收与业务完成仍须分别确认，`结果未确认` 绝不自动重发。
 
 不要把接收到的渲染文本或 `{"team":...,"message":...}` 信封作为发送文件。
 四种 Agent（Codex、Claude、OpenCode v2、Antigravity CLI）在 TUI 与 App/core 收到普通业务消息时，

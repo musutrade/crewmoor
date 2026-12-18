@@ -1,8 +1,11 @@
 use super::{Binding, Message, Native};
 use crate::{Result, feedback::model::write_new};
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
 
-const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING MESSAGE | source BINDING TEAM_DIR";
+const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) | source BINDING TEAM_DIR";
+/// Upper bound on raw stdin JSON bytes; accommodates a worst-case `\uXXXX`-escaped
+/// 16,384-byte UTF-8 `content` plus metadata while preventing unbounded memory reads.
+const MAX_STDIN_MESSAGE_BYTES: usize = 256 * 1024;
 
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
@@ -53,8 +56,33 @@ fn bind(config: &str, binding: &str) -> Result<()> {
 }
 fn send(binding: &str, message: &str, compact: bool) -> Result<()> {
     let binding: Binding = serde_json::from_slice(&fs::read(binding)?)?;
-    let message: Message = serde_json::from_slice(&fs::read(message)?)?;
+    let message = read_message(message)?;
     emit_send(&message, super::send(&binding, &message, &Native), compact)
+}
+fn read_message(source: &str) -> Result<Message> {
+    let bytes = read_message_bytes(source)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn read_message_bytes(source: &str) -> Result<Vec<u8>> {
+    if source == "-" {
+        return read_stdin_bytes(std::io::stdin().lock());
+    }
+    Ok(fs::read(source)?)
+}
+fn read_stdin_bytes(reader: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_STDIN_MESSAGE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STDIN_MESSAGE_BYTES {
+        return Err(
+            format!("stdin message input exceeds {MAX_STDIN_MESSAGE_BYTES} byte limit").into(),
+        );
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err("stdin message input is empty".into());
+    }
+    Ok(bytes)
 }
 fn emit_send(message: &Message, result: Result<super::Receipt<'_>>, compact: bool) -> Result<()> {
     if !compact {
@@ -91,4 +119,43 @@ fn print(value: &impl serde::Serialize) -> Result<()> {
     let encoded = serde_json::to_string_pretty(value)?;
     println!("{encoded}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingReader;
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("broken stdin"))
+        }
+    }
+
+    #[test]
+    fn read_stdin_bytes_accepts_valid_and_max_sized_input() {
+        let sample = br#"{"id":"m1","from":"a","to":"b","content":"ok"}"#;
+        let out = read_stdin_bytes(&sample[..]).unwrap();
+        assert_eq!(out, sample);
+
+        let exact_max = vec![b'a'; MAX_STDIN_MESSAGE_BYTES];
+        let out_max = read_stdin_bytes(&exact_max[..]).unwrap();
+        assert_eq!(out_max.len(), MAX_STDIN_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn read_stdin_bytes_rejects_empty_oversized_and_io_error() {
+        let empty = read_stdin_bytes(&b""[..]).unwrap_err().to_string();
+        assert!(empty.contains("empty"), "{empty}");
+
+        let ws = read_stdin_bytes(&b" \n\t "[..]).unwrap_err().to_string();
+        assert!(ws.contains("empty"), "{ws}");
+
+        let over = vec![b'x'; MAX_STDIN_MESSAGE_BYTES + 1];
+        let over_err = read_stdin_bytes(&over[..]).unwrap_err().to_string();
+        assert!(over_err.contains("exceeds"), "{over_err}");
+
+        let io_err = read_stdin_bytes(FailingReader).unwrap_err().to_string();
+        assert!(io_err.contains("broken stdin"), "{io_err}");
+    }
 }

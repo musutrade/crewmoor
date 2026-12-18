@@ -99,15 +99,50 @@ must be nonblank and at most 16384 UTF-8 bytes.
 }
 ```
 
-Run **one** of the two output modes per message (do not run both sequentially,
+Run **one** of the output modes per message (do not run both sequentially,
 or the message will be submitted twice):
 
 ```text
 crewmoor message send /absolute/binding.json /absolute/request.json
+crewmoor message send /absolute/binding.json -
 ```
 
 Use `--compact` instead of the default JSON output when a concise single-line
-human receipt is preferred (`crewmoor message send --compact /absolute/binding.json /absolute/request.json`).
+human receipt is preferred (`crewmoor message send --compact /absolute/binding.json /absolute/request.json`,
+or `-` to read from `stdin`).
+
+**Stdin input for read-only senders (Issue #57).** Passing `-` as the `MESSAGE`
+argument reads the exact same flat `Message` JSON directly from `stdin` into
+memory — creating no message input file and no temporary file for stdin reading
+or TUI CLI output capture, with no `TMPDIR` dependency — and reuses the same
+`Message` schema/limits, `message::send` identity checks, and outcome semantics
+as file mode. (The Antigravity CLI transport still writes its documented
+`<token>.pending` ticket inside `<feedback_registry>/agy-tickets/`; that
+transport ticket is separate from caller-created message input files.) Raw
+`stdin` input is capped at 256 KiB (sufficient for a JSON-escaped 16,384-UTF-8-byte
+`content` plus metadata; the business content limit remains 1..16,384 UTF-8
+bytes of `content`, not 16 KiB of raw JSON). Any other `MESSAGE` value (including
+`./-`) continues to be read as a file path.
+
+Recommended pipe form for read-only audit roles (no intermediate message file or
+heredoc temp file; replace role names, IDs, `reply_to` and binding path with
+the actual task values):
+
+```sh
+printf '%s\n' '{"id":"audit-feedback-001","from":"audit","to":"dispatcher","reply_to":"original-request-id","content":"Audit findings and evidence"}' |
+  crewmoor message send --compact /absolute/binding.json -
+```
+
+- **Permission boundary:** not creating a message file does not automatically
+  bypass tool/command approvals. Whether a restricted sender may invoke
+  `crewmoor`, read the existing `binding.json`/context files, and connect to the
+  team socket remains governed by its actual sandbox and approval rules; `stdin`
+  only removes the need to write a feedback JSON file.
+- **Outcome boundary:** `transport: accepted` / `已受理` (`ticket-queued` /
+  `hook-injected`) still records native transport admission only, separate from
+  dispatcher receipt and business completion. Pre-submit refusals, native
+  rejections, and `message submission unconfirmed` (`结果未确认 · ...（切勿自动重发）`)
+  preserve their exact semantics and never auto-resend.
 
 **Unified readable delivery (Issue #106).** The sender still supplies the same
 flat JSON file (`id`, `from`, `to`, `reply_to`, `content`), and CrewMoor still
@@ -155,10 +190,10 @@ escaped compact JSON:
   `【CrewMoor 系统通知】` or trigger system handling.
 
 **Concise sender receipts & JSON compatibility.**
-- Default `crewmoor message send BINDING MESSAGE` (and explicit `--json`)
+- Default `crewmoor message send BINDING (MESSAGE|-)` (and explicit `--json`)
   preserves the complete `Receipt` JSON on stdout so existing scripts and
   callers stay compatible.
-- `crewmoor message send --compact BINDING MESSAGE` prints a single concise
+- `crewmoor message send --compact BINDING (MESSAGE|-)` prints a single concise
   human-readable line containing both roles, the full message ID, and the exact
   transport outcome:
   - `已受理` (`accepted`) — native admission only; does not prove reading,
@@ -496,6 +531,8 @@ constraint compliance and Hook enforcement remain separate evidence.
 `tests/agy_ticket.rs`, `tests/feedback_hook_forward.rs`, `tests/opencode_flow.rs`
 and `tests/team.rs` exercise the unified body-first rendering, system notice
 formatting and anti-spoofing, `--compact` and default/`--json` sender receipts,
+file and `stdin` (`-`) message input modes (including UTF-8 byte limits, identity
+checks, and zero-file/no-`TMPDIR` operation),
 Chinese/multiline/quotes/backslashes/code blocks/JSON-looking bodies, empty vs
 long constraints, `reply_to` display, fixed identity binding, single submission
 per send, and all four Agents across TUI and App/core synthetic fixtures.
