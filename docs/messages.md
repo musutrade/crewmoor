@@ -250,23 +250,28 @@ binding's exact `team`, `dispatcher_instance`, and `worker_instance`, and keeps
   - `channel_accepted` — native channel accepted (`accepted`, `ticket-queued`,
     or `hook-injected`; never implies reading, execution, or completion).
   - `rejected_before_submit` — proven pre-submit refusal (including `NotStarted`,
-    pre-spawn `SpawnError`, pre-write `agent_blocked`, and Core pre-write
-    refusals; distinct from missing records and never merged into a vague "not
-    delivered").
+    pre-spawn `SpawnError`, pre-write `agent_blocked`/`blocked`, Core
+    `status_mismatch` and Core pre-write connect/zero-byte I/O failures;
+    distinct from missing records and never merged into a vague "not delivered").
   - `unconfirmed` — any post-submit failure whose outcome is unknown (timeout,
-    disconnect, post-submit identity change, Antigravity post-submit recheck
-    withdrawal or Hook refusal after trigger submission; never auto-resend).
+    disconnect, post-submit identity change, Core `unavailable` or other
+    non-pre-write RPC errors, Antigravity post-submit recheck withdrawal or
+    Hook `.refused` after trigger submission including ambiguous trigger replies;
+    never auto-resend).
   - `no_record` — no receipt log or no matching record for this ID (e.g.
     pre-#74 history or unrecorded read-only send; never inferred as success or
     failure).
-  - `multiple_directions` — same ID reused across multiple distinct bound or
-    unbound directions; each direction's delivery and reply facts are listed
+  - `multiple_directions` — same ID reused across multiple distinct bound
+    directions (or multiple unbound directions with no bound pair); when a
+    single bound-pair direction coexists with unbound-role attempts, that unique
+    bound direction sets the top-level summary while all directions are listed
     separately in `directions` without splicing direction and outcome.
   - Historical unconfirmed attempts on the same direction are always retained
     in `delivery.receipts` and surfaced via `delivery.had_unconfirmed: true`
     (and an explicit line in `--compact`) even after a later manual retry.
 - **Correlated reply fact (`reply.status`):** `found`, `not_found`, or
-  `ambiguous` (when multiple bound directions share the same ID). Only
+  `ambiguous` (only when `multiple_directions` applies and at least one
+  correlated reply exists; otherwise `not_found`). Only
   `channel_accepted` replies under the **same binding** whose `reply_to` equals
   the queried `MESSAGE_ID` and whose direction is strictly opposite
   (`from == orig.to`, `to == orig.from`) match; unrelated messages, wrong

@@ -2,7 +2,7 @@
 use super::{Fixture, agent, dir_entries, request, run_send_cli_stdin, write_binding_json};
 use crewmoor::{
     feedback,
-    message::{self, Message},
+    message::{self, Message, Transport},
 };
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
@@ -738,6 +738,7 @@ fn tui_prompt_spawn_error_records_rejected_before_submit_through_full_send_wrapp
 
 struct AgyPostSubmitTransport {
     refuse_ticket: bool,
+    ambiguous_reply: bool,
     prompt_seen: std::sync::atomic::AtomicBool,
     registry: std::path::PathBuf,
 }
@@ -747,6 +748,18 @@ impl AgyPostSubmitTransport {
             && !self.refuse_ticket
             && args.get(1).map(String::as_str) == Some("get")
     }
+    fn handle_prompt(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+        self.prompt_seen
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.refuse_ticket {
+            mark_pending_tickets_refused(&self.registry);
+        }
+        let mut reply = message::Native.call(config, args)?;
+        if self.ambiguous_reply {
+            reply["agent"]["terminal_id"] = json!("term_changed");
+        }
+        Ok(reply)
+    }
 }
 impl message::Transport for AgyPostSubmitTransport {
     fn claim_window(&self) -> std::time::Duration {
@@ -754,12 +767,7 @@ impl message::Transport for AgyPostSubmitTransport {
     }
     fn call(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
         if args.get(1).map(String::as_str) == Some("prompt") {
-            self.prompt_seen
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            if self.refuse_ticket {
-                mark_pending_tickets_refused(&self.registry);
-            }
-            return message::Native.call(config, args);
+            return self.handle_prompt(config, args);
         }
         if self.is_post_submit_get(args) {
             return Err("simulated post-submit receiver identity failure".into());
@@ -802,6 +810,7 @@ fn antigravity_post_submit_withdrawal_and_hook_refusal_record_unconfirmed() {
     let (fixture, binding, binding_path) = agy_fixture();
     let withdraw_transport = AgyPostSubmitTransport {
         refuse_ticket: false,
+        ambiguous_reply: false,
         prompt_seen: std::sync::atomic::AtomicBool::new(false),
         registry: fixture.dir.path().to_path_buf(),
     };
@@ -826,6 +835,7 @@ fn antigravity_post_submit_withdrawal_and_hook_refusal_record_unconfirmed() {
 
     let refuse_transport = AgyPostSubmitTransport {
         refuse_ticket: true,
+        ambiguous_reply: false,
         prompt_seen: std::sync::atomic::AtomicBool::new(false),
         registry: fixture.dir.path().to_path_buf(),
     };
@@ -847,4 +857,192 @@ fn antigravity_post_submit_withdrawal_and_hook_refusal_record_unconfirmed() {
     let rep_r = message::query(&binding_path, &binding, "agy-refused-74").unwrap();
     assert_eq!(rep_r.delivery.status, "unconfirmed");
     assert_eq!(rep_r.delivery.failure_kind.as_deref(), Some("hook_refused"));
+
+    // Ambiguous trigger reply (changed agent identity) while Hook wrote .refused also records unconfirmed.
+    let ambig_transport = AgyPostSubmitTransport {
+        refuse_ticket: true,
+        ambiguous_reply: true,
+        prompt_seen: std::sync::atomic::AtomicBool::new(false),
+        registry: fixture.dir.path().to_path_buf(),
+    };
+    let msg_ambig = Message {
+        id: "agy-ambig-refused-74".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "ambiguous trigger while hook refuses".into(),
+    };
+    let err_a = message::send_with_receipts(&binding_path, &binding, &msg_ambig, &ambig_transport)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_a.contains("different instance or conversation"),
+        "{err_a}"
+    );
+    let rep_a = message::query(&binding_path, &binding, "agy-ambig-refused-74").unwrap();
+    assert_eq!(rep_a.delivery.status, "unconfirmed");
+    assert_eq!(rep_a.delivery.failure_kind.as_deref(), Some("hook_refused"));
+}
+
+enum CoreSendFailure {
+    Unavailable,
+    Blocked,
+    StatusMismatch,
+    NotStarted,
+    ConnectIo,
+}
+
+struct CoreMockTransport {
+    cwd: std::path::PathBuf,
+    disp_pid: u32,
+    work_pid: u32,
+    failure: CoreSendFailure,
+}
+impl CoreMockTransport {
+    fn terminal_info(&self, handle: &str) -> Value {
+        let pid = if handle == "t1" {
+            self.disp_pid
+        } else {
+            self.work_pid
+        };
+        json!({
+            "address": handle,
+            "created_ms": 100u64,
+            "pid": pid,
+            "cwd": self.cwd,
+            "argv": [super::agents::EXECUTABLE]
+        })
+    }
+    fn send_error(&self) -> crewmoor::Result<Value> {
+        match self.failure {
+            CoreSendFailure::Unavailable => Err(crewmoor::failure::NativeFailure {
+                code: "unavailable".into(),
+                message: "save timed out; operation may have completed".into(),
+            }
+            .into()),
+            CoreSendFailure::Blocked => Err(crewmoor::failure::NativeFailure {
+                code: "blocked".into(),
+                message: "waiting for approval".into(),
+            }
+            .into()),
+            CoreSendFailure::StatusMismatch => Err(crewmoor::failure::NativeFailure {
+                code: "status_mismatch".into(),
+                message: "terminal status mismatch".into(),
+            }
+            .into()),
+            CoreSendFailure::NotStarted => Err(message::NotStarted.into()),
+            CoreSendFailure::ConnectIo => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connect failed before write",
+            )
+            .into()),
+        }
+    }
+}
+impl message::Transport for CoreMockTransport {
+    fn remaining(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(30)
+    }
+    fn call(&self, _config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+        match args.first().map(String::as_str) {
+            Some("server") => Ok(json!({"core": {"id": "core-74"}, "version": "0.1.23"})),
+            Some("get") => Ok(self.terminal_info(&args[1])),
+            Some("send") => self.send_error(),
+            _ => Err("unexpected mock core call".into()),
+        }
+    }
+}
+
+fn core_binding_for_receipt_test(
+    fixture: &mut Fixture,
+) -> (message::Binding, std::path::PathBuf, u32, u32) {
+    let procs = fixture.agents.processes();
+    let disp_pid = procs["w1:p1"][0]["pid"].as_u64().unwrap() as u32;
+    let work_pid = procs["w1:p2"][0]["pid"].as_u64().unwrap() as u32;
+    fixture.config.runtime = crewmoor::config::Runtime::Core;
+    fixture.config.core_id = Some("core-74".into());
+    fixture.config.core_version = Some("0.1.23".into());
+    fixture.config.dispatcher.handle = "t1".into();
+    fixture.config.worker.handle = "t2".into();
+    super::running_team::configure(&mut fixture.config, "message-test", "dispatcher", "worker");
+    let init_transport = CoreMockTransport {
+        cwd: fixture.dir.path().to_path_buf(),
+        disp_pid,
+        work_pid,
+        failure: CoreSendFailure::Unavailable,
+    };
+    let config = serde_json::from_value(serde_json::to_value(&fixture.config).unwrap()).unwrap();
+    let binding = message::Binding::bind(config, &init_transport).unwrap();
+    let binding_path = fixture.dir.path().join("binding-core-74.json");
+    fs::write(&binding_path, serde_json::to_vec(&binding).unwrap()).unwrap();
+    (binding, binding_path, disp_pid, work_pid)
+}
+
+#[test]
+fn core_native_unavailable_records_unconfirmed_while_pre_write_refusals_record_rejected() {
+    let mut fixture = Fixture::new();
+    let (binding, binding_path, disp_pid, work_pid) = core_binding_for_receipt_test(&mut fixture);
+    let cases = [
+        (
+            "core-unavail-74",
+            CoreSendFailure::Unavailable,
+            "save timed out",
+            "unconfirmed",
+            "timeout",
+        ),
+        (
+            "core-blocked-74",
+            CoreSendFailure::Blocked,
+            "waiting for approval",
+            "rejected_before_submit",
+            "agent_blocked",
+        ),
+        (
+            "core-mismatch-74",
+            CoreSendFailure::StatusMismatch,
+            "terminal status mismatch",
+            "rejected_before_submit",
+            "core_rejected",
+        ),
+        (
+            "core-not-started-74",
+            CoreSendFailure::NotStarted,
+            "not started",
+            "rejected_before_submit",
+            "not_started",
+        ),
+        (
+            "core-connect-io-74",
+            CoreSendFailure::ConnectIo,
+            "connect failed before write",
+            "rejected_before_submit",
+            "core_not_submitted",
+        ),
+    ];
+    for (id, failure, expect_err, expect_status, expect_kind) in cases {
+        let transport = CoreMockTransport {
+            cwd: fixture.dir.path().to_path_buf(),
+            disp_pid,
+            work_pid,
+            failure,
+        };
+        let msg = Message {
+            id: id.into(),
+            from: "dispatcher".into(),
+            to: "worker".into(),
+            reply_to: None,
+            content: "core phase classification test".into(),
+        };
+        let err = message::send_with_receipts(&binding_path, &binding, &msg, &transport)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expect_err), "{id}: {err}");
+        let report = message::query(&binding_path, &binding, id).unwrap();
+        assert_eq!(report.delivery.status, expect_status, "{id}");
+        assert_eq!(
+            report.delivery.failure_kind.as_deref(),
+            Some(expect_kind),
+            "{id}"
+        );
+    }
 }

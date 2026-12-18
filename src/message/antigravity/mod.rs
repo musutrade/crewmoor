@@ -119,6 +119,7 @@ fn submit(
         Err(TriggerFailure::PreWrite(error)) => ticket.withdraw(error),
         Err(TriggerFailure::Ambiguous(error)) => {
             settle_ambiguous(ticket, wake, transport.claim_window(), error)
+                .map_err(super::PostSubmitError::wrap)
         }
     }
 }
