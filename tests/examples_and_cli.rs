@@ -195,6 +195,16 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
         feedback_stdout.contains("repair REGISTRY INSTANCE"),
         "{feedback_stdout}"
     );
+    let message_help = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["message", "--help"])
+        .output()
+        .unwrap();
+    assert!(message_help.status.success());
+    let message_stdout = String::from_utf8_lossy(&message_help.stdout);
+    assert!(
+        message_stdout.contains("send [--compact|--json] BINDING (MESSAGE|-)"),
+        "{message_stdout}"
+    );
     for sub in [
         "team",
         "message",

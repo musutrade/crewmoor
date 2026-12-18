@@ -30,6 +30,49 @@ pub fn output(cmd: &mut Command, limit: Duration) -> Result<Output> {
         stderr: err,
     })
 }
+type PipeReader = std::thread::JoinHandle<std::result::Result<Vec<u8>, String>>;
+
+/// Capture child stdout/stderr via OS pipes with zero temporary files or `TMPDIR` dependency.
+pub(crate) fn output_piped(cmd: &mut Command, limit: Duration) -> Result<Output> {
+    let (mut child, out_reader, err_reader) = spawn_piped(cmd).map_err(SpawnError)?;
+    let status = wait(&mut child, limit)?;
+    let stdout = join_pipe(out_reader)?;
+    let stderr = join_pipe(err_reader)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+fn spawn_piped(cmd: &mut Command) -> Result<(Child, PipeReader, PipeReader)> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("native CLI stdout pipe missing")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("native CLI stderr pipe missing")?;
+    Ok((child, read_pipe(stdout), read_pipe(stderr)))
+}
+fn read_pipe<R: std::io::Read + Send + 'static>(mut reader: R) -> PipeReader {
+    std::thread::spawn(move || {
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        crate::fs_util::read_bounded(&mut reader, LIMIT, "native CLI output")
+            .map_err(|error| error.to_string())
+    })
+}
+fn join_pipe(handle: PipeReader) -> Result<Vec<u8>> {
+    let result = handle
+        .join()
+        .map_err(|_| "native CLI pipe reader panicked")?;
+    result.map_err(Into::into)
+}
 fn spawn_child(cmd: &mut Command) -> Result<(Child, std::fs::File, std::fs::File)> {
     let stdout = tempfile::tempfile()?;
     let stderr = tempfile::tempfile()?;
