@@ -40,10 +40,7 @@ fn main() -> std::process::ExitCode {
 fn result(value: crewmoor::Result<()>) -> std::process::ExitCode {
     match value {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::ExitCode::FAILURE
-        }
+        Err(_) => std::process::ExitCode::FAILURE,
     }
 }
 fn hold() -> std::process::ExitCode {

@@ -3,6 +3,14 @@ use serde_json::{Value, json};
 use std::{fs, io::Read, path::Path};
 
 pub fn dispatch(args: &[String]) -> Option<crewmoor::Result<()>> {
+    let outcome = route(args)?;
+    if let Err(error) = &outcome {
+        eprintln!("{error}");
+    }
+    Some(outcome)
+}
+
+fn route(args: &[String]) -> Option<crewmoor::Result<()>> {
     let cmd = args.get(1).map(String::as_str)?;
     match cmd {
         "validate" => Some(Ok(())),
