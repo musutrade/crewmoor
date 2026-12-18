@@ -1163,9 +1163,188 @@ fn antigravity_hook_install_coordinates_outer_timeouts_above_forward_budget() {
     }
 }
 
+struct CoreAgyPair {
+    dir: tempfile::TempDir,
+    socket: std::path::PathBuf,
+    worker_instance: String,
+    sends: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    children: Vec<std::process::Child>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CoreAgyPair {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("core.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let children = vec![spawn_hold(dir.path()), spawn_hold(dir.path())];
+        let dispatcher = register_agent(
+            dir.path(),
+            "dispatcher",
+            AgentKind::Antigravity,
+            "dispatcher-session",
+        );
+        let worker = register_agent(
+            dir.path(),
+            "worker",
+            AgentKind::Antigravity,
+            "worker-session",
+        );
+        let mut config = Config {
+            runtime: Runtime::Core,
+            core_id: Some("test-core".into()),
+            core_version: Some("0.1.15".into()),
+            runtime_binary: "/bin/false".into(),
+            socket: socket.clone(),
+            feedback_registry: dir.path().into(),
+            worker_constraint: None,
+            team_config: None,
+            dispatcher: Peer {
+                instance: dispatcher,
+                handle: "t0".into(),
+                agent_executable: Some(env!("CARGO_BIN_EXE_transport-fixture").into()),
+                launch: None,
+            },
+            worker: Peer {
+                instance: worker.clone(),
+                handle: "t1".into(),
+                agent_executable: Some(env!("CARGO_BIN_EXE_transport-fixture").into()),
+                launch: None,
+            },
+        };
+        running_team::configure(&mut config, "hook-forward-test", "dispatcher", "worker");
+        let state = json!({
+            "t0": core_terminal(dir.path(), "t0", children[0].id(), "idle"),
+            "t1": core_terminal(dir.path(), "t1", children[1].id(), "working"),
+        });
+        let sends = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sends_thread = std::sync::Arc::clone(&sends);
+        let thread = std::thread::spawn(move || serve_core_agy(listener, &state, &sends_thread));
+        let binding = Binding::bind(config, &Native).unwrap();
+        let binding_path = dir.path().join("test-binding.json");
+        fs::write(&binding_path, serde_json::to_vec_pretty(&binding).unwrap()).unwrap();
+        feedback::write_binding_ref(dir.path(), &worker, &binding_path).unwrap();
+        Self {
+            dir,
+            socket,
+            worker_instance: worker,
+            sends,
+            children,
+            thread: Some(thread),
+        }
+    }
+
+    fn sends(&self) -> Vec<String> {
+        self.sends.lock().unwrap().clone()
+    }
+}
+
+impl Drop for CoreAgyPair {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let mut stream = std::os::unix::net::UnixStream::connect(&self.socket).unwrap();
+        stream
+            .write_all(b"{\"method\":\"fixture.stop\"}\n")
+            .unwrap();
+        self.thread.take().unwrap().join().unwrap();
+        for child in &mut self.children {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
+    }
+}
+
+fn spawn_hold(cwd: &Path) -> std::process::Child {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_transport-fixture"))
+        .arg("hold")
+        .env("CREWMOOR_TRANSPORT_HANDSHAKE", "1")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut marker = [0; 2];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut marker)
+        .unwrap();
+    assert_eq!(&marker, b"R\n");
+    child
+}
+
+fn core_terminal(cwd: &Path, address: &str, pid: u32, status: &str) -> Value {
+    json!({
+        "address": address,
+        "argv": [env!("CARGO_BIN_EXE_transport-fixture"), "hold"],
+        "cwd": cwd,
+        "pid": pid,
+        "created_ms": 1,
+        "labels": {},
+        "state": "live",
+        "screen": "exact",
+        "cols": 80,
+        "rows": 24,
+        "reported": true,
+        "status": {"app": "agy", "state": status}
+    })
+}
+
+fn serve_core_agy(listener: UnixListener, state: &Value, sends: &std::sync::Mutex<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Write};
+    for stream in listener.incoming() {
+        let mut stream = stream.unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut stream).read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        if request["method"] == "fixture.stop" {
+            break;
+        }
+        let response = core_agy_response(&request, state, sends);
+        stream
+            .write_all(format!("{response}\n").as_bytes())
+            .unwrap();
+    }
+}
+
+fn core_agy_response(
+    request: &Value,
+    state: &Value,
+    sends: &std::sync::Mutex<Vec<String>>,
+) -> Value {
+    let result = match request["method"].as_str().unwrap() {
+        "server.status" => json!({
+            "core": {"id": "test-core", "name": "fixture"},
+            "version": "0.1.15",
+            "pid": std::process::id(),
+            "uptime_ms": 0,
+            "holders": [],
+            "live": 2,
+            "finished": 0
+        }),
+        "terminal.get" => state[request["params"]["terminal"].as_str().unwrap()].clone(),
+        "terminal.send" => {
+            sends
+                .lock()
+                .unwrap()
+                .push(request["params"]["text"].as_str().unwrap().to_owned());
+            json!({"turn": 0, "status": null, "started": null})
+        }
+        _ => panic!("unexpected core method"),
+    };
+    json!({"jsonrpc": "2.0", "id": 1, "result": result})
+}
+
 #[test]
 fn antigravity_worker_session_start_halt_to_unclaiming_agy_dispatcher_finishes_cleanly() {
-    let fixture = Fixture::new_antigravity_pair();
+    // Use an in-process core socket so parallel llvm-cov does not starve the 3s budget
+    // across multiple coverage-instrumented fixture CLI spawns before agent prompt finishes.
+    let fixture = CoreAgyPair::new();
     // Normal SessionStart for the bound session stays fast and local.
     let normal = json!({
         "hookEventName": "SessionStart",
@@ -1181,7 +1360,7 @@ fn antigravity_worker_session_start_halt_to_unclaiming_agy_dispatcher_finishes_c
     );
     assert!(ok.status.success());
     assert_eq!(String::from_utf8_lossy(&ok.stdout), "{}\n");
-    assert_eq!(prompt_attempts(&fixture), 0);
+    assert!(fixture.sends().is_empty());
 
     // Switched root SessionStart forwards halt to idle agy dispatcher that never claims:
     // submits one CM ticket, completes inside the outer 10s timeout, revokes the ticket,
@@ -1207,13 +1386,13 @@ fn antigravity_worker_session_start_halt_to_unclaiming_agy_dispatcher_finishes_c
         elapsed < Duration::from_secs(9),
         "SessionStart halt must finish inside 10s outer timeout, took {elapsed:?}"
     );
+    let sends = fixture.sends();
     assert_eq!(
-        prompt_attempts(&fixture),
+        sends.len(),
         1,
         "SessionStart halt must actually submit once to dispatcher"
     );
-    let submitted_ticket = fixture.last_text();
-    let token = submitted_ticket
+    let token = sends[0]
         .strip_prefix("CM-")
         .expect("halt submission to agy dispatcher must be a CM ticket");
     let pending_path = fixture
@@ -1230,7 +1409,7 @@ fn antigravity_worker_session_start_halt_to_unclaiming_agy_dispatcher_finishes_c
         0,
         "no unclaimed pending tickets may remain"
     );
-    let events = fixture.events();
+    let events = instance_events(fixture.dir.path(), &fixture.worker_instance);
     let has_rejected = events.iter().any(|e| e["source"] == feedback::REJECTED);
     assert!(has_rejected, "expected session-rejected record");
     let unconfirmed = events
@@ -1242,7 +1421,9 @@ fn antigravity_worker_session_start_halt_to_unclaiming_agy_dispatcher_finishes_c
 
 #[test]
 fn antigravity_session_start_caps_oversized_forward_budget_below_outer_timeout() {
-    let fixture = Fixture::new_antigravity_pair();
+    // Use an in-process core socket so the 6s bounded claim window and 8s budget cap are
+    // measured without seconds of parallel llvm-cov fixture CLI spawn/profraw contention.
+    let fixture = CoreAgyPair::new();
     let switched = json!({
         "hookEventName": "SessionStart",
         "conversationId": "worker-switched-capped",
@@ -1264,7 +1445,7 @@ fn antigravity_session_start_caps_oversized_forward_budget_below_outer_timeout()
         elapsed < Duration::from_secs(9),
         "oversized CREWMOOR_FORWARD_BUDGET_MS must be capped inside 10s outer timeout, took {elapsed:?}"
     );
-    assert_eq!(prompt_attempts(&fixture), 1);
+    assert_eq!(fixture.sends().len(), 1);
     assert_eq!(count_pending_tickets(fixture.dir.path()), 0);
 }
 
