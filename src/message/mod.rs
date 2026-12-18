@@ -4,6 +4,7 @@ mod cli;
 mod constraint;
 pub(crate) mod core;
 mod format;
+pub mod receipt;
 #[cfg(target_os = "linux")]
 mod size;
 mod transport;
@@ -13,6 +14,10 @@ pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
 pub use format::{format_receipt, format_send_error};
+pub use receipt::{
+    DeliveryFact, DeliveryStatus, QueryReport, ReceiptEntry, ReceiptRecord, ReplyFact,
+    format_query_compact, log_path as receipt_log_path, query, record_outcome,
+};
 pub use transport::{Bounded, Native, NotStarted, Transport};
 /// Prefix of every send error raised after the native prompt call was made.
 pub const SUBMISSION_UNCONFIRMED: &str = "message submission unconfirmed";

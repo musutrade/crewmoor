@@ -2,6 +2,8 @@
 mod agents;
 #[path = "support/message_constraint.rs"]
 mod message_constraint;
+#[path = "support/message_query.rs"]
+mod message_query;
 #[path = "support/running_team.rs"]
 mod running_team;
 use crewmoor::{

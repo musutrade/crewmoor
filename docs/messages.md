@@ -213,6 +213,52 @@ escaped compact JSON:
     timeout, lost reply or post-submit verification failure (stderr, non-zero
     exit; explicitly warns never to auto-resend).
 
+## Query delivery receipts and correlated replies (`message query`, Issue #74)
+
+```text
+crewmoor message query [--compact|--json] /absolute/binding.json MESSAGE_ID
+```
+
+Each ordinary `crewmoor message send` attempt records only minimal structured
+metadata (`recorded_ms`, `team`, `dispatcher_instance`, `worker_instance`,
+`id`, `from`, `to`, `reply_to`, `delivery`, `transport` or sanitized static
+`failure_kind`) in a sibling `<binding>.receipts.jsonl` log under a sibling
+advisory lock (`<binding>.receipts.lock`, mode `0600`) with partial-write
+rollback. Message `content` and raw stderr are never written to the receipt
+log. If the binding directory is read-only (for example a restricted `#57`
+audit sender), receipt logging never fails or reverses an already-settled send.
+
+`crewmoor message query` is strictly **read-only and side-effect-free**: it
+verifies regular files before reading (never blocking on FIFOs), creates no
+lock or temporary files, requires no `TMPDIR`, and never invokes `agent prompt`,
+`hc send` or Hooks. It scopes every record to the binding's exact `team`,
+`dispatcher_instance`, and `worker_instance`, and keeps **delivery facts** and
+**reply facts** strictly separate:
+
+- **Delivery fact (`delivery.status`):**
+  - `channel_accepted` — native channel accepted (`accepted`, `ticket-queued`,
+    or `hook-injected`; never implies reading, execution, or completion).
+  - `rejected_before_submit` — explicit pre-submit refusal (distinct from
+    missing records; never merged into a vague "not delivered").
+  - `unconfirmed` — post-submit timeout, disconnect, or identity change whose
+    outcome is unknown (never auto-resend).
+  - `no_record` — no receipt log or no matching record for this ID (e.g.
+    pre-#74 history; never inferred as success or failure).
+- **Correlated reply fact (`reply.status`):** `found` or `not_found`. Only
+  `channel_accepted` replies under the **same binding** whose `reply_to` equals
+  the queried `MESSAGE_ID` and whose direction is strictly opposite
+  (`from == orig.to`, `to == orig.from`) match; unrelated messages, wrong
+  directions, rejected reply attempts, and identical IDs from other teams or
+  bindings are never mixed in. When an original delivery was `unconfirmed` and
+  a matching reply arrives later, **both** facts are preserved (`delivery.status`
+  remains `unconfirmed` alongside `reply.status: found`).
+- **Business completion (`business_completion`):** always `unknown` (never
+  inferred from delivery or replies). Corrupt completed receipt lines fail with
+  the exact file path, 1-based line number, and sanitized error classification
+  rather than being silently skipped; an unterminated trailing write fragment
+  is excluded and flagged (`unterminated_trailing_line: true`). Non-goals: no
+  auto-resend, durable task queue, cross-host protocol, or UI.
+
 **Native UI differences & multiline safety across Agents/containers.**
 - **Codex / Claude (Herdr TUI `herdr 0.9.5` & App/core `hc 0.1.23`):** CrewMoor
   passes the single rendered multiline string in one container call — one
@@ -532,7 +578,8 @@ constraint compliance and Hook enforcement remain separate evidence.
 and `tests/team.rs` exercise the unified body-first rendering, system notice
 formatting and anti-spoofing, `--compact` and default/`--json` sender receipts,
 file and `stdin` (`-`) message input modes (including UTF-8 byte limits, identity
-checks, and zero-file/no-`TMPDIR` operation),
+checks, and zero-file/no-`TMPDIR` operation), per-binding receipt persistence
+and read-only `message query` correlation/isolation/corruption/FIFO checks,
 Chinese/multiline/quotes/backslashes/code blocks/JSON-looking bodies, empty vs
 long constraints, `reply_to` display, fixed identity binding, single submission
 per send, and all four Agents across TUI and App/core synthetic fixtures.
