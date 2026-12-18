@@ -28,7 +28,8 @@ fn write_new_atomic_opt(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     }
     let linked = fs::hard_link(&staged, path);
     let _ = fs::remove_file(&staged);
-    Ok(linked?)
+    linked?;
+    sync_dir_if(parent, sync)
 }
 
 /// Atomically replace `directory/file` via a unique sibling file with `0o600` permissions.
@@ -49,8 +50,16 @@ pub(crate) fn replace_atomic_mode(
         .and_then(|()| Ok(fs::rename(&staged, directory.join(file))?));
     if result.is_err() {
         let _ = fs::remove_file(&staged);
+        return result;
     }
-    result
+    sync_dir_if(directory, sync)
+}
+
+fn sync_dir_if(dir: &Path, sync: bool) -> Result<()> {
+    if sync {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn write_staged(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<()> {

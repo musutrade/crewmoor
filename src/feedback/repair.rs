@@ -1,6 +1,9 @@
 //! Explicit quarantine and repair for corrupt feedback journals (Issue #61).
 use super::{
-    journal::{Event, journal_path, now, strip_line_ending},
+    journal::{
+        Event, REJECTED_MARKER, is_hook_rejection, journal_path, now, strip_line_ending,
+        validate_event_shape,
+    },
     model,
 };
 use crate::Result;
@@ -17,12 +20,24 @@ struct LineSlice<'a> {
     terminated: bool,
 }
 
+type ParsedEvent<'a> = (&'a [u8], Event);
+
+struct LineSplit<'a> {
+    recovered: Vec<ParsedEvent<'a>>,
+    unrecovered: Option<&'a [u8]>,
+}
+
 enum Fragment {
     SplicedPrefix {
         line: usize,
         raw: Vec<u8>,
         recovered_bytes: usize,
-        recovered_event: String,
+        recovered_events: Vec<String>,
+    },
+    SplicedBoundary {
+        line: usize,
+        recovered_bytes: usize,
+        recovered_events: Vec<String>,
     },
     CorruptLine {
         line: usize,
@@ -34,22 +49,66 @@ enum Fragment {
     },
 }
 
+impl Fragment {
+    fn unrecovered_rejection_line(&self) -> Option<usize> {
+        let (line, raw) = match self {
+            Self::SplicedPrefix { line, raw, .. }
+            | Self::CorruptLine { line, raw }
+            | Self::UnterminatedTail { line, raw } => (*line, raw.as_slice()),
+            Self::SplicedBoundary { .. } => return None,
+        };
+        contains_bytes(raw, b"session-reject").then_some(line)
+    }
+}
+
 #[derive(Default)]
 struct RepairPlan {
     repaired: Vec<u8>,
     unchanged: usize,
     recovered: usize,
+    has_hook_rejection: bool,
     fragments: Vec<Fragment>,
+}
+
+impl RepairPlan {
+    fn keep_intact(&mut self, raw: &[u8], event: &Event) {
+        self.repaired.extend_from_slice(raw);
+        self.unchanged += 1;
+        self.has_hook_rejection |= is_hook_rejection(event);
+    }
+
+    fn record_recovered(&mut self, recovered: Vec<ParsedEvent<'_>>) -> (usize, Vec<String>) {
+        let mut bytes = 0usize;
+        let mut names = Vec::with_capacity(recovered.len());
+        for (slice, event) in recovered {
+            self.repaired.extend_from_slice(slice);
+            self.repaired.push(b'\n');
+            self.recovered += 1;
+            self.has_hook_rejection |= is_hook_rejection(&event);
+            bytes += slice.len();
+            names.push(event.event);
+        }
+        (bytes, names)
+    }
 }
 
 /// Explicitly inspect, quarantine corrupt fragments/tails, recover verbatim spliced complete
 /// events, and atomically replace + fsync `events.jsonl` under `operation.lock`.
+/// Clean or missing journals return `repaired: false` with zero writes and no lock creation.
 /// Never modifies `context.json`, `native-session.json`, `session-rejected.flag`, or bindings.
 pub fn repair(registry: &Path, instance: &str) -> Result<Value> {
     let _context = model::load(registry, instance)?;
     let root = model::instance_dir(registry, instance)?;
-    let _lock = crate::record::Lock::acquire(&root, Duration::from_millis(100))?;
-    repair_locked(&root)
+    repair_if_needed(&root)
+}
+
+fn repair_if_needed(root: &Path) -> Result<Value> {
+    let journal = journal_path(root);
+    if let Some(clean) = check_clean_readonly(&journal)? {
+        return Ok(clean);
+    }
+    let _lock = crate::record::Lock::acquire(root, Duration::from_millis(100))?;
+    repair_locked(root)
 }
 
 /// Quarantine raw bytes of an unterminated trailing fragment before the next normal append.
@@ -66,17 +125,38 @@ pub(super) fn quarantine_partial_tail(root: &Path, tail: &[u8]) -> Result<PathBu
     Ok(path)
 }
 
+fn check_clean_readonly(journal: &Path) -> Result<Option<Value>> {
+    let Some(raw) = read_regular_optional(journal)? else {
+        return Ok(Some(clean_report(journal, 0, 0)));
+    };
+    let plan = analyze_journal(&raw);
+    Ok(plan
+        .fragments
+        .is_empty()
+        .then(|| clean_report(journal, raw.len(), plan.unchanged)))
+}
+
 fn repair_locked(root: &Path) -> Result<Value> {
     let journal = journal_path(root);
-    let raw = read_optional_bytes(&journal)?;
+    let raw = read_regular_optional(&journal)?.unwrap_or_default();
     let plan = analyze_journal(&raw);
     apply_plan(root, &journal, &raw, plan)
 }
 
-fn read_optional_bytes(path: &Path) -> Result<Vec<u8>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+fn read_regular_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(meta) = symlink_meta_optional(path)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err("feedback journal must be a regular file to repair".into());
+    }
+    Ok(Some(fs::read(path)?))
+}
+
+fn symlink_meta_optional(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -127,50 +207,117 @@ fn classify_line(plan: &mut RepairPlan, line_no: usize, slice: LineSlice<'_>) {
         });
         return;
     }
-    if parse_valid_event(slice.body).is_some() {
-        plan.repaired.extend_from_slice(slice.raw);
-        plan.unchanged += 1;
+    if let Some(event) = parse_valid_event(slice.body) {
+        plan.keep_intact(slice.raw, &event);
         return;
     }
     classify_corrupt_line(plan, line_no, slice.body);
 }
 
 fn classify_corrupt_line(plan: &mut RepairPlan, line_no: usize, body: &[u8]) {
-    if let Some((prefix, tail, event)) = recover_spliced_tail(body) {
-        plan.repaired.extend_from_slice(tail);
-        plan.repaired.push(b'\n');
-        plan.recovered += 1;
-        plan.fragments.push(Fragment::SplicedPrefix {
-            line: line_no,
-            raw: prefix.to_vec(),
-            recovered_bytes: tail.len(),
-            recovered_event: event.event,
-        });
-    } else {
-        plan.fragments.push(Fragment::CorruptLine {
-            line: line_no,
-            raw: body.to_vec(),
-        });
+    let split = split_spliced_line(body);
+    let (recovered_bytes, recovered_events) = plan.record_recovered(split.recovered);
+    plan.fragments.push(fragment_from_split(
+        line_no,
+        split.unrecovered,
+        recovered_bytes,
+        recovered_events,
+    ));
+}
+
+fn fragment_from_split(
+    line: usize,
+    unrecovered: Option<&[u8]>,
+    recovered_bytes: usize,
+    recovered_events: Vec<String>,
+) -> Fragment {
+    match (unrecovered, recovered_events.is_empty()) {
+        (None, _) => Fragment::SplicedBoundary {
+            line,
+            recovered_bytes,
+            recovered_events,
+        },
+        (Some(raw), false) => Fragment::SplicedPrefix {
+            line,
+            raw: raw.to_vec(),
+            recovered_bytes,
+            recovered_events,
+        },
+        (Some(raw), true) => Fragment::CorruptLine {
+            line,
+            raw: raw.to_vec(),
+        },
     }
 }
 
-fn recover_spliced_tail(body: &[u8]) -> Option<(&[u8], &[u8], Event)> {
-    for idx in 1..body.len() {
+fn split_spliced_line(body: &[u8]) -> LineSplit<'_> {
+    let (mut recovered, pos) = take_leading_events(body);
+    if pos == body.len() {
+        return LineSplit {
+            recovered,
+            unrecovered: None,
+        };
+    }
+    if let Some((tail_start, trailing)) = find_trailing_events(body, pos) {
+        recovered.extend(trailing);
+        return LineSplit {
+            recovered,
+            unrecovered: Some(&body[pos..tail_start]),
+        };
+    }
+    LineSplit {
+        recovered,
+        unrecovered: Some(&body[pos..]),
+    }
+}
+
+fn take_leading_events(slice: &[u8]) -> (Vec<ParsedEvent<'_>>, usize) {
+    let mut events = Vec::new();
+    let mut pos = 0usize;
+    while let Some((raw, event)) = next_leading_event(&slice[pos..]) {
+        pos += raw.len();
+        events.push((raw, event));
+    }
+    (events, pos)
+}
+
+fn next_leading_event(slice: &[u8]) -> Option<ParsedEvent<'_>> {
+    if slice.first() != Some(&b'{') {
+        return None;
+    }
+    let mut stream = serde_json::Deserializer::from_slice(slice).into_iter::<Event>();
+    let event = stream.next()?.ok()?;
+    validate_event_shape(&event).ok()?;
+    Some((&slice[..stream.byte_offset()], event))
+}
+
+fn find_trailing_events(body: &[u8], start: usize) -> Option<(usize, Vec<ParsedEvent<'_>>)> {
+    for idx in (start + 1)..body.len() {
         if body[idx] == b'{'
-            && let Some(event) = parse_valid_event(&body[idx..])
+            && let Some(events) = parse_all_consecutive(&body[idx..])
         {
-            return Some((&body[..idx], &body[idx..], event));
+            return Some((idx, events));
         }
     }
     None
 }
 
+fn parse_all_consecutive(slice: &[u8]) -> Option<Vec<ParsedEvent<'_>>> {
+    let (events, consumed) = take_leading_events(slice);
+    (!events.is_empty() && consumed == slice.len()).then_some(events)
+}
+
 fn parse_valid_event(bytes: &[u8]) -> Option<Event> {
-    let event: Event = serde_json::from_slice(bytes).ok()?;
-    let valid_shape = !event.source.is_empty()
-        && !event.event.is_empty()
-        && (event.native.is_object() || event.native.is_null());
-    valid_shape.then_some(event)
+    let text = std::str::from_utf8(bytes).ok()?;
+    let event: Event = serde_json::from_str(text).ok()?;
+    validate_event_shape(&event).ok()?;
+    Some(event)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn apply_plan(root: &Path, journal: &Path, raw: &[u8], plan: RepairPlan) -> Result<Value> {
@@ -195,24 +342,56 @@ fn clean_report(journal: &Path, bytes: usize, unchanged: usize) -> Value {
 }
 
 fn commit_repair(root: &Path, journal: &Path, raw: &[u8], plan: RepairPlan) -> Result<Value> {
-    let report = write_quarantine_bundle(root, journal, raw, &plan)?;
+    let (qdir, backup, entries) = stage_quarantine(root, raw, &plan)?;
+    if let Some(line) = blocked_rejection_line(root, &plan) {
+        return refuse_blocked_repair(journal, &qdir, &backup, raw.len(), &plan, entries, line);
+    }
     crate::fs_util::replace_atomic(root, "events.jsonl", &plan.repaired, true)?;
+    let report = build_repair_report(journal, &qdir, &backup, raw.len(), &plan, entries);
+    write_report_file(&qdir, &report)?;
     Ok(report)
 }
 
-fn write_quarantine_bundle(
-    root: &Path,
+fn blocked_rejection_line(root: &Path, plan: &RepairPlan) -> Option<usize> {
+    if root.join(REJECTED_MARKER).exists() || plan.has_hook_rejection {
+        return None;
+    }
+    plan.fragments
+        .iter()
+        .find_map(Fragment::unrecovered_rejection_line)
+}
+
+fn refuse_blocked_repair(
     journal: &Path,
+    qdir: &Path,
+    backup: &Path,
+    original_bytes: usize,
+    plan: &RepairPlan,
+    entries: Vec<Value>,
+    line: usize,
+) -> Result<Value> {
+    let mut report = build_repair_report(journal, qdir, backup, original_bytes, plan, entries);
+    report["repaired"] = json!(false);
+    report["repaired_bytes"] = json!(original_bytes);
+    report["blocked_reason"] = json!("unrecoverable-session-rejection");
+    write_report_file(qdir, &report)?;
+    Err(format!(
+        "refusing to commit repair: unrecoverable fragment at line {line} may contain session-rejected halt evidence without session-rejected.flag; original journal preserved and evidence saved to {}",
+        qdir.display()
+    )
+    .into())
+}
+
+fn stage_quarantine(
+    root: &Path,
     raw: &[u8],
     plan: &RepairPlan,
-) -> Result<Value> {
+) -> Result<(PathBuf, PathBuf, Vec<Value>)> {
     let qdir = create_quarantine_dir(root)?;
     let backup = qdir.join("original-events.jsonl");
     crate::fs_util::write_new_atomic_synced(&backup, raw)?;
     let entries = write_fragments(&qdir, &plan.fragments)?;
-    let report = build_repair_report(journal, &qdir, &backup, raw.len(), plan, entries);
-    write_report_file(&qdir, &report)?;
-    Ok(report)
+    Ok((qdir, backup, entries))
 }
 
 fn write_report_file(qdir: &Path, report: &Value) -> Result<()> {
@@ -240,38 +419,81 @@ fn write_fragments(qdir: &Path, fragments: &[Fragment]) -> Result<Vec<Value>> {
     Ok(entries)
 }
 
+struct FragmentView<'a> {
+    line: usize,
+    kind: &'static str,
+    raw: Option<&'a [u8]>,
+    recovered_bytes: Option<usize>,
+    recovered_events: Vec<String>,
+}
+
 fn write_fragment(qdir: &Path, fragment: &Fragment) -> Result<Value> {
-    let (line, kind, raw, recovered_bytes, recovered_event) = fragment_fields(fragment);
-    let raw_file = qdir.join(format!("line-{line}.raw"));
-    crate::fs_util::write_new_atomic_synced(&raw_file, raw)?;
+    let view = fragment_view(fragment);
+    let (raw_file, raw_bytes) = write_raw_fragment(qdir, view.line, view.raw)?;
+    let recovered_event = view.recovered_events.first().cloned();
     Ok(json!({
-        "line": line,
-        "kind": kind,
+        "line": view.line,
+        "kind": view.kind,
         "raw_file": raw_file,
-        "raw_bytes": raw.len(),
-        "recovered_bytes": recovered_bytes,
+        "raw_bytes": raw_bytes,
+        "recovered_bytes": view.recovered_bytes,
         "recovered_event": recovered_event,
+        "recovered_events": view.recovered_events,
     }))
 }
 
-fn fragment_fields(
-    fragment: &Fragment,
-) -> (usize, &'static str, &[u8], Option<usize>, Option<&str>) {
+fn write_raw_fragment(
+    qdir: &Path,
+    line: usize,
+    raw: Option<&[u8]>,
+) -> Result<(Option<PathBuf>, usize)> {
+    let Some(bytes) = raw else {
+        return Ok((None, 0));
+    };
+    let path = qdir.join(format!("line-{line}.raw"));
+    crate::fs_util::write_new_atomic_synced(&path, bytes)?;
+    Ok((Some(path), bytes.len()))
+}
+
+fn fragment_view(fragment: &Fragment) -> FragmentView<'_> {
     match fragment {
         Fragment::SplicedPrefix {
             line,
             raw,
             recovered_bytes,
-            recovered_event,
-        } => (
-            *line,
-            "spliced-prefix",
-            raw,
-            Some(*recovered_bytes),
-            Some(recovered_event.as_str()),
-        ),
-        Fragment::CorruptLine { line, raw } => (*line, "corrupt-line", raw, None, None),
-        Fragment::UnterminatedTail { line, raw } => (*line, "unterminated-tail", raw, None, None),
+            recovered_events,
+        } => FragmentView {
+            line: *line,
+            kind: "spliced-prefix",
+            raw: Some(raw.as_slice()),
+            recovered_bytes: Some(*recovered_bytes),
+            recovered_events: recovered_events.clone(),
+        },
+        Fragment::SplicedBoundary {
+            line,
+            recovered_bytes,
+            recovered_events,
+        } => FragmentView {
+            line: *line,
+            kind: "spliced-boundary",
+            raw: None,
+            recovered_bytes: Some(*recovered_bytes),
+            recovered_events: recovered_events.clone(),
+        },
+        Fragment::CorruptLine { line, raw } => FragmentView {
+            line: *line,
+            kind: "corrupt-line",
+            raw: Some(raw.as_slice()),
+            recovered_bytes: None,
+            recovered_events: Vec::new(),
+        },
+        Fragment::UnterminatedTail { line, raw } => FragmentView {
+            line: *line,
+            kind: "unterminated-tail",
+            raw: Some(raw.as_slice()),
+            recovered_bytes: None,
+            recovered_events: Vec::new(),
+        },
     }
 }
 

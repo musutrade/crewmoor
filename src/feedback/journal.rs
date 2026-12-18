@@ -22,7 +22,7 @@ pub struct Event {
 }
 pub const REJECTED: &str = "session-rejected";
 pub const HOOK_REJECTED: &str = "hook-rejected";
-const REJECTED_MARKER: &str = "session-rejected.flag";
+pub(super) const REJECTED_MARKER: &str = "session-rejected.flag";
 /// What one append wrote while holding the journal lock.
 pub enum Appended {
     Recorded(Event),
@@ -61,6 +61,40 @@ pub(crate) fn parse_journal_line<T: DeserializeOwned>(
     let text = utf8_journal_line(path, line_no, raw)?;
     serde_json::from_str(text)
         .map_err(|error| corrupt_line_error(path, line_no, &error.to_string()).into())
+}
+
+pub(crate) fn parse_validated_event(path: &Path, line_no: usize, raw: &[u8]) -> Result<Event> {
+    let event: Event = parse_journal_line(path, line_no, raw)?;
+    validate_event_shape(&event).map_err(|detail| corrupt_line_error(path, line_no, detail))?;
+    Ok(event)
+}
+
+pub(crate) fn validate_event_shape(event: &Event) -> std::result::Result<(), &'static str> {
+    if !has_valid_event_fields(event) {
+        return Err("missing event source/name or invalid native field");
+    }
+    if event.source == REJECTED {
+        validate_rejection_from(&event.native)?;
+    }
+    Ok(())
+}
+
+fn has_valid_event_fields(event: &Event) -> bool {
+    !event.source.is_empty()
+        && !event.event.is_empty()
+        && (event.native.is_object() || event.native.is_null())
+}
+
+fn validate_rejection_from(native: &Value) -> std::result::Result<(), &'static str> {
+    match native.get("from").and_then(Value::as_str) {
+        Some(from) if !from.is_empty() => Ok(()),
+        _ => Err("session-rejected record missing string native.from"),
+    }
+}
+
+pub(crate) fn is_hook_rejection(event: &Event) -> bool {
+    event.source == REJECTED
+        && event.native.get("from").and_then(Value::as_str) == Some("native-hook")
 }
 
 /// Stream completed (`\n`-terminated) lines from `path` without taking any lock.
@@ -169,13 +203,24 @@ fn record_rejection_with(
     expected: &str,
     write_fn: &mut impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
 ) -> Result<Appended> {
-    // Team halts: persist the halt marker before writing so ENOSPC cannot leave dispatch open.
+    // On regular files, persist the halt marker before writing so ENOSPC cannot leave dispatch
+    // open; on streams (e.g. FIFO tests), write first so the concurrent reader opens the stream.
     let notice = rejection(event, expected)?;
+    let stream = is_non_regular_existing(&journal_path(root));
+    if !stream {
+        mark_hook_rejection(root, event);
+    }
+    write_event_with(root, &notice, write_fn)?;
+    if stream {
+        mark_hook_rejection(root, event);
+    }
+    Ok(Appended::Rejected(notice))
+}
+
+fn mark_hook_rejection(root: &Path, event: &Event) {
     if event.source == "native-hook" {
         let _ = ensure_rejected_marker(root);
     }
-    write_event_with(root, &notice, write_fn)?;
-    Ok(Appended::Rejected(notice))
 }
 
 fn ensure_rejected_marker(root: &Path) -> Result<()> {
@@ -303,16 +348,25 @@ fn commit_bytes(
 ) -> Result<()> {
     file.seek(SeekFrom::Start(start_len))?;
     if let Err(error) = write_fn(file, bytes) {
-        rollback_partial_write(file, start_len);
-        return Err(format!("feedback journal append failed: {error}").into());
+        return Err(append_failure(file, start_len, error).into());
     }
     Ok(())
 }
 
-fn rollback_partial_write(file: &mut fs::File, start_len: u64) {
-    if file.metadata().is_ok_and(|meta| meta.len() > start_len) {
-        let _ = file.set_len(start_len);
+fn append_failure(file: &mut fs::File, start_len: u64, write_error: std::io::Error) -> String {
+    match rollback_partial_write(file, start_len) {
+        Ok(()) => format!("feedback journal append failed: {write_error}"),
+        Err(rollback) => format!(
+            "feedback journal append failed ({write_error}); rollback to {start_len} bytes also failed ({rollback})"
+        ),
     }
+}
+
+fn rollback_partial_write(file: &mut fs::File, start_len: u64) -> std::io::Result<()> {
+    if file.metadata()?.len() > start_len {
+        file.set_len(start_len)?;
+    }
+    Ok(())
 }
 
 /// The already associated session when the incoming one differs from it.
@@ -350,17 +404,6 @@ pub fn registered_session(registry: &Path, context: &Context) -> Result<Option<S
 /// Refuse when the Agent's own Hook already reported a different session for this
 /// instance. Read-only: the association is kept and the new session is never adopted.
 /// Takes no lock, so a concurrent Hook append is never refused because of this check.
-#[derive(Deserialize)]
-struct LineCheck {
-    source: String,
-    #[serde(default)]
-    native: NativeFrom,
-}
-#[derive(Default, Deserialize)]
-struct NativeFrom {
-    from: Option<String>,
-}
-
 pub fn require_unchanged(registry: &Path, context: &Context) -> Result<()> {
     let root = model::instance_dir(registry, &context.instance)?;
     if root.join(REJECTED_MARKER).exists() || has_hook_rejection(&journal_path(&root))? {
@@ -372,8 +415,8 @@ pub fn require_unchanged(registry: &Path, context: &Context) -> Result<()> {
 fn has_hook_rejection(path: &Path) -> Result<bool> {
     let mut changed = false;
     scan_completed_lines(path, |line_no, raw| {
-        let entry: LineCheck = parse_journal_line(path, line_no, raw)?;
-        changed |= entry.source == REJECTED && entry.native.from.as_deref() == Some("native-hook");
+        let event = parse_validated_event(path, line_no, raw)?;
+        changed |= is_hook_rejection(&event);
         Ok(())
     })?;
     Ok(changed)
@@ -412,30 +455,13 @@ pub(crate) fn latest_native_event(
     let path = journal_path(&model::instance_dir(registry, instance)?);
     let mut latest = None;
     scan_completed_lines(&path, |line_no, raw| {
-        if let Some(event) = parse_native_for_session(&path, line_no, raw, session)? {
+        let event = parse_validated_event(&path, line_no, raw)?;
+        if matches_native_session(&event, session) {
             latest = Some(event);
         }
         Ok(())
     })?;
     Ok(latest)
-}
-
-fn parse_native_for_session(
-    path: &Path,
-    line_no: usize,
-    raw: &[u8],
-    session: &str,
-) -> Result<Option<Event>> {
-    let text = utf8_journal_line(path, line_no, raw)?;
-    if !is_native_session_candidate(text, session) {
-        return Ok(None);
-    }
-    let event: Event = parse_journal_line(path, line_no, raw)?;
-    Ok(matches_native_session(&event, session).then_some(event))
-}
-
-fn is_native_session_candidate(line: &str, session: &str) -> bool {
-    line.contains("\"native-hook\"") && line.contains(session)
 }
 
 fn matches_native_session(event: &Event, session: &str) -> bool {
@@ -451,25 +477,13 @@ pub(crate) fn latest_idle_stop(
     let path = journal_path(&model::instance_dir(registry, instance)?);
     let mut latest = None;
     scan_completed_lines(&path, |line_no, raw| {
-        if let Some(ms) = parse_idle_stop(&path, line_no, raw, session)? {
-            latest = Some(ms);
+        let event = parse_validated_event(&path, line_no, raw)?;
+        if is_idle_native_stop(&event, session) {
+            latest = Some(event.received_ms);
         }
         Ok(())
     })?;
     Ok(latest)
-}
-
-fn parse_idle_stop(path: &Path, line_no: usize, raw: &[u8], session: &str) -> Result<Option<u64>> {
-    let text = utf8_journal_line(path, line_no, raw)?;
-    if !is_stop_candidate(text, session) {
-        return Ok(None);
-    }
-    let event: Event = parse_journal_line(path, line_no, raw)?;
-    Ok(is_idle_native_stop(&event, session).then_some(event.received_ms))
-}
-
-fn is_stop_candidate(line: &str, session: &str) -> bool {
-    line.contains("\"native-hook\"") && line.contains("\"Stop\"") && line.contains(session)
 }
 
 fn is_idle_native_stop(event: &Event, session: &str) -> bool {
@@ -513,7 +527,7 @@ fn read_events(root: &Path) -> Result<Vec<Event>> {
     let mut count = 0usize;
     let has_tail = scan_completed_lines(&path, |line_no, raw| {
         count = line_no;
-        events.push(parse_journal_line(&path, line_no, raw)?);
+        events.push(parse_validated_event(&path, line_no, raw)?);
         Ok(())
     })?;
     if has_tail {

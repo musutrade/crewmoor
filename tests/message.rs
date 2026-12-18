@@ -771,3 +771,37 @@ fn corrupt_journal_blocks_message_send_before_submission_and_repair_restores_sam
     assert_eq!(receipt.transport, "accepted");
     assert_eq!(fixture.submitted()["args"][3], "w1:p2");
 }
+
+#[test]
+fn corrupt_session_rejected_line_without_flag_blocks_message_send_before_submission() {
+    use std::io::Write;
+    let fixture = Fixture::new();
+    let binding = fixture.binding();
+    let registry = &binding.config.feedback_registry;
+    let disp_inst = &binding.dispatcher.context.instance;
+    let disp_root = registry.join("instances").join(disp_inst);
+    let start = json!({"session_id":"codex-1","cwd":fixture.dir.path(),"hook_event_name":"SessionStart","source":"startup"});
+    feedback::ingest(
+        registry,
+        disp_inst,
+        &AgentKind::Codex,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    assert!(!disp_root.join("session-rejected.flag").exists());
+    let disp_journal = disp_root.join("events.jsonl");
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(&disp_journal)
+        .unwrap();
+    f.write_all(b"{\"source\":\"session-rejected\"}\n").unwrap();
+    drop(f);
+
+    let err = message::send(&binding, &request(), &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&disp_journal.display().to_string()), "{err}");
+    assert!(err.contains("at line 2"), "{err}");
+    assert!(err.contains("session state unknown"), "{err}");
+    fixture.no_submission();
+}

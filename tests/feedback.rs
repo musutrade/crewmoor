@@ -1040,3 +1040,255 @@ fn spliced_session_rejected_and_non_utf8_preserve_halt_and_diagnostics() {
         .to_string();
     assert!(flag_halt.contains("team halted"), "{flag_halt}");
 }
+
+fn dir_entries(path: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn corrupt_session_rejected_variants_block_require_unchanged_and_align_with_repair() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let bad_from = br#"{"received_ms":1,"source":"session-rejected","event":"SessionStart","native_session_id":"x","native":{"from":42},"summary":null}"#;
+    for raw_bad in [
+        br#"{"source":"session-rejected"}"#.as_slice(),
+        bad_from.as_slice(),
+    ] {
+        assert_corrupt_rejection_blocked_without_flag(dir.path(), raw_bad);
+    }
+
+    // With session-rejected.flag already present, repair safely quarantines the corrupt record
+    // while the flag keeps halt enforced.
+    let ctx = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root = instance_root(dir.path(), &ctx.instance);
+    let journal = root.join("events.jsonl");
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.join("session-rejected.flag"), b"1").unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    f.write_all(bad_from).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    assert!(feedback::show(dir.path(), &ctx.instance).is_err());
+    let report = feedback::repair(dir.path(), &ctx.instance).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["quarantined_fragments"][0]["kind"], "corrupt-line");
+    assert!(
+        feedback::require_unchanged(dir.path(), &ctx)
+            .unwrap_err()
+            .to_string()
+            .contains("team halted")
+    );
+
+    // Valid explicit report rejection does not trigger halt and is considered clean by repair.
+    let ctx_rep = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    feedback::ingest(
+        dir.path(),
+        &ctx_rep.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        feedback::report(
+            dir.path(),
+            &ctx_rep.instance,
+            "other-session",
+            "agent",
+            "progress",
+            "wrong session"
+        )
+        .is_err()
+    );
+    feedback::require_unchanged(dir.path(), &ctx_rep).unwrap();
+    assert_eq!(
+        feedback::repair(dir.path(), &ctx_rep.instance).unwrap()["repaired"],
+        false
+    );
+}
+
+fn assert_corrupt_rejection_blocked_without_flag(registry: &std::path::Path, raw_bad: &[u8]) {
+    use std::io::Write;
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let root = instance_root(registry, &ctx.instance);
+    let journal = root.join("events.jsonl");
+    let start = payload(registry, "SessionStart");
+    feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    f.write_all(raw_bad).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let before = std::fs::read(&journal).unwrap();
+    assert!(feedback::show(registry, &ctx.instance).is_err());
+    let check_err = feedback::require_unchanged(registry, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(check_err.contains("at line 2"), "{check_err}");
+    assert!(check_err.contains("session state unknown"), "{check_err}");
+
+    let repair_err = feedback::repair(registry, &ctx.instance)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        repair_err.contains("refusing to commit repair"),
+        "{repair_err}"
+    );
+    assert!(repair_err.contains("line 2"), "{repair_err}");
+    // Original journal stays untouched and forensic report records repaired=false.
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    let qdir = std::fs::read_dir(root.join("quarantine"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(qdir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["repaired"], false);
+    assert_eq!(report["blocked_reason"], "unrecoverable-session-rejection");
+}
+
+#[test]
+fn reverse_spliced_complete_rejection_and_stop_without_flag_preserves_both_and_keeps_halt() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let root = instance_root(dir.path(), &ctx.instance);
+    let journal = root.join("events.jsonl");
+    assert!(!root.join("session-rejected.flag").exists());
+    let clean_prefix = std::fs::read(&journal).unwrap();
+    let rejection_json = serde_json::to_vec(&feedback::Event {
+        received_ms: 1_793_976_500_000,
+        source: feedback::REJECTED.into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-other-2".into(),
+        native: json!({"source":"clear","from":"native-hook","associated_session":"claude-native-1"}),
+        summary: None,
+    })
+    .unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        f.write_all(&rejection_json).unwrap();
+        f.write_all(ISSUE61_COMPLETE_STOP).unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+
+    let check_err = feedback::require_unchanged(dir.path(), &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(check_err.contains("at line 2"), "{check_err}");
+
+    let report = feedback::repair(dir.path(), &ctx.instance).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["unchanged_records"], 1);
+    assert_eq!(report["recovered_records"], 2);
+    assert_eq!(
+        report["quarantined_fragments"][0]["kind"],
+        "spliced-boundary"
+    );
+    assert_eq!(
+        report["quarantined_fragments"][0]["recovered_events"],
+        json!(["SessionStart", "Stop"])
+    );
+
+    let mut expected = clean_prefix;
+    expected.extend_from_slice(&rejection_json);
+    expected.push(b'\n');
+    expected.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    expected.push(b'\n');
+    assert_eq!(std::fs::read(&journal).unwrap(), expected);
+
+    // Halt MUST still be enforced after repair even with zero session-rejected.flag.
+    let halt = feedback::require_unchanged(dir.path(), &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(halt.contains("team halted"), "{halt}");
+    let view = feedback::show(dir.path(), &ctx.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 3);
+    assert!(!view["latest_session_rejection"].is_null());
+}
+
+#[test]
+fn repair_on_clean_or_missing_journal_makes_zero_writes_and_rejects_fifo() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Missing journal: only context.json exists; repair must not create operation.lock or quarantine.
+    let fresh = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let fresh_root = instance_root(dir.path(), &fresh.instance);
+    let before = dir_entries(&fresh_root);
+    assert_eq!(before, vec!["context.json"]);
+    let report = feedback::repair(dir.path(), &fresh.instance).unwrap();
+    assert_eq!(report["repaired"], false);
+    assert_eq!(dir_entries(&fresh_root), before);
+
+    // 2. Clean journal without operation.lock: repair must leave directory entries unchanged.
+    let clean = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let clean_root = instance_root(dir.path(), &clean.instance);
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &clean.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(clean_root.join("operation.lock")).unwrap();
+    let clean_before = dir_entries(&clean_root);
+    let journal_before = std::fs::read(clean_root.join("events.jsonl")).unwrap();
+    let clean_report = feedback::repair(dir.path(), &clean.instance).unwrap();
+    assert_eq!(clean_report["repaired"], false);
+    assert_eq!(clean_report["unchanged_records"], 1);
+    assert_eq!(dir_entries(&clean_root), clean_before);
+    assert_eq!(
+        std::fs::read(clean_root.join("events.jsonl")).unwrap(),
+        journal_before
+    );
+
+    // 3. FIFO at events.jsonl: rejected immediately without blocking.
+    let fifo_ctx = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let fifo_path = instance_root(dir.path(), &fifo_ctx.instance).join("events.jsonl");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let err = feedback::repair(dir.path(), &fifo_ctx.instance)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("regular file"), "{err}");
+}
