@@ -594,6 +594,27 @@ fn assert_disband_rejects_target_alias_and_foreign_hook(
     assert!(foreign_hook.is_file());
     assert!(batch_dir.join("worktrees/dev").is_dir());
     fs::write(&meta_path, &orig_meta).unwrap();
+
+    // 3. Replacing batch_dir/targets with a symlink to external targets (with 4 empty role dirs)
+    // must be rejected before team stop, keeping worktrees and all 4 external dirs intact.
+    let ext_targets = root.join("external-targets");
+    for role in ["dispatcher", "dev", "audit", "release"] {
+        fs::create_dir_all(ext_targets.join(role)).unwrap();
+    }
+    let real_targets = batch_dir.join("targets");
+    let backup_targets = root.join("targets-backup");
+    fs::rename(&real_targets, &backup_targets).unwrap();
+    std::os::unix::fs::symlink(&ext_targets, &real_targets).unwrap();
+    let out3 = env.run_disband(team_dir, batch_dir, &envs);
+    assert!(!out3.status.success());
+    assert!(String::from_utf8_lossy(&out3.stderr).contains("symlink targets root"));
+    assert!(!stop_log.exists());
+    assert!(batch_dir.join("worktrees/dev").is_dir());
+    for role in ["dispatcher", "dev", "audit", "release"] {
+        assert!(ext_targets.join(role).is_dir());
+    }
+    fs::remove_file(&real_targets).unwrap();
+    fs::rename(&backup_targets, &real_targets).unwrap();
 }
 
 fn assert_disband_rejects_dirty(

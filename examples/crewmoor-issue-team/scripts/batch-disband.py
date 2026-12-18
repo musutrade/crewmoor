@@ -105,6 +105,15 @@ def verify_ownership(
             f"worktrees={sorted(meta_wts.keys())}, targets={sorted(meta_targets.keys())}"
         )
 
+    wt_root = batch_dir / "worktrees"
+    target_root = batch_dir / "targets"
+    if wt_root.is_symlink() or not wt_root.is_dir():
+        errors.append(f"refusing missing or symlink worktrees root: {wt_root}")
+        return [], []
+    if target_root.is_symlink() or not target_root.is_dir():
+        errors.append(f"refusing missing or symlink targets root: {target_root}")
+        return [], []
+
     worktrees: list[Path] = []
     targets: list[Path] = []
     for role in EXPECTED_ROLES:
@@ -112,8 +121,8 @@ def verify_ownership(
         raw_wt = meta_wts.get(role)
         raw_target = meta_targets.get(role)
         role_cwd = role_cfg.get("cwd")
-        expected_wt = (batch_dir / "worktrees" / role).resolve()
-        expected_target = (batch_dir / "targets" / role).resolve()
+        expected_wt = wt_root / role
+        expected_target = target_root / role
 
         if not raw_wt:
             errors.append(f"missing worktree entry for role {role}")
@@ -173,10 +182,16 @@ def verify_hook_record_target(rec: dict, approved_worktrees: set[Path]) -> tuple
     if wt not in approved_worktrees:
         return None, f"hook record worktree is not an approved batch worktree: {raw_wt}"
     hooks_path = Path(raw_hook)
-    if hooks_path.is_symlink() or hooks_path.parent.is_symlink():
+    expected_agents = wt / ".agents"
+    expected_hook = expected_agents / "hooks.json"
+    if (
+        expected_agents.is_symlink()
+        or expected_hook.is_symlink()
+        or hooks_path.is_symlink()
+        or hooks_path.parent.is_symlink()
+    ):
         return None, f"refusing symlink hook path: {hooks_path}"
-    expected_hook = wt / ".agents" / "hooks.json"
-    if hooks_path.parent.resolve() != expected_hook.parent.resolve() or hooks_path.name != "hooks.json":
+    if hooks_path.parent.resolve() != expected_agents or hooks_path.name != "hooks.json":
         return None, f"hook path does not match approved worktree hook file ({expected_hook}): {hooks_path}"
     return hooks_path, None
 
