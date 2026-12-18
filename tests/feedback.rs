@@ -699,3 +699,1016 @@ fn registration_agent_version_is_optional_omitted_when_none_and_keeps_legacy_and
     bad.agent_version = Some("bad\nversion".into());
     assert!(feedback::register(dir.path(), bad).is_err());
 }
+
+const ISSUE61_PARTIAL_PREFIX: &[u8] = br#"{"received_ms":1793976171960,"source":"native-hook","event":"UserPromptSubmit","native_session_id":"01a1ae81-dde1-7ca1-8322-adf726df2b80","native":{"turn_id":""#;
+const ISSUE61_COMPLETE_STOP: &[u8] = br#"{"received_ms":1793976363677,"source":"native-hook","event":"Stop","native_session_id":"01a1ae81-dde1-7ca1-8322-adf726df2b80","native":{"stop_hook_active":false,"turn_id":"01a1b14e-d011-7673-8354-249775fed91d"},"summary":null}"#;
+
+fn instance_root(registry: &std::path::Path, instance: &str) -> std::path::PathBuf {
+    registry.join("instances").join(instance)
+}
+
+#[test]
+fn short_write_enospc_rolls_back_partial_bytes_and_surfaces_error() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let context = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let journal = instance_root(dir.path(), &context.instance).join("events.jsonl");
+    let before = std::fs::read(&journal).unwrap();
+
+    let stop_event = feedback::Event {
+        received_ms: 1_793_976_171_960,
+        source: "native-hook".into(),
+        event: "UserPromptSubmit".into(),
+        native_session_id: "claude-native-1".into(),
+        native: json!({"turn_id": "turn-1"}),
+        summary: None,
+    };
+    let err = feedback::record_with_writer(
+        dir.path(),
+        &context,
+        &stop_event,
+        false,
+        &mut |file, bytes| {
+            file.write_all(&bytes[..40])?;
+            Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        },
+    )
+    .err()
+    .expect("short write must fail")
+    .to_string();
+    assert!(err.contains("feedback journal append failed"), "{err}");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+
+    // Subsequent normal Hook append succeeds cleanly on line 2.
+    let stop = payload(dir.path(), "Stop");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap();
+    let view = feedback::show(dir.path(), &context.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn preexisting_unterminated_partial_tail_is_quarantined_before_next_append() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let context = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let root = instance_root(dir.path(), &context.instance);
+    let journal = root.join("events.jsonl");
+    let ctx_before = std::fs::read(root.join("context.json")).unwrap();
+    let sess_before = std::fs::read(root.join("native-session.json")).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(ISSUE61_PARTIAL_PREFIX)
+        .unwrap();
+
+    // Locked `show` surfaces exact file path, line 2, and repair command instead of silently skipping.
+    let show_err = feedback::show(dir.path(), &context.instance)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        show_err.contains(&journal.display().to_string()),
+        "{show_err}"
+    );
+    assert!(show_err.contains("at line 2"), "{show_err}");
+    assert!(show_err.contains("crewmoor feedback repair"), "{show_err}");
+
+    // Next normal Hook append quarantines the 159-byte half-line and writes on a clean new line.
+    let stop = payload(dir.path(), "Stop");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap();
+    let view = feedback::show(dir.path(), &context.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 2);
+    assert_eq!(view["latest_native_event"]["event"], "Stop");
+    let qfiles: Vec<_> = std::fs::read_dir(root.join("quarantine"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(qfiles.len(), 1);
+    assert_eq!(std::fs::read(&qfiles[0]).unwrap(), ISSUE61_PARTIAL_PREFIX);
+    assert_eq!(
+        std::fs::read(root.join("context.json")).unwrap(),
+        ctx_before
+    );
+    assert_eq!(
+        std::fs::read(root.join("native-session.json")).unwrap(),
+        sess_before
+    );
+}
+
+#[test]
+fn spliced_issue61_bad_line_diagnoses_with_path_and_line_and_repairs_with_quarantine() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let context = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    for ev in ["SessionStart", "UserPromptSubmit"] {
+        let input = payload(dir.path(), ev);
+        feedback::ingest(
+            dir.path(),
+            &context.instance,
+            &AgentKind::Claude,
+            &serde_json::to_vec(&input).unwrap(),
+        )
+        .unwrap();
+    }
+    let root = instance_root(dir.path(), &context.instance);
+    let journal = root.join("events.jsonl");
+    let clean_prefix = std::fs::read(&journal).unwrap();
+    let ctx_before = std::fs::read(root.join("context.json")).unwrap();
+    let sess_before = std::fs::read(root.join("native-session.json")).unwrap();
+
+    // Line 3: exact 159-byte partial prefix + 226-byte complete Stop + '\n' (386 bytes total);
+    // line 4: garbage; line 5: unterminated tail.
+    let mut spliced = Vec::new();
+    spliced.extend_from_slice(ISSUE61_PARTIAL_PREFIX);
+    spliced.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    assert_eq!(ISSUE61_PARTIAL_PREFIX.len(), 159);
+    assert_eq!(ISSUE61_COMPLETE_STOP.len(), 226);
+    assert_eq!(spliced.len() + 1, 386);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        f.write_all(&spliced).unwrap();
+        f.write_all(b"\ncorrupt-garbage-line\n{\"received_ms\":9")
+            .unwrap();
+    }
+    let original_bytes = std::fs::read(&journal).unwrap();
+
+    // Both `show` and `require_unchanged` fail closed with file path, line 3, and repair guidance.
+    for err in [
+        feedback::show(dir.path(), &context.instance)
+            .unwrap_err()
+            .to_string(),
+        feedback::require_unchanged(dir.path(), &context)
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(err.contains(&journal.display().to_string()), "{err}");
+        assert!(err.contains("at line 3"), "{err}");
+        assert!(err.contains("session state unknown"), "{err}");
+        assert!(err.contains("crewmoor feedback repair"), "{err}");
+    }
+
+    // Explicit CLI repair quarantines bad bytes, recovers verbatim Stop, keeps intact lines verbatim.
+    let output = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["feedback", "repair"])
+        .arg(dir.path())
+        .arg(&context.instance)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["unchanged_records"], 2);
+    assert_eq!(report["recovered_records"], 1);
+    assert_eq!(report["original_bytes"], original_bytes.len());
+    let backup = std::path::Path::new(report["original_backup"].as_str().unwrap());
+    assert_eq!(std::fs::read(backup).unwrap(), original_bytes);
+    let frags = report["quarantined_fragments"].as_array().unwrap();
+    assert_eq!(frags.len(), 3);
+    assert_eq!(frags[0]["line"], 3);
+    assert_eq!(frags[0]["kind"], "spliced-prefix");
+    assert_eq!(frags[0]["raw_bytes"], 159);
+    assert_eq!(frags[0]["recovered_bytes"], 226);
+    assert_eq!(frags[0]["recovered_event"], "Stop");
+    assert_eq!(
+        std::fs::read(frags[0]["raw_file"].as_str().unwrap()).unwrap(),
+        ISSUE61_PARTIAL_PREFIX
+    );
+    assert_eq!(frags[1]["line"], 4);
+    assert_eq!(frags[1]["kind"], "corrupt-line");
+    assert_eq!(
+        std::fs::read(frags[1]["raw_file"].as_str().unwrap()).unwrap(),
+        b"corrupt-garbage-line"
+    );
+    assert_eq!(frags[2]["line"], 5);
+    assert_eq!(frags[2]["kind"], "unterminated-tail");
+    assert_eq!(
+        std::fs::read(frags[2]["raw_file"].as_str().unwrap()).unwrap(),
+        br#"{"received_ms":9"#
+    );
+
+    let mut expected_repaired = clean_prefix;
+    expected_repaired.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    expected_repaired.push(b'\n');
+    assert_eq!(std::fs::read(&journal).unwrap(), expected_repaired);
+    assert_eq!(
+        std::fs::read(root.join("context.json")).unwrap(),
+        ctx_before
+    );
+    assert_eq!(
+        std::fs::read(root.join("native-session.json")).unwrap(),
+        sess_before
+    );
+
+    let view = feedback::show(dir.path(), &context.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 3);
+    assert_eq!(view["latest_native_event"]["event"], "Stop");
+    assert!(view["latest_session_rejection"].is_null());
+
+    // Second repair on clean journal is a zero-write no-op; missing journal also succeeds cleanly.
+    let second = feedback::repair(dir.path(), &context.instance).unwrap();
+    assert_eq!(second["repaired"], false);
+    assert_eq!(second["unchanged_records"], 3);
+    assert!(second["quarantine_dir"].is_null());
+
+    let fresh = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let empty = feedback::repair(dir.path(), &fresh.instance).unwrap();
+    assert_eq!(empty["repaired"], false);
+    assert_eq!(empty["unchanged_records"], 0);
+    assert!(feedback::cli(&["repair".into()]).is_err());
+}
+
+#[test]
+fn spliced_session_rejected_and_non_utf8_preserve_halt_and_diagnostics() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let context = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let root = instance_root(dir.path(), &context.instance);
+    let journal = root.join("events.jsonl");
+
+    let rejection_json = serde_json::to_vec(&feedback::Event {
+        received_ms: 1_793_976_500_000,
+        source: feedback::REJECTED.into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-other-2".into(),
+        native: json!({"source":"clear","from":"native-hook","associated_session":"claude-native-1"}),
+        summary: None,
+    })
+    .unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        f.write_all(ISSUE61_PARTIAL_PREFIX).unwrap();
+        f.write_all(&rejection_json).unwrap();
+        f.write_all(b"\n\xff\xfe\n").unwrap();
+    }
+    let err = feedback::require_unchanged(dir.path(), &context)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("at line 2"), "{err}");
+    assert!(err.contains("session state unknown"), "{err}");
+
+    let report = feedback::repair(dir.path(), &context.instance).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["recovered_records"], 1);
+    assert_eq!(report["quarantined_fragments"][1]["line"], 3);
+    assert_eq!(
+        std::fs::read(
+            report["quarantined_fragments"][1]["raw_file"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        b"\xff\xfe"
+    );
+
+    // Recovered session-rejected MUST remain enforced after repair.
+    let halt = feedback::require_unchanged(dir.path(), &context)
+        .unwrap_err()
+        .to_string();
+    assert!(halt.contains("team halted"), "{halt}");
+
+    // Even if ENOSPC fails appending a native-hook rejection, session-rejected.flag still halts.
+    let ctx2 = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    feedback::ingest(
+        dir.path(),
+        &ctx2.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let foreign = feedback::Event {
+        received_ms: 1_793_976_600_000,
+        source: "native-hook".into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-foreign-3".into(),
+        native: json!({"source":"clear"}),
+        summary: None,
+    };
+    assert!(
+        feedback::record_with_writer(dir.path(), &ctx2, &foreign, true, &mut |_, _| {
+            Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .is_err()
+    );
+    let flag_halt = feedback::require_unchanged(dir.path(), &ctx2)
+        .unwrap_err()
+        .to_string();
+    assert!(flag_halt.contains("team halted"), "{flag_halt}");
+}
+
+fn dir_entries(path: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn corrupt_session_rejected_variants_block_require_unchanged_and_align_with_repair() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let bad_from = br#"{"received_ms":1,"source":"session-rejected","event":"SessionStart","native_session_id":"x","native":{"from":42},"summary":null}"#;
+    for raw_bad in [
+        br#"{"source":"session-rejected"}"#.as_slice(),
+        bad_from.as_slice(),
+    ] {
+        assert_corrupt_rejection_blocked_without_flag(dir.path(), raw_bad);
+    }
+
+    // With session-rejected.flag already present, repair safely quarantines the corrupt record
+    // while the flag keeps halt enforced.
+    let ctx = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root = instance_root(dir.path(), &ctx.instance);
+    let journal = root.join("events.jsonl");
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.join("session-rejected.flag"), b"1").unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    f.write_all(bad_from).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    assert!(feedback::show(dir.path(), &ctx.instance).is_err());
+    let report = feedback::repair(dir.path(), &ctx.instance).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["quarantined_fragments"][0]["kind"], "corrupt-line");
+    assert!(
+        feedback::require_unchanged(dir.path(), &ctx)
+            .unwrap_err()
+            .to_string()
+            .contains("team halted")
+    );
+
+    // Valid explicit report rejection does not trigger halt and is considered clean by repair.
+    let ctx_rep = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    feedback::ingest(
+        dir.path(),
+        &ctx_rep.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        feedback::report(
+            dir.path(),
+            &ctx_rep.instance,
+            "other-session",
+            "agent",
+            "progress",
+            "wrong session"
+        )
+        .is_err()
+    );
+    feedback::require_unchanged(dir.path(), &ctx_rep).unwrap();
+    assert_eq!(
+        feedback::repair(dir.path(), &ctx_rep.instance).unwrap()["repaired"],
+        false
+    );
+}
+
+fn assert_corrupt_rejection_blocked_without_flag(registry: &std::path::Path, raw_bad: &[u8]) {
+    use std::io::Write;
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let root = instance_root(registry, &ctx.instance);
+    let journal = root.join("events.jsonl");
+    let start = payload(registry, "SessionStart");
+    feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    f.write_all(raw_bad).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let before = std::fs::read(&journal).unwrap();
+    assert!(feedback::show(registry, &ctx.instance).is_err());
+    let check_err = feedback::require_unchanged(registry, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(check_err.contains("at line 2"), "{check_err}");
+    assert!(check_err.contains("session state unknown"), "{check_err}");
+
+    let repair_err = feedback::repair(registry, &ctx.instance)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        repair_err.contains("refusing to commit repair"),
+        "{repair_err}"
+    );
+    assert!(repair_err.contains("line 2"), "{repair_err}");
+    // Original journal stays untouched and forensic report records repaired=false.
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    let qdir = std::fs::read_dir(root.join("quarantine"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(qdir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["repaired"], false);
+    assert_eq!(report["blocked_reason"], "unrecoverable-session-rejection");
+}
+
+#[test]
+fn reverse_spliced_complete_rejection_and_stop_without_flag_preserves_both_and_keeps_halt() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let root = instance_root(dir.path(), &ctx.instance);
+    let journal = root.join("events.jsonl");
+    assert!(!root.join("session-rejected.flag").exists());
+    let clean_prefix = std::fs::read(&journal).unwrap();
+    let rejection_json = serde_json::to_vec(&feedback::Event {
+        received_ms: 1_793_976_500_000,
+        source: feedback::REJECTED.into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-other-2".into(),
+        native: json!({"source":"clear","from":"native-hook","associated_session":"claude-native-1"}),
+        summary: None,
+    })
+    .unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        f.write_all(&rejection_json).unwrap();
+        f.write_all(ISSUE61_COMPLETE_STOP).unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+
+    let check_err = feedback::require_unchanged(dir.path(), &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(check_err.contains("at line 2"), "{check_err}");
+
+    let report = feedback::repair(dir.path(), &ctx.instance).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["unchanged_records"], 1);
+    assert_eq!(report["recovered_records"], 2);
+    assert_eq!(
+        report["quarantined_fragments"][0]["kind"],
+        "spliced-boundary"
+    );
+    assert_eq!(
+        report["quarantined_fragments"][0]["recovered_events"],
+        json!(["SessionStart", "Stop"])
+    );
+
+    let mut expected = clean_prefix;
+    expected.extend_from_slice(&rejection_json);
+    expected.push(b'\n');
+    expected.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    expected.push(b'\n');
+    assert_eq!(std::fs::read(&journal).unwrap(), expected);
+
+    // Halt MUST still be enforced after repair even with zero session-rejected.flag.
+    let halt = feedback::require_unchanged(dir.path(), &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(halt.contains("team halted"), "{halt}");
+    let view = feedback::show(dir.path(), &ctx.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 3);
+    assert!(!view["latest_session_rejection"].is_null());
+}
+
+#[test]
+fn repair_on_clean_or_missing_journal_makes_zero_writes_and_rejects_fifo() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Missing journal: only context.json exists; repair must not create operation.lock or quarantine.
+    let fresh = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let fresh_root = instance_root(dir.path(), &fresh.instance);
+    let before = dir_entries(&fresh_root);
+    assert_eq!(before, vec!["context.json"]);
+    let report = feedback::repair(dir.path(), &fresh.instance).unwrap();
+    assert_eq!(report["repaired"], false);
+    assert_eq!(dir_entries(&fresh_root), before);
+
+    // 2. Clean journal without operation.lock: repair must leave directory entries unchanged.
+    let clean = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let clean_root = instance_root(dir.path(), &clean.instance);
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &clean.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(clean_root.join("operation.lock")).unwrap();
+    let clean_before = dir_entries(&clean_root);
+    let journal_before = std::fs::read(clean_root.join("events.jsonl")).unwrap();
+    let clean_report = feedback::repair(dir.path(), &clean.instance).unwrap();
+    assert_eq!(clean_report["repaired"], false);
+    assert_eq!(clean_report["unchanged_records"], 1);
+    assert_eq!(dir_entries(&clean_root), clean_before);
+    assert_eq!(
+        std::fs::read(clean_root.join("events.jsonl")).unwrap(),
+        journal_before
+    );
+
+    // 3. FIFO at events.jsonl: rejected immediately without blocking.
+    let fifo_ctx = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let fifo_path = instance_root(dir.path(), &fifo_ctx.instance).join("events.jsonl");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let err = feedback::repair(dir.path(), &fifo_ctx.instance)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("regular file"), "{err}");
+}
+
+#[test]
+fn repair_blocks_truncated_rejection_source_prefix_and_allows_agent_report_body_text() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let start = payload(dir.path(), "SessionStart");
+
+    // (a) Without flag: truncated top-level "source":"session-rejec spliced with complete Stop
+    // MUST be refused by repair with original journal bytes preserved.
+    let ctx_rej = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root_rej = instance_root(dir.path(), &ctx_rej.instance);
+    let journal_rej = root_rej.join("events.jsonl");
+    feedback::ingest(
+        dir.path(),
+        &ctx_rej.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    assert!(!root_rej.join("session-rejected.flag").exists());
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal_rej)
+        .unwrap();
+    f.write_all(br#"{"received_ms":1,"source":"session-rejec"#)
+        .unwrap();
+    f.write_all(ISSUE61_COMPLETE_STOP).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let before = std::fs::read(&journal_rej).unwrap();
+    let err = feedback::repair(dir.path(), &ctx_rej.instance)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("refusing to commit repair"), "{err}");
+    assert_eq!(std::fs::read(&journal_rej).unwrap(), before);
+
+    // (b) Explicit agent-report with "session-rejected" in summary (and nested native.source)
+    // spliced with complete Stop is NOT falsely blocked; Stop is recovered and prefix quarantined.
+    for prefix in [
+        br#"{"received_ms":1,"source":"agent-report","event":"progress","native_session_id":"s1","native":{},"summary":"saw session-rejected in log"#.as_slice(),
+        br#"{"native":{"source":"session-rejected","note":"a\"b"},"source":"agent-report","summary":"session-rejected"#.as_slice(),
+    ] {
+        assert_agent_report_prefix_repairs(dir.path(), &start, prefix);
+    }
+}
+
+fn assert_agent_report_prefix_repairs(registry: &std::path::Path, start: &Value, prefix: &[u8]) {
+    use std::io::Write;
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let journal = instance_root(registry, &ctx.instance).join("events.jsonl");
+    feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(start).unwrap(),
+    )
+    .unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    f.write_all(prefix).unwrap();
+    f.write_all(ISSUE61_COMPLETE_STOP).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let report = feedback::repair(registry, &ctx.instance).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["recovered_records"], 1);
+    assert_eq!(report["quarantined_fragments"][0]["kind"], "spliced-prefix");
+    assert_eq!(
+        std::fs::read(
+            report["quarantined_fragments"][0]["raw_file"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        prefix
+    );
+    feedback::require_unchanged(registry, &ctx).unwrap();
+}
+
+#[test]
+fn normal_append_preserves_unterminated_complete_rejection_and_refuses_truncated_rejection_tail() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    let stop = payload(dir.path(), "Stop");
+    let rejection_json = serde_json::to_vec(&feedback::Event {
+        received_ms: 1_793_976_500_000,
+        source: feedback::REJECTED.into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-other-2".into(),
+        native: json!({"source":"clear","from":"native-hook","associated_session":"claude-native-1"}),
+        summary: None,
+    })
+    .unwrap();
+
+    // (a) Unterminated complete native rejection (missing only '\n', no flag): subsequent normal
+    // Stop append preserves original rejection + '\n' and appends Stop on the next line; halt stays active.
+    let ctx_complete = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root_complete = instance_root(dir.path(), &ctx_complete.instance);
+    let journal_complete = root_complete.join("events.jsonl");
+    feedback::ingest(
+        dir.path(),
+        &ctx_complete.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let clean_prefix = std::fs::read(&journal_complete).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal_complete)
+        .unwrap()
+        .write_all(&rejection_json)
+        .unwrap();
+    assert!(!root_complete.join("session-rejected.flag").exists());
+    feedback::ingest(
+        dir.path(),
+        &ctx_complete.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap();
+    let after = std::fs::read(&journal_complete).unwrap();
+    let mut expected_prefix = clean_prefix;
+    expected_prefix.extend_from_slice(&rejection_json);
+    expected_prefix.push(b'\n');
+    assert!(after.starts_with(&expected_prefix));
+    let view = feedback::show(dir.path(), &ctx_complete.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 3);
+    assert_eq!(view["events"][1]["source"], feedback::REJECTED);
+    assert_eq!(view["events"][2]["event"], "Stop");
+    assert!(
+        feedback::require_unchanged(dir.path(), &ctx_complete)
+            .unwrap_err()
+            .to_string()
+            .contains("team halted")
+    );
+
+    // (b) Explicit repair on unterminated complete native rejection (no flag) also preserves it.
+    let ctx_rep = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let journal_rep = instance_root(dir.path(), &ctx_rep.instance).join("events.jsonl");
+    feedback::ingest(
+        dir.path(),
+        &ctx_rep.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal_rep)
+        .unwrap()
+        .write_all(&rejection_json)
+        .unwrap();
+    let rep = feedback::repair(dir.path(), &ctx_rep.instance).unwrap();
+    assert_eq!(rep["repaired"], true);
+    assert_eq!(rep["recovered_records"], 1);
+    assert!(
+        feedback::require_unchanged(dir.path(), &ctx_rep)
+            .unwrap_err()
+            .to_string()
+            .contains("team halted")
+    );
+
+    // (c) Unterminated truncated rejection prefix (no flag): normal Stop append refuses to
+    // truncate, returns error, and preserves original journal bytes verbatim.
+    let ctx_trunc = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root_trunc = instance_root(dir.path(), &ctx_trunc.instance);
+    let journal_trunc = root_trunc.join("events.jsonl");
+    feedback::ingest(
+        dir.path(),
+        &ctx_trunc.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal_trunc)
+        .unwrap()
+        .write_all(br#"{"received_ms":1,"source":"session-rejec"#)
+        .unwrap();
+    let trunc_before = std::fs::read(&journal_trunc).unwrap();
+    let err = feedback::ingest(
+        dir.path(),
+        &ctx_trunc.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("refusing to truncate"), "{err}");
+    assert_eq!(std::fs::read(&journal_trunc).unwrap(), trunc_before);
+    assert!(!root_trunc.join("quarantine").exists());
+}
+
+#[test]
+fn sandwiched_rejection_in_multi_fragment_bad_line_blocks_repair_and_normal_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    let stop = payload(dir.path(), "Stop");
+    let rejection_json = serde_json::to_vec(&feedback::Event {
+        received_ms: 1_793_976_500_000,
+        source: feedback::REJECTED.into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-other-2".into(),
+        native: json!({"source":"clear","from":"native-hook","associated_session":"claude-native-1"}),
+        summary: None,
+    })
+    .unwrap();
+    let p15 = &ISSUE61_PARTIAL_PREFIX[..15];
+    assert_eq!(p15, br#"{"received_ms":"#);
+
+    // (a) Explicit repair (no flag): MUST refuse and preserve original journal for 159B P,
+    // 15B colon-truncated P, truncated rejection after colon, comma-separated R after colon,
+    // closed non-event object before R, and truncated agent-report summary before R.
+    for prefix in [ISSUE61_PARTIAL_PREFIX, p15] {
+        let mut prbs = Vec::new();
+        prbs.extend_from_slice(prefix);
+        prbs.extend_from_slice(&rejection_json);
+        prbs.extend_from_slice(b"{");
+        prbs.extend_from_slice(ISSUE61_COMPLETE_STOP);
+        prbs.push(b'\n');
+        assert_multi_fragment_repair_blocked(dir.path(), &start, &prbs);
+    }
+
+    let mut p15_trunc_rej = Vec::new();
+    p15_trunc_rej.extend_from_slice(p15);
+    p15_trunc_rej.extend_from_slice(br#"{"received_ms":1,"source":"session-rejec"#);
+    p15_trunc_rej.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    p15_trunc_rej.push(b'\n');
+
+    let mut p15_comma_rej = Vec::new();
+    p15_comma_rej.extend_from_slice(p15);
+    p15_comma_rej.extend_from_slice(&rejection_json);
+    p15_comma_rej.extend_from_slice(br#","source":"agent-report"}"#);
+    p15_comma_rej.push(b'\n');
+
+    let mut closed_before_rej = Vec::new();
+    closed_before_rej.extend_from_slice(br#"{"ok":1}"#);
+    closed_before_rej.extend_from_slice(&rejection_json);
+    closed_before_rej.extend_from_slice(b"{\n");
+
+    let mut report_then_rej = Vec::new();
+    report_then_rej
+        .extend_from_slice(br#"{"received_ms":1,"source":"agent-report","summary":"half"#);
+    report_then_rej.extend_from_slice(&rejection_json);
+    report_then_rej.extend_from_slice(b"{\n");
+
+    for bad_line in [
+        p15_trunc_rej,
+        p15_comma_rej,
+        closed_before_rej,
+        report_then_rej,
+    ] {
+        assert_multi_fragment_repair_blocked(dir.path(), &start, &bad_line);
+    }
+
+    // (b) Normal append with unterminated tails (no flag): MUST refuse to truncate
+    // and preserve original journal bytes verbatim for both 159B P and 15B P.
+    for prefix in [ISSUE61_PARTIAL_PREFIX, p15] {
+        let mut tail = Vec::new();
+        tail.extend_from_slice(prefix);
+        tail.extend_from_slice(&rejection_json);
+        tail.extend_from_slice(b"{");
+        assert_unterminated_tail_append_blocked(dir.path(), &start, &stop, &tail);
+    }
+    let mut p15_trunc_tail = Vec::new();
+    p15_trunc_tail.extend_from_slice(p15);
+    p15_trunc_tail.extend_from_slice(br#"{"received_ms":1,"source":"session-rejec"#);
+    assert_unterminated_tail_append_blocked(dir.path(), &start, &stop, &p15_trunc_tail);
+}
+
+fn assert_unterminated_tail_append_blocked(
+    registry: &std::path::Path,
+    start: &Value,
+    stop: &Value,
+    tail: &[u8],
+) {
+    use std::io::Write;
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let root = instance_root(registry, &ctx.instance);
+    let journal = root.join("events.jsonl");
+    feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(start).unwrap(),
+    )
+    .unwrap();
+    assert!(!root.join("session-rejected.flag").exists());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(tail)
+        .unwrap();
+    let before = std::fs::read(&journal).unwrap();
+    let err = feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(stop).unwrap(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("refusing to truncate"), "{err}");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert!(!root.join("quarantine").exists());
+}
+
+fn assert_multi_fragment_repair_blocked(
+    registry: &std::path::Path,
+    start: &Value,
+    bad_line: &[u8],
+) {
+    use std::io::Write;
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let root = instance_root(registry, &ctx.instance);
+    let journal = root.join("events.jsonl");
+    feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(start).unwrap(),
+    )
+    .unwrap();
+    assert!(!root.join("session-rejected.flag").exists());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(bad_line)
+        .unwrap();
+    let before = std::fs::read(&journal).unwrap();
+    let err = feedback::repair(registry, &ctx.instance)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("refusing to commit repair"), "{err}");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+}
+
+#[test]
+fn truncated_session_start_native_source_is_not_misclassified_as_rejection() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    let stop = payload(dir.path(), "Stop");
+
+    // Capture a real serialized SessionStart ("startup") line and truncate right at `"native":{"source":"s`.
+    let seed = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    feedback::ingest(
+        dir.path(),
+        &seed.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let start_line =
+        std::fs::read_to_string(instance_root(dir.path(), &seed.instance).join("events.jsonl"))
+            .unwrap();
+    let marker = r#""native":{"source":"s"#;
+    let cut = start_line.find(marker).unwrap() + marker.len();
+    let trunc_start = &start_line.as_bytes()[..cut];
+    assert!(trunc_start.ends_with(marker.as_bytes()));
+
+    // (a) Unterminated tail at `"native":{"source":"s` (no flag): normal Stop append quarantines
+    // the partial tail cleanly and succeeds without false rejection block.
+    let ctx_app = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root_app = instance_root(dir.path(), &ctx_app.instance);
+    let journal_app = root_app.join("events.jsonl");
+    feedback::ingest(
+        dir.path(),
+        &ctx_app.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    assert!(!root_app.join("session-rejected.flag").exists());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal_app)
+        .unwrap()
+        .write_all(trunc_start)
+        .unwrap();
+    feedback::ingest(
+        dir.path(),
+        &ctx_app.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap();
+    feedback::require_unchanged(dir.path(), &ctx_app).unwrap();
+    let view = feedback::show(dir.path(), &ctx_app.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 2);
+    assert_eq!(view["latest_native_event"]["event"], "Stop");
+
+    // (b) Spliced with complete Stop + LF (no flag): repair recovers Stop and quarantines prefix.
+    assert_agent_report_prefix_repairs(dir.path(), &start, trunc_start);
+
+    // (c) Real rejection R spliced after `"native":{"source":"s` + `{` + Stop + LF is STILL blocked.
+    let rejection_json = serde_json::to_vec(&feedback::Event {
+        received_ms: 1_793_976_500_000,
+        source: feedback::REJECTED.into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-other-2".into(),
+        native: json!({"source":"clear","from":"native-hook","associated_session":"claude-native-1"}),
+        summary: None,
+    })
+    .unwrap();
+    let mut with_rej = Vec::new();
+    with_rej.extend_from_slice(trunc_start);
+    with_rej.extend_from_slice(&rejection_json);
+    with_rej.extend_from_slice(b"{");
+    with_rej.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    with_rej.push(b'\n');
+    assert_multi_fragment_repair_blocked(dir.path(), &start, &with_rej);
+}

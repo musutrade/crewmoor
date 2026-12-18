@@ -167,7 +167,9 @@ escaped compact JSON:
     proof of execution or completion.
   - `Hook 已注入` (`hook-injected`) — native Hook injected the message; does
     not prove reading, execution or completion.
-  - `已拒绝 · <reason>` — pre-submit or Hook refusal, or explicit pre-write
+  - `已拒绝 · <reason>` — pre-submit or Hook refusal (including corrupt
+    `events.jsonl` diagnostics pointing to exact file path, line number, and
+    `crewmoor feedback repair REGISTRY INSTANCE`), or explicit pre-write
     native confirmation-dialog refusal (`agent_blocked` / `blocked`) in
     `--compact` mode (stderr, non-zero exit). Default/`--json` and the Rust
     error contract continue to preserve the legacy error prefix and

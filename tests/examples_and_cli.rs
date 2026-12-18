@@ -177,6 +177,16 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
         team_stdout.contains("allow-rule TEAM_DIR ROLE [--skip-source] -- ARGV..."),
         "{team_stdout}"
     );
+    let feedback_help = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["feedback", "--help"])
+        .output()
+        .unwrap();
+    assert!(feedback_help.status.success());
+    let feedback_stdout = String::from_utf8_lossy(&feedback_help.stdout);
+    assert!(
+        feedback_stdout.contains("repair REGISTRY INSTANCE"),
+        "{feedback_stdout}"
+    );
     for sub in [
         "team",
         "message",
