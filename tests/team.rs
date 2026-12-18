@@ -10,6 +10,8 @@ mod rule_selection;
 mod team_core_checks;
 #[path = "support/team_opencode_checks.rs"]
 mod team_opencode_checks;
+#[path = "support/team_status_checks.rs"]
+mod team_status_checks;
 use crewmoor::{
     config::{self, AgentKind, Host, Runtime},
     engine,
@@ -2901,4 +2903,29 @@ fn team_allow_rule_updates_active_opencode_store_and_rejects_unguarded_roles() {
     .unwrap();
     assert_eq!(res["session_updated"], true);
     assert_eq!(res["revision"], 2);
+}
+
+#[test]
+fn team_status_tui_readonly_zero_write_sanitized_and_cli_flags() {
+    team_status_checks::tui_readonly_zero_write_sanitized_and_cli_flags();
+}
+
+#[test]
+fn team_status_core_four_agents_antigravity_tickets_and_opencode_events() {
+    team_status_checks::core_four_agents_antigravity_tickets_and_opencode_events();
+}
+
+#[test]
+fn team_status_binding_states_partial_conflict_unreadable() {
+    team_status_checks::binding_states_partial_conflict_unreadable();
+}
+
+#[test]
+fn team_status_partial_launch_ownership_refusal_cross_team_and_corrupt_journal() {
+    team_status_checks::partial_launch_ownership_refusal_cross_team_and_corrupt_journal();
+}
+
+#[test]
+fn team_status_checker_trust_boundary_and_session_store_states() {
+    team_status_checks::checker_trust_boundary_and_session_store_states();
 }

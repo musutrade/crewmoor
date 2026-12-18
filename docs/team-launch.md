@@ -5,10 +5,74 @@ registration and Issue #9 message binding. They add no waiting loop, ready gate,
 queue, retry, recovery or role replacement.
 
 ```text
-crewmoor team start /absolute/team.toml /absolute/state
-crewmoor team bind  /absolute/state/teams/TEAM WORKER_ROLE
-crewmoor team stop  /absolute/state/teams/TEAM
+crewmoor team start  /absolute/team.toml /absolute/state
+crewmoor team status /absolute/state/teams/TEAM [--compact|--json]
+crewmoor team bind   /absolute/state/teams/TEAM WORKER_ROLE
+crewmoor team stop   /absolute/state/teams/TEAM
 ```
+
+## Read-only team status snapshot (`team status`, Issue #125)
+
+```text
+crewmoor team status /absolute/state/teams/TEAM
+crewmoor team status /absolute/state/teams/TEAM --json
+crewmoor team status /absolute/state/teams/TEAM --compact
+```
+
+`team status` provides a strictly zero-write, lock-free, screen-free snapshot
+across both `tui` and `core` teams using local records only:
+
+- **Zero writes & no container probing**: validates `TEAM_DIR`, `team.json`
+  schema (`validate_schema` only, without running external `checker` commands),
+  and team directory ownership (`TEAM_DIR` name equals `team.json` `team` and
+  `roles/` exists). Never calls `engine::inspect`, never creates
+  `operation.lock` or `agy-tickets/`, never sends terminal input, and never
+  reads terminal screens. Succeeds on read-only directories with zero file
+  changes.
+- **Role order & recorded facts**: outputs roles in `team.ordered()` order
+  (dispatcher first, then workers). Default output is structured JSON (identical
+  to `--json`); `--compact` prints one concise line per role. Duplicate,
+  conflicting (`--compact --json`), or unknown options are rejected.
+- **Launch & feedback summary**: reports launch `phase`, `handle`, `accepted`,
+  and `process_verified` labeled as `facts_scope: "recorded_at_launch"`, with
+  `agent_state: "unknown"` always. Reuses `feedback show --summary` streaming
+  logic for `native_session`, session-matched `latest_native_event` (including
+  OpenCode `native-api`/`native-sse`), and strict separation of `halt.status`
+  (`session-rejected.flag` or `native-hook` `session-rejected`) from explicit
+  `feedback report` rejections and `hook-rejected`. Sensitive fields (`events`,
+  raw `native` payloads, report bodies, `agent_args`, `initial_prompt`, ticket
+  bodies, and credentials) are omitted.
+- **Binding integrity**: `dispatcher` reports `not_applicable`; each worker
+  verifies both `roles/<role>/binding.json` and
+  `<feedback_registry>/instances/<instance>/binding-ref.json` plus both peers'
+  recorded identities, distinguishing `unbound`, `partial` (one-sided residue),
+  `consistent` (recorded files agree; does not prove live channel
+  deliverability), `conflict`, and `unreadable`.
+- **Controlled components & checker trust boundary**:
+  - Antigravity roles reuse read-only `has_pending_tickets` to report whether
+    unclaimed `.pending` files currently exist (without checking expiry,
+    counting tasks, creating directories, sweeping, or revoking).
+  - Codex / OpenCode roles with `session_store` resolve `tool_policy` against
+    each role's `cwd` via `Policy::resolve` and verify `checker`, `store`, and
+    `scope` agree with `launch/record.json`. Matching paths in `team.json` and
+    `record.json` prove configuration consistency only—not binary trust.
+    `team status` **never executes** `checker` unless an independent operator
+    anchor (`TOOL_RULE_HOOK_EXECUTABLE`) is set to an absolute executable whose
+    canonical `(st_dev, st_ino, path)` identity matches the configured checker;
+    otherwise it reports `session_store.status: "unknown"` without spawning any
+    subprocess. When independently trusted, it runs read-only
+    `codex-session-show` / `session-show` to distinguish `unbound`, `bound`
+    (with `revision`), `ended` (with `revision`), and `query_failed` without
+    claiming rule files are synchronized.
+- **Failure & exit-code semantics**: corrupt `TEAM_DIR`, invalid `team.json`, or
+  ambiguous team ownership fail before emitting output. Single-role read,
+  ownership, corrupt-journal, ticket, binding-unreadable, or trusted-store query
+  failures preserve all other roles' facts, record `stage` + `error` on the
+  affected role, set top-level `incomplete: true`, and exit non-zero. Normal
+  lifecycle facts such as unlaunched roles (partial start), unregistered
+  sessions, unbound workers, or an unterminated trailing journal line return
+  exit code `0`; exit `0` means only that the read-only query completed and is
+  never a dispatch permission.
 
 ## Generate factual fields from the existing environment
 

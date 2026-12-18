@@ -241,7 +241,7 @@ fn operation(command: &str, record: &mut Record) -> Result<()> {
         _ => Err("unknown command".into()),
     }
 }
-const TOP_USAGE: &str = "usage: crewmoor <command> [args]\n\ncommands:\n  launch CONFIG STATE    launch one Agent container\n  inspect STATE          observe a recorded launch\n  stop STATE             stop a recorded launch\n  team ...               generate/start/bind/stop/compact/constraint/allow-rule/rename-tabs\n  message ...            bind/send/source team messages\n  feedback ...           register/hook/show/repair/report/hooks\n  issue ...              assign/next/current/done GitHub issues\n  app-target ...         generate an App/core target file\n  tool-policy ...        verify role tool-rule-hook context\n  --version              print version\n  --help, -h             print this help";
+const TOP_USAGE: &str = "usage: crewmoor <command> [args]\n\ncommands:\n  launch CONFIG STATE    launch one Agent container\n  inspect STATE          observe a recorded launch\n  stop STATE             stop a recorded launch\n  team ...               generate/start/status/bind/stop/compact/constraint/allow-rule/rename-tabs\n  message ...            bind/send/source team messages\n  feedback ...           register/hook/show/repair/report/hooks\n  issue ...              assign/next/current/done GitHub issues\n  app-target ...         generate an App/core target file\n  tool-policy ...        verify role tool-rule-hook context\n  --version              print version\n  --help, -h             print this help";
 
 pub(crate) fn print_help(args: &[String], usage: &str) -> bool {
     if let [flag] = args

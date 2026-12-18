@@ -39,7 +39,8 @@ real receipt. Actual wire has no formatting newlines. The fact is serialized fro
 the exact record returned by this append, not from the latest journal entry. It does
 not expose the original unfiltered Hook input. Halt notices include
 `"system_halt_notification": true`; non-halt notices omit that field. `Stop` events
-stay in the local journal (`feedback show`) and are not forwarded. This view adds no
+stay in the local journal (`feedback show` / zero-write `feedback show --summary`,
+and team-wide `crewmoor team status`) and are not forwarded. This view adds no
 dispatch, completion decision or recovery behavior.
 
 ## Version and compatibility

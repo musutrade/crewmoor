@@ -12,7 +12,9 @@ pub(crate) use launch::agent_arguments;
 pub use launch::{Guard, prepare};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-pub(crate) use store::{bind_codex, end_codex, update_rules_file, update_session};
+pub(crate) use store::{
+    SessionState, bind_codex, end_codex, query_session, update_rules_file, update_session,
+};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {

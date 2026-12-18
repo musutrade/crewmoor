@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""One-shot, read-only status snapshot for a CrewMoor team.
+"""One-shot, zero-write, read-only status snapshot wrapper for a CrewMoor team.
 
-Diagnostics only (never polls, mutates state, or equates admission/SessionStart
-with business receipt or completion).
+Delegates directly to native `crewmoor team status TEAM_DIR [--json|--compact]`
+without reading terminal screens (`hc read`), acquiring locks, mutating state,
+or equating launch admission / `Stop` with business receipt or completion.
 """
 from __future__ import annotations
 
@@ -10,188 +11,167 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 
-DEFAULT_CODEX_STORE = (
-    Path.home()
-    / ".codex/plugins/data/tool-rule-hook-tool-rule-hook-local/tool-rule-hook"
-)
-DEFAULT_CHECKER = str(Path.home() / ".local/opt/tool-rule-hook/bin/tool-rule-hook")
+
+def resolve_crewmoor(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    return shutil.which("crewmoor") or str(Path.home() / ".local/bin/crewmoor")
 
 
-def run_cmd(cmd: list[str], *, stdin_text: str | None = None, timeout: float = 10.0) -> tuple[int, str, str]:
+def run_team_status(
+    crewmoor: str,
+    team_dir: Path,
+    fmt: str,
+    trusted_checker: str | None,
+) -> tuple[int, str, str]:
+    env = os.environ.copy()
+    if trusted_checker:
+        env["TOOL_RULE_HOOK_EXECUTABLE"] = trusted_checker
+    cmd = [crewmoor, "team", "status", str(team_dir), fmt]
     try:
         proc = subprocess.run(
             cmd,
-            input=stdin_text,
             text=True,
             capture_output=True,
-            timeout=timeout,
+            timeout=15.0,
+            env=env,
         )
         return proc.returncode, proc.stdout, proc.stderr
     except (OSError, subprocess.SubprocessError) as exc:
-        return -1, "", str(exc)
+        return 1, "", str(exc)
 
 
-def hc_terminals_map() -> dict[str, dict]:
-    if not shutil.which("hc"):
-        return {}
-    rc, out, _ = run_cmd(["hc", "ls", "--json"])
-    if rc != 0 or not out.strip():
-        return {}
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
-        return {}
-    result: dict[str, dict] = {}
-    for item in data.get("terminals") or []:
-        addr = item.get("address")
-        if addr:
-            result[addr] = item
-    return result
+def format_event(role: dict) -> str:
+    fb = role.get("feedback") or {}
+    ev = fb.get("latest_native_event")
+    if not ev:
+        return "none"
+    return f"{ev.get('event', 'unknown')}({ev.get('source', 'unknown')})"
 
 
-def hc_terminal_info(handle: str, terms_map: dict[str, dict]) -> dict:
-    info = {"status": "unknown", "where": "-", "trust_prompt": False}
-    if not handle or not shutil.which("hc"):
-        return info
-    entry = terms_map.get(handle)
-    if entry:
-        info["status"] = str(entry.get("status", "unknown"))
-        info["where"] = str(entry.get("where", "-"))
-    rc2, screen, _ = run_cmd(["hc", "read", handle])
-    if rc2 == 0 and "Hooks need review" in screen:
-        info["trust_prompt"] = True
-    return info
+def format_halt(role: dict) -> str:
+    fb = role.get("feedback")
+    if not fb:
+        return "-"
+    halt = (fb.get("halt") or {}).get("status", "unknown")
+    suffix = []
+    if fb.get("latest_report_session_rejection"):
+        suffix.append("report_rej")
+    if fb.get("latest_hook_rejection"):
+        suffix.append("hook_rej")
+    return f"{halt}[{','.join(suffix)}]" if suffix else halt
 
 
-def codex_store_status(checker: str, store: Path, session_id: str | None) -> str:
-    if not session_id:
-        return "awaiting_session_start"
-    if not store.exists():
-        return "store_missing"
-    if not Path(checker).exists():
-        return "checker_missing"
-    req = json.dumps({"scope": session_id, "session": session_id})
-    rc, out, err = run_cmd([checker, "codex-session-show", str(store)], stdin_text=req)
-    if rc != 0:
-        msg = (err or out).strip().splitlines()
-        return f"unbound({msg[0]})" if msg else "unbound"
-    try:
-        data = json.loads(out)
-        return f"rev={data.get('revision')} ended={data.get('ended')}"
-    except json.JSONDecodeError:
-        return "invalid_json"
+def format_store(role: dict) -> str:
+    store = role.get("session_store") or {}
+    status = store.get("status", "unknown")
+    rev = store.get("revision")
+    if rev is not None:
+        return f"{status}(rev={rev})"
+    return status
 
 
-def inspect_team(team_dir: Path, codex_store: Path, checker: str) -> list[dict]:
-    team_json = team_dir / "team.json"
-    if not team_json.is_file():
-        raise FileNotFoundError(f"Missing team.json: {team_json}")
-    team = json.loads(team_json.read_text(encoding="utf-8"))
-    registry = team.get("feedback_registry") or str(Path.home() / ".local/state/crewmoor/feedback")
-    dispatcher_name = team.get("dispatcher", "dispatcher")
-    crewmoor = shutil.which("crewmoor") or str(Path.home() / ".local/bin/crewmoor")
-
-    terms_map = hc_terminals_map()
-    rows: list[dict] = []
-    for r in team.get("roles", []):
-        role = r["role"]
-        agent = r.get("agent", "unknown")
-        role_dir = team_dir / "roles" / role
-        record_path = role_dir / "launch" / "record.json"
-        record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
-        handle = record.get("handle") or "-"
-        instance = (record.get("config") or {}).get("feedback_instance")
-        if not instance and (role_dir / "context.json").is_file():
-            instance = json.loads((role_dir / "context.json").read_text(encoding="utf-8")).get("instance")
-
-        native_session = None
-        latest_event = "none"
-        session_rejected = False
-        if instance:
-            rc, out, _ = run_cmd([crewmoor, "feedback", "show", registry, instance])
-            if rc == 0 and out.strip():
-                fb = json.loads(out)
-                events = fb.get("events") or []
-                for ev in events:
-                    if ev.get("event") == "SessionStart" and ev.get("native_session_id"):
-                        native_session = ev["native_session_id"]
-                        break
-                latest = fb.get("latest_native_event") or {}
-                if latest:
-                    latest_event = latest.get("event", "unknown")
-                session_rejected = fb.get("latest_session_rejection") is not None
-
-        if role == dispatcher_name:
-            binding_state = "dispatcher(entry)"
-        else:
-            binding_path = role_dir / "binding.json"
-            binding_state = "bound" if binding_path.is_file() else "unbound"
-
-        term = hc_terminal_info(handle if handle != "-" else "", terms_map)
-        codex_bind = (
-            codex_store_status(checker, codex_store, native_session)
-            if agent == "codex"
-            else "n/a"
-        )
-
-        rows.append(
-            {
-                "role": role,
-                "agent": agent,
-                "handle": handle,
-                "where": term["where"],
-                "hc_status": term["status"],
-                "trust_prompt": term["trust_prompt"],
-                "native_session_id": native_session or "-",
-                "latest_event": latest_event,
-                "session_rejected": session_rejected,
-                "binding": binding_state,
-                "codex_plugin_bind": codex_bind,
-            }
-        )
-    return rows
+def format_tickets(role: dict) -> str:
+    tickets = role.get("antigravity_pending_tickets")
+    if not tickets:
+        return "-"
+    return str(tickets.get("status", "unknown"))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("team_dir", type=Path, help="Path to TEAM_DIR (e.g. ~/.local/state/crewmoor/teams/<team>)")
-    parser.add_argument("--codex-store", type=Path, default=DEFAULT_CODEX_STORE)
-    parser.add_argument("--checker", default=os.environ.get("TOOL_RULE_HOOK_EXECUTABLE", DEFAULT_CHECKER))
-    parser.add_argument("--json", action="store_true", dest="as_json")
-    args = parser.parse_args()
+def format_phase(role: dict) -> str:
+    launch = role.get("launch") or {}
+    return str(launch.get("phase") or launch.get("status") or "unknown")
 
-    rows = inspect_team(args.team_dir, args.codex_store, args.checker)
-    if args.as_json:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
-        return 0
 
-    headers = ["ROLE", "AGENT", "HANDLE", "WHERE", "EVENT", "BINDING", "CODEX_STORE", "TRUST_WAIT", "SESSION_ID"]
-    table = [
-        [
-            r["role"],
-            r["agent"],
-            r["handle"],
-            r["where"],
-            r["latest_event"] + ("!REJECTED" if r["session_rejected"] else ""),
-            r["binding"],
-            r["codex_plugin_bind"],
-            "YES(Hooks need review)" if r["trust_prompt"] else "no",
-            r["native_session_id"],
-        ]
-        for r in rows
+def render_table(snapshot: dict) -> str:
+    headers = [
+        "ROLE",
+        "AGENT",
+        "HANDLE",
+        "PHASE",
+        "EVENT",
+        "HALT",
+        "BINDING",
+        "STORE",
+        "TICKETS",
+        "SESSION_ID",
     ]
-    widths = [max(len(h), *(len(row[i]) for row in table)) for i, h in enumerate(headers)]
+    rows: list[list[str]] = []
+    for role in snapshot.get("roles") or []:
+        launch = role.get("launch") or {}
+        fb = role.get("feedback") or {}
+        binding = role.get("binding") or {}
+        rows.append(
+            [
+                str(role.get("role", "-")),
+                str(role.get("agent", "unknown")),
+                str(launch.get("handle") or "-"),
+                format_phase(role),
+                format_event(role),
+                format_halt(role),
+                str(binding.get("status", "unknown")),
+                format_store(role),
+                format_tickets(role),
+                str(fb.get("native_session") or "-"),
+            ]
+        )
+    widths = [max(len(h), *(len(row[i]) for row in rows)) if rows else len(h) for i, h in enumerate(headers)]
     fmt = "  ".join(f"{{:{w}}}" for w in widths)
-    print(fmt.format(*headers))
-    print(fmt.format(*("-" * w for w in widths)))
-    for row in table:
-        print(fmt.format(*row))
-    return 0
+    lines = [fmt.format(*headers), fmt.format(*("-" * w for w in widths))]
+    for row in rows:
+        lines.append(fmt.format(*row))
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "team_dir",
+        type=Path,
+        help="Path to TEAM_DIR (e.g. ~/.local/state/crewmoor/teams/<team>)",
+    )
+    parser.add_argument("--crewmoor", help="Path to crewmoor CLI")
+    parser.add_argument(
+        "--checker",
+        help="Explicitly trusted tool-rule-hook binary (sets TOOL_RULE_HOOK_EXECUTABLE for read-only session_store queries)",
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--json", action="store_true", dest="as_json", help="Pass through native JSON snapshot")
+    group.add_argument("--compact", action="store_true", help="Pass through native compact one-line-per-role output")
+    args = parser.parse_args(argv)
+
+    crewmoor = resolve_crewmoor(args.crewmoor)
+    fmt = "--compact" if args.compact else "--json"
+    rc, out, err = run_team_status(crewmoor, args.team_dir, fmt, args.checker)
+
+    if args.as_json or args.compact:
+        if out:
+            sys.stdout.write(out)
+        if err:
+            sys.stderr.write(err)
+        return rc
+
+    if not out.strip():
+        if err:
+            sys.stderr.write(err)
+        return rc if rc != 0 else 1
+
+    try:
+        snapshot = json.loads(out)
+    except json.JSONDecodeError as exc:
+        sys.stderr.write(f"invalid crewmoor team status JSON: {exc}\n")
+        if err:
+            sys.stderr.write(err)
+        return 1
+
+    print(render_table(snapshot))
+    if err:
+        sys.stderr.write(err)
+    return rc
 
 
 if __name__ == "__main__":

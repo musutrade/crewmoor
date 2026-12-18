@@ -160,14 +160,41 @@ fn session_modes<'a>(
     }
 }
 
+/// Read-only `codex-session-show` / `session-show` query using an independently verified checker.
+pub(crate) fn query_session(
+    checker: &Path,
+    guard: &Guard,
+    agent: &AgentKind,
+    session: &str,
+) -> Result<Option<SessionState>> {
+    let Some((show_mode, _, scope)) = session_modes(guard, agent, session)? else {
+        return Ok(None);
+    };
+    show_with_checker(checker, guard, show_mode, scope, session)
+}
+
 fn show(guard: &Guard, mode: &str, scope: &str, session: &str) -> Result<Option<SessionState>> {
+    show_with_checker(&guard.checker, guard, mode, scope, session)
+}
+
+fn show_with_checker(
+    checker: &Path,
+    guard: &Guard,
+    mode: &str,
+    scope: &str,
+    session: &str,
+) -> Result<Option<SessionState>> {
     let store = guard
         .session_store
         .as_ref()
         .ok_or("session store missing")?;
-    let mut command = Command::new(&guard.checker);
+    let mut command = Command::new(checker);
     command.arg(mode).arg(store);
     let raw = hook::run_raw(command, &json!({"scope": scope, "session": session}))?;
+    parse_show_output(mode, &raw)
+}
+
+fn parse_show_output(mode: &str, raw: &hook::RawOutput) -> Result<Option<SessionState>> {
     if !raw.success {
         if raw.stderr.contains("session is unbound") {
             return Ok(None);

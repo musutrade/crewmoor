@@ -2,7 +2,7 @@ use super::{INSTANCE_ENV, event, model};
 use crate::{Result, config::AgentKind};
 use std::{fs, io::Read, path::Path, time::Duration};
 
-const USAGE: &str = "usage: crewmoor feedback register REGISTRY CONFIG | hook AGENT REGISTRY [--stop|--deliver] | show REGISTRY INSTANCE | repair REGISTRY INSTANCE | report REGISTRY INSTANCE SESSION agent|skill TYPE SUMMARY | hooks plan|apply|rollback ...";
+const USAGE: &str = "usage: crewmoor feedback register REGISTRY CONFIG | hook AGENT REGISTRY [--stop|--deliver] | show REGISTRY INSTANCE [--summary] | repair REGISTRY INSTANCE | report REGISTRY INSTANCE SESSION agent|skill TYPE SUMMARY | hooks plan|apply|rollback ...";
 
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
@@ -47,10 +47,51 @@ fn receive_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 fn show(args: &[String]) -> Result<()> {
-    let [registry, instance] = args else {
-        return Err("usage: feedback show REGISTRY INSTANCE".into());
-    };
+    let (registry, instance, summary) = parse_show_args(args)?;
+    if summary {
+        return show_summary_cli(Path::new(registry), instance);
+    }
     print(&super::show(Path::new(registry), instance)?)
+}
+fn show_summary_cli(registry: &Path, instance: &str) -> Result<()> {
+    let summary = super::show_summary(registry, instance)?;
+    print(&summary)?;
+    if summary.incomplete {
+        return Err(format!("feedback summary incomplete: {}", summary.errors.join("; ")).into());
+    }
+    Ok(())
+}
+fn parse_show_args(args: &[String]) -> Result<(&str, &str, bool)> {
+    let mut summary = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        apply_show_arg(arg, &mut summary, &mut positional)?;
+    }
+    let [registry, instance] = positional.as_slice() else {
+        return Err("usage: feedback show REGISTRY INSTANCE [--summary]".into());
+    };
+    Ok((registry, instance, summary))
+}
+fn apply_show_arg<'a>(
+    arg: &'a str,
+    summary: &mut bool,
+    positional: &mut Vec<&'a str>,
+) -> Result<()> {
+    if arg == "--summary" {
+        return mark_summary_flag(summary);
+    }
+    if arg.starts_with('-') {
+        return Err(format!("unknown feedback show option: {arg}").into());
+    }
+    positional.push(arg);
+    Ok(())
+}
+fn mark_summary_flag(summary: &mut bool) -> Result<()> {
+    if *summary {
+        return Err("duplicate option: --summary".into());
+    }
+    *summary = true;
+    Ok(())
 }
 fn repair(args: &[String]) -> Result<()> {
     let [registry, instance] = args else {
