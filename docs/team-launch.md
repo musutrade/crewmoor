@@ -524,13 +524,20 @@ auto-resend the refused message:
 1. **Preserve evidence**: keep the original `roles/<role>/binding.json`,
    `binding.json.receipts.jsonl`, launch record, and feedback instance logs
    untouched.
-2. **Inspect read-only**: check the error's named subject (`bound(<role>) Agent`,
-   `opencode-server`, `opencode-tui`, `core-server`, etc.) and
-   `expected(pid, start_ticks, dev:ino, exe)` vs `actual(...)`, then verify
-   recorded instance, session, and process facts with `crewmoor team status
-   TEAM_DIR --json`, `crewmoor feedback show REGISTRY INSTANCE --summary`, and
-   `crewmoor inspect TEAM_DIR/roles/ROLE/launch` (for OpenCode, also verify the
-   private endpoint's server/TUI/session identity).
+2. **Inspect read-only (strictly zero-write)**: check the error's named subject
+   (`bound(<role>) Agent`, `opencode-server`, `opencode-tui`, `core-server`,
+   etc.) and `expected(pid, start_ticks, dev:ino, exe)` vs `actual(...)`, then
+   verify recorded instance, session, and process facts using strictly
+   zero-write commands—`crewmoor team status TEAM_DIR --json`, `crewmoor
+   feedback show REGISTRY INSTANCE --summary`, `crewmoor message query`, and
+   read-only inspection of the saved `record.json`/`binding.json` and live
+   `/proc/<pid>/...` identity (for OpenCode, also verify the private endpoint's
+   server/TUI/session identity). Do **not** run `crewmoor inspect` during the
+   read-only preservation step: `crewmoor inspect` acquires `operation.lock` and
+   mutates `launch/record.json` (writing `Observed` on success, or
+   `UnknownOutcome` with `process_verified = false` on failure, which alters the
+   original evidence and blocks subsequent `team rotate`); run `crewmoor
+   inspect` only as an explicitly authorized state-updating step.
 3. **Explicit operator/dispatcher decision**: once the exact cause and task
    boundary are confirmed, choose one controlled action:
    - For a **worker** role at a clean handoff boundary: run `crewmoor team
@@ -799,7 +806,7 @@ without screen scraping or model estimation:
 
 | Client (installed version) | Formal native source | Readable fields & exact semantics | Not readable / must report `unknown` |
 | --- | --- | --- | --- |
-| Codex (`codex-cli 0.179.0`) | `~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-*-<session_id>.jsonl` | `session_meta.context_window` / `event_msg(token_count).info.model_context_window` (capacity limit); `last_token_usage` (last single-request tokens); `total_token_usage` (cumulative session tokens, distinct from current occupancy); `turn_context` (`model`, `effort`, `cwd`) | Native Hooks carry no token counts; before a `token_count` event, report `unknown` |
+| Codex (`codex-cli 0.179.0`) | `~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-*-<session_id>.jsonl` | `event_msg(token_count).payload.info.model_context_window` (capacity limit; `session_meta.context_window` carries only `window_id`, no capacity number); `last_token_usage` (last single-request tokens); `total_token_usage` (cumulative session tokens, distinct from current occupancy); `turn_context` (`model`, `effort`, `cwd`) | Native Hooks carry no token counts; before a `token_count` event or when `model_context_window` is absent, report `unknown` |
 | Claude Code (`2.1.351`) | `~/.claude/projects/<project>/<session_id>.jsonl` (excluding `memory/`) | `assistant.message.usage` (last single-request `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`); `cost-state.modelUsage` (cumulative per-model tokens & cost) | Model context-window capacity limit and occupancy percentage are absent from session JSONL and standard Hooks (`unknown`) |
 | Antigravity CLI (`agy 1.6.0`) | `<appDataDir>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` | Latest `PLANNER_RESPONSE`: `input_tokens`, `cache_read_tokens`, `output_tokens`, `model`, `step_index` (per-step single-request usage) | Context-window capacity limit and occupancy percentage (`unknown`); `agy usage` is account quota, `agy conversations list` is disk size, `agy models` omits window size |
 | OpenCode v2 (`opencode v2.6.1`) | Owned private loopback API (`/api/session/<id>`) / `opencode session export` | `opencode stats` is project/lifetime aggregate only (not current session occupancy) | Per-session current context occupancy & capacity fields are unverified on a live v2.6.1 session (`unknown` unless directly observed with confirmed semantics; never enumerate user sessions) |

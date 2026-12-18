@@ -249,8 +249,9 @@ fn load_live_dispatcher(
     socket_inode: u64,
 ) -> Result<Record> {
     let record = load_active_dispatcher_record(dir, &team.dispatcher)?;
+    let ctx = context(dir, &team.dispatcher)?;
     let disp_spec = team.role(&team.dispatcher)?;
-    verify_record_identity(team, disp_spec, &record)?;
+    verify_role_consistency(team, disp_spec, &record, &ctx, "dispatcher")?;
     verify_record_socket(&record, team_socket, socket_inode, "dispatcher")?;
     record.guard()?;
     Ok(record)
@@ -258,7 +259,7 @@ fn load_live_dispatcher(
 
 fn load_active_dispatcher_record(dir: &Path, dispatcher: &str) -> Result<Record> {
     let record = Record::load(&launch_root(dir, dispatcher))?;
-    if record.phase.is_stopped() || is_uncertain_phase(record.phase) {
+    if record.phase != Phase::Observed || is_unconfirmed_launch(&record) {
         return Err("dispatcher is not active; refusing worker rotation".into());
     }
     Ok(record)
@@ -279,14 +280,35 @@ fn load_verified_worker(
 
 fn load_rotatable_worker_record(dir: &Path, role: &str) -> Result<Record> {
     let record = Record::load(&launch_root(dir, role))?;
+    check_worker_phase(&record, role)?;
+    check_worker_launch_confirmed(&record, role)?;
+    Ok(record)
+}
+
+fn check_worker_phase(record: &Record, role: &str) -> Result<()> {
     if is_uncertain_phase(record.phase) {
         return Err(format!(
-            "worker role {role} is in an uncertain phase ({:?}); inspect before rotating",
+            "worker role {role} is in an uncertain phase ({:?}); inspect read-only before rotating",
             record.phase
         )
         .into());
     }
-    Ok(record)
+    Ok(())
+}
+
+fn check_worker_launch_confirmed(record: &Record, role: &str) -> Result<()> {
+    if !record.phase.is_stopped() && is_unconfirmed_launch(record) {
+        return Err(format!(
+            "worker role {role} has unconfirmed launch outcome (accepted={:?}, request_error={:?}); inspect read-only before rotating",
+            record.accepted, record.request_error
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn is_unconfirmed_launch(record: &Record) -> bool {
+    record.request_error.is_some() || record.accepted != Some(true)
 }
 
 fn verify_worker_state(
@@ -297,10 +319,20 @@ fn verify_worker_state(
     team_socket: &Path,
     socket_inode: u64,
 ) -> Result<()> {
-    verify_record_identity(team, spec, record)?;
-    verify_worker_context(team, spec, record, ctx)?;
+    verify_role_consistency(team, spec, record, ctx, "worker")?;
     verify_record_socket(record, team_socket, socket_inode, "worker")?;
     guard_live_worker(record)
+}
+
+fn verify_role_consistency(
+    team: &Team,
+    spec: &Role,
+    record: &Record,
+    ctx: &Context,
+    label: &str,
+) -> Result<()> {
+    verify_record_identity(team, spec, record)?;
+    verify_role_context(team, spec, record, ctx, label)
 }
 
 fn guard_live_worker(record: &Record) -> Result<()> {
@@ -313,7 +345,7 @@ fn guard_live_worker(record: &Record) -> Result<()> {
 fn is_uncertain_phase(phase: Phase) -> bool {
     matches!(
         phase,
-        Phase::UnknownOutcome | Phase::PartialStop | Phase::StopIntent
+        Phase::UnknownOutcome | Phase::PartialStop | Phase::StopIntent | Phase::TargetRemoved
     )
 }
 
@@ -338,11 +370,18 @@ fn verify_record_identity(team: &Team, spec: &Role, record: &Record) -> Result<(
     Ok(())
 }
 
-fn verify_worker_context(team: &Team, spec: &Role, record: &Record, ctx: &Context) -> Result<()> {
+fn verify_role_context(
+    team: &Team,
+    spec: &Role,
+    record: &Record,
+    ctx: &Context,
+    label: &str,
+) -> Result<()> {
     if record.config.feedback_instance.as_deref() != Some(ctx.instance.as_str()) {
-        return Err(
-            "worker launch record disagrees with role context.json; refusing rotation".into(),
-        );
+        return Err(format!(
+            "{label} launch record disagrees with role context.json; refusing rotation"
+        )
+        .into());
     }
     let registered = model::load(&team.feedback_registry, &ctx.instance)?;
     let actual = (
@@ -353,10 +392,10 @@ fn verify_worker_context(team: &Team, spec: &Role, record: &Record, ctx: &Contex
     );
     let expected = (ctx, team.team.as_str(), spec.role.as_str(), &spec.agent);
     if actual != expected {
-        return Err(
-            "worker context disagrees with feedback registry or team.json; refusing rotation"
-                .into(),
-        );
+        return Err(format!(
+            "{label} context disagrees with feedback registry or team.json; refusing rotation"
+        )
+        .into());
     }
     Ok(())
 }
@@ -460,29 +499,57 @@ fn verify_stopped_record(dir: &Path, worker: &str, old_instance: &str) -> Result
 
 fn archive_generation(dir: &Path, prep: &Prepared) -> Result<PathBuf> {
     let root = role_dir(dir, &prep.spec.role);
-    let archive = create_archive_dir(&root, prep.seq)?;
-    move_role_artifacts(&root, &archive)?;
-    archive_owner_binding(
-        &archive,
-        &prep.owner_binding_path,
-        prep.owner_binding_snapshot.as_deref(),
-    )?;
+    let archive = root.join("rotations").join(prep.seq.to_string());
+    run_archive_step(dir, prep, &archive, "create archive directory", || {
+        create_archive_dir(&root, &archive)
+    })?;
+    move_role_artifacts(dir, prep, &root, &archive)?;
+    run_archive_step(dir, prep, &archive, "archive owner binding", || {
+        archive_owner_binding(
+            &archive,
+            &prep.owner_binding_path,
+            prep.owner_binding_snapshot.as_deref(),
+        )
+    })?;
     Ok(archive)
 }
 
-fn create_archive_dir(root: &Path, seq: u64) -> Result<PathBuf> {
+fn run_archive_step<T>(
+    dir: &Path,
+    prep: &Prepared,
+    archive: &Path,
+    step: &str,
+    op: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    op().map_err(|error| {
+        format!(
+            "team {} role {} rotate stopped previous instance {} but archive to {} failed at step '{step}' (partial files may exist; new session not launched; do not retry blindly): {error}",
+            dir.display(),
+            prep.spec.role,
+            prep.old_instance,
+            archive.display()
+        )
+        .into()
+    })
+}
+
+fn create_archive_dir(root: &Path, archive: &Path) -> Result<()> {
     let rotations = root.join("rotations");
     ensure_rotations_dir(&rotations)?;
-    let archive = rotations.join(seq.to_string());
-    new_dir(&archive)?;
-    Ok(archive)
+    new_dir(archive)
 }
 
-fn move_role_artifacts(root: &Path, archive: &Path) -> Result<()> {
-    move_required(root, archive, "context.json")?;
-    move_required(root, archive, "launch")?;
+fn move_role_artifacts(dir: &Path, prep: &Prepared, root: &Path, archive: &Path) -> Result<()> {
+    run_archive_step(dir, prep, archive, "move context.json", || {
+        move_required(root, archive, "context.json")
+    })?;
+    run_archive_step(dir, prep, archive, "move launch", || {
+        move_required(root, archive, "launch")
+    })?;
     for name in OPTIONAL_ROLE_FILES {
-        move_if_present(root, archive, name)?;
+        run_archive_step(dir, prep, archive, name, || {
+            move_if_present(root, archive, name)
+        })?;
     }
     Ok(())
 }
@@ -552,17 +619,60 @@ fn launch_replacement(
         defer,
         launch,
     )
-    .map_err(|error| {
-        format!(
-            "team {} role {} rotate stopped previous instance {} (archived at {}) but new session launch failed (new launch evidence retained; do not retry blindly): {error}",
-            dir.display(),
-            prep.spec.role,
-            prep.old_instance,
-            archive_dir.display()
-        )
-    })?;
+    .map_err(|error| format_launch_error(dir, prep, archive_dir, error))?;
+    verify_launch_accepted(dir, prep, archive_dir, &record)?;
     let result = build_result(dir, prep, archive_dir, stop_result, &record);
     Ok((result, record))
+}
+
+fn format_launch_error(
+    dir: &Path,
+    prep: &Prepared,
+    archive_dir: &Path,
+    error: Box<dyn std::error::Error>,
+) -> String {
+    let new_record = launch_root(dir, &prep.spec.role).join("record.json");
+    let evidence = launch_evidence_note(&new_record, &prep.spec.role);
+    format!(
+        "team {} role {} rotate stopped previous instance {} (archived at {}) but new session launch failed ({evidence}; do not retry blindly): {error}",
+        dir.display(),
+        prep.spec.role,
+        prep.old_instance,
+        archive_dir.display()
+    )
+}
+
+fn launch_evidence_note(new_record: &Path, role: &str) -> String {
+    if new_record.is_file() {
+        return format!("new launch record retained at {}", new_record.display());
+    }
+    format!("failed during pre-launch preparation before creating roles/{role}/launch/record.json")
+}
+
+fn verify_launch_accepted(
+    dir: &Path,
+    prep: &Prepared,
+    archive_dir: &Path,
+    record: &Record,
+) -> Result<()> {
+    if !is_unconfirmed_launch(record) {
+        return Ok(());
+    }
+    let new_record = launch_root(dir, &prep.spec.role).join("record.json");
+    Err(format!(
+        "team {} role {} rotate stopped previous instance {} (archived at {}) but new session launch admission is unconfirmed (accepted={:?}, request_error={:?}, phase={:?}, handle={:?}, new_instance={:?}; record retained at {}; do not bind or retry blindly)",
+        dir.display(),
+        prep.spec.role,
+        prep.old_instance,
+        archive_dir.display(),
+        record.accepted,
+        record.request_error,
+        record.phase,
+        record.handle,
+        record.config.feedback_instance,
+        new_record.display(),
+    )
+    .into())
 }
 
 fn build_result(

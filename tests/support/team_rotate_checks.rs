@@ -1129,7 +1129,7 @@ fn rotation_stop_or_launch_failure_retains_evidence_and_refuses_blind_retry() {
     .unwrap_err()
     .to_string();
     assert!(err2.contains("new session launch failed"), "{err2}");
-    assert!(err2.contains("new launch evidence retained"), "{err2}");
+    assert!(err2.contains("new launch record retained at"), "{err2}");
     assert_eq!(launch_attempts.get(), 1);
     assert!(
         dir_launch
@@ -1256,4 +1256,189 @@ fn rotation_rejects_mismatched_metadata_non_stopped_result_and_archives_claude_s
         .output()
         .unwrap();
     assert!(!out.status.success());
+}
+
+#[test]
+fn tui_ambiguous_launch_timeout_is_refused_retains_record_and_blocks_blind_re_rotation() {
+    let setup = TuiRotateSetup::new();
+    let (checker, rules, store) = write_mock_codex_checker(&setup.base());
+    setup.start(setup.team_with_codex_store(&checker, &rules, &store));
+    let dir = setup.team_dir();
+    let old_inst = setup.instance("worker");
+
+    // Simulate TUI agent start timeout: accepted=None, request_error=Some("timeout"), phase=Observed.
+    *setup.fakes.borrow()[3].ambiguous.borrow_mut() = true;
+    let err = setup.rotate_with_fake("worker", 3).unwrap_err().to_string();
+    assert!(err.contains("admission is unconfirmed"), "{err}");
+    assert!(err.contains("accepted=None"), "{err}");
+    assert!(err.contains("request_error=Some(\"timeout\")"), "{err}");
+    assert!(err.contains("record retained at"), "{err}");
+    assert!(err.contains("do not bind or retry blindly"), "{err}");
+    assert!(!err.contains("next_step"), "{err}");
+
+    // Old generation archived; new record preserved with Observed + process_verified yet unconfirmed.
+    assert!(dir.join("roles/worker/rotations/1/context.json").is_file());
+    let new_rec = setup.record("worker");
+    assert_ne!(
+        new_rec.config.feedback_instance.as_deref(),
+        Some(old_inst.as_str())
+    );
+    assert_eq!(new_rec.accepted, None);
+    assert_eq!(new_rec.request_error.as_deref(), Some("timeout"));
+    assert_eq!(new_rec.phase, Phase::Observed);
+    assert!(new_rec.process_verified);
+
+    // Blind re-rotation against the unconfirmed active record must be refused with 0 stop/launch calls.
+    let stop_calls = Cell::new(0usize);
+    let launch_calls = Cell::new(0usize);
+    let retry_err = team::rotate(
+        &dir,
+        "worker",
+        &mut |_| {
+            stop_calls.set(stop_calls.get() + 1);
+            Err("must not stop".into())
+        },
+        &mut |_, _| {
+            launch_calls.set(launch_calls.get() + 1);
+            Err("must not launch".into())
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        retry_err.contains("unconfirmed launch outcome"),
+        "{retry_err}"
+    );
+    assert_eq!(stop_calls.get(), 0);
+    assert_eq!(launch_calls.get(), 0);
+}
+
+#[test]
+fn rotation_rejects_corrupt_or_mismatched_dispatcher_context_and_target_removed_phases() {
+    let setup = TuiRotateSetup::new();
+    let (checker, rules, store) = write_mock_codex_checker(&setup.base());
+    setup.start(setup.team_with_codex_store(&checker, &rules, &store));
+    let dir = setup.team_dir();
+
+    let stop_calls = Cell::new(0usize);
+    let launch_calls = Cell::new(0usize);
+    let mut no_stop = |_: &Path| -> crewmoor::Result<Record> {
+        stop_calls.set(stop_calls.get() + 1);
+        Err("must not stop".into())
+    };
+    let mut no_launch = |_: Config, _: &Path| -> crewmoor::Result<Record> {
+        launch_calls.set(launch_calls.get() + 1);
+        Err("must not launch".into())
+    };
+
+    // 1. Corrupt dispatcher context.json -> refused before stopping worker.
+    let disp_ctx_path = dir.join("roles/lead/context.json");
+    let orig_disp_ctx = fs::read(&disp_ctx_path).unwrap();
+    fs::write(&disp_ctx_path, b"{not json").unwrap();
+    assert!(team::rotate(&dir, "worker", &mut no_stop, &mut no_launch).is_err());
+
+    // 2. Dispatcher context.json disagrees with dispatcher record feedback_instance.
+    let mut bad_disp_ctx: Value = serde_json::from_slice(&orig_disp_ctx).unwrap();
+    bad_disp_ctx["instance"] = json!("00000000000000000000000000000000");
+    fs::write(&disp_ctx_path, serde_json::to_vec(&bad_disp_ctx).unwrap()).unwrap();
+    let err = team::rotate(&dir, "worker", &mut no_stop, &mut no_launch)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("dispatcher launch record disagrees with role context"),
+        "{err}"
+    );
+    fs::write(&disp_ctx_path, &orig_disp_ctx).unwrap();
+
+    // 3. Dispatcher in TargetRemoved phase -> refused before stopping worker.
+    let mut disp_rec = setup.record("lead");
+    disp_rec.phase = Phase::TargetRemoved;
+    disp_rec.save().unwrap();
+    let err = team::rotate(&dir, "worker", &mut no_stop, &mut no_launch)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("dispatcher is not active"), "{err}");
+    disp_rec.phase = Phase::Observed;
+    disp_rec.save().unwrap();
+
+    // 4. Worker in TargetRemoved phase -> refused before stopping worker.
+    let mut worker_rec = setup.record("worker");
+    worker_rec.phase = Phase::TargetRemoved;
+    worker_rec.save().unwrap();
+    let err = team::rotate(&dir, "worker", &mut no_stop, &mut no_launch)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("uncertain phase (TargetRemoved)"), "{err}");
+
+    assert_eq!(stop_calls.get(), 0);
+    assert_eq!(launch_calls.get(), 0);
+}
+
+#[test]
+fn rotation_reports_archive_failure_progress_and_pre_launch_preparation_failure_accurately() {
+    // 1. Archive failure after stop reports completed stop, archive path/step, and zero launch calls.
+    let setup_arch = TuiRotateSetup::new();
+    let (checker, rules, store) = write_mock_codex_checker(&setup_arch.base());
+    setup_arch.start(setup_arch.team_with_codex_store(&checker, &rules, &store));
+    let dir_arch = setup_arch.team_dir();
+    let rotations_dir = dir_arch.join("roles/worker/rotations");
+    fs::create_dir(&rotations_dir).unwrap();
+    fs::set_permissions(&rotations_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let launch_calls = Cell::new(0usize);
+    let err = team::rotate(
+        &dir_arch,
+        "worker",
+        &mut |root| {
+            let mut record = Record::load(root)?;
+            let _lock = record.lock()?;
+            let old_idx = setup_arch.role_fake.borrow()[&record.config.role];
+            let fakes = setup_arch.fakes.borrow();
+            engine::stop(&mut record, &fakes[old_idx])?;
+            Ok(record)
+        },
+        &mut |_, _| {
+            launch_calls.set(launch_calls.get() + 1);
+            Err("must not launch".into())
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    fs::set_permissions(&rotations_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(err.contains("stopped previous instance"), "{err}");
+    assert!(err.contains("rotations/1"), "{err}");
+    assert!(err.contains("create archive directory"), "{err}");
+    assert!(err.contains("new session not launched"), "{err}");
+    assert!(err.contains("do not retry blindly"), "{err}");
+    assert_eq!(launch_calls.get(), 0);
+
+    // 2. Launch failure before creating new launch/record.json reports pre-launch preparation stage.
+    let setup_prep = TuiRotateSetup::new();
+    let (checker2, rules2, store2) = write_mock_codex_checker(&setup_prep.base());
+    setup_prep.start(setup_prep.team_with_codex_store(&checker2, &rules2, &store2));
+    let dir_prep = setup_prep.team_dir();
+    let err2 = team::rotate(
+        &dir_prep,
+        "worker",
+        &mut |root| {
+            let mut record = Record::load(root)?;
+            let _lock = record.lock()?;
+            let old_idx = setup_prep.role_fake.borrow()[&record.config.role];
+            let fakes = setup_prep.fakes.borrow();
+            engine::stop(&mut record, &fakes[old_idx])?;
+            Ok(record)
+        },
+        &mut |_, _| Err("simulated pre-record failure".into()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err2.contains(
+            "failed during pre-launch preparation before creating roles/worker/launch/record.json"
+        ),
+        "{err2}"
+    );
+    assert!(!err2.contains("new launch record retained at"), "{err2}");
+    assert!(!dir_prep.join("roles/worker/launch/record.json").exists());
 }
