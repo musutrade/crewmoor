@@ -1635,3 +1635,80 @@ fn assert_multi_fragment_repair_blocked(
     assert!(err.contains("refusing to commit repair"), "{err}");
     assert_eq!(std::fs::read(&journal).unwrap(), before);
 }
+
+#[test]
+fn truncated_session_start_native_source_is_not_misclassified_as_rejection() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    let stop = payload(dir.path(), "Stop");
+
+    // Capture a real serialized SessionStart ("startup") line and truncate right at `"native":{"source":"s`.
+    let seed = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    feedback::ingest(
+        dir.path(),
+        &seed.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let start_line =
+        std::fs::read_to_string(instance_root(dir.path(), &seed.instance).join("events.jsonl"))
+            .unwrap();
+    let marker = r#""native":{"source":"s"#;
+    let cut = start_line.find(marker).unwrap() + marker.len();
+    let trunc_start = &start_line.as_bytes()[..cut];
+    assert!(trunc_start.ends_with(marker.as_bytes()));
+
+    // (a) Unterminated tail at `"native":{"source":"s` (no flag): normal Stop append quarantines
+    // the partial tail cleanly and succeeds without false rejection block.
+    let ctx_app = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root_app = instance_root(dir.path(), &ctx_app.instance);
+    let journal_app = root_app.join("events.jsonl");
+    feedback::ingest(
+        dir.path(),
+        &ctx_app.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    assert!(!root_app.join("session-rejected.flag").exists());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal_app)
+        .unwrap()
+        .write_all(trunc_start)
+        .unwrap();
+    feedback::ingest(
+        dir.path(),
+        &ctx_app.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap();
+    feedback::require_unchanged(dir.path(), &ctx_app).unwrap();
+    let view = feedback::show(dir.path(), &ctx_app.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 2);
+    assert_eq!(view["latest_native_event"]["event"], "Stop");
+
+    // (b) Spliced with complete Stop + LF (no flag): repair recovers Stop and quarantines prefix.
+    assert_agent_report_prefix_repairs(dir.path(), &start, trunc_start);
+
+    // (c) Real rejection R spliced after `"native":{"source":"s` + `{` + Stop + LF is STILL blocked.
+    let rejection_json = serde_json::to_vec(&feedback::Event {
+        received_ms: 1_793_976_500_000,
+        source: feedback::REJECTED.into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-other-2".into(),
+        native: json!({"source":"clear","from":"native-hook","associated_session":"claude-native-1"}),
+        summary: None,
+    })
+    .unwrap();
+    let mut with_rej = Vec::new();
+    with_rej.extend_from_slice(trunc_start);
+    with_rej.extend_from_slice(&rejection_json);
+    with_rej.extend_from_slice(b"{");
+    with_rej.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    with_rej.push(b'\n');
+    assert_multi_fragment_repair_blocked(dir.path(), &start, &with_rej);
+}

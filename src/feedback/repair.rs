@@ -367,10 +367,11 @@ enum FieldStep {
 }
 
 fn has_top_level_rejection_source(raw: &[u8]) -> bool {
+    let root = skip_ws(raw, 0);
     let mut pos = 0usize;
     while let Some(offset) = raw[pos..].iter().position(|b| *b == b'{') {
         let obj_start = pos + offset;
-        match scan_object_fields(raw, obj_start + 1) {
+        match scan_object_fields(raw, obj_start + 1, obj_start == root) {
             ObjectScan::Rejection => return true,
             ObjectScan::Resume(next) => pos = next,
         }
@@ -378,11 +379,12 @@ fn has_top_level_rejection_source(raw: &[u8]) -> bool {
     false
 }
 
-fn scan_object_fields(raw: &[u8], mut pos: usize) -> ObjectScan {
+fn scan_object_fields(raw: &[u8], mut pos: usize, mut allow_source: bool) -> ObjectScan {
     while let Some((key, val_pos)) = next_object_field(raw, pos) {
-        if is_rejection_field(raw, &key, val_pos) {
+        if is_rejection_field(raw, &key, val_pos, allow_source) {
             return ObjectScan::Rejection;
         }
+        allow_source |= key == "received_ms";
         match step_after_value(raw, val_pos) {
             FieldStep::Rejection => return ObjectScan::Rejection,
             FieldStep::Comma(next) => pos = next,
@@ -392,8 +394,8 @@ fn scan_object_fields(raw: &[u8], mut pos: usize) -> ObjectScan {
     ObjectScan::Resume(pos)
 }
 
-fn is_rejection_field(raw: &[u8], key: &str, val_pos: usize) -> bool {
-    key == "source" && is_rejection_source_value(raw, val_pos)
+fn is_rejection_field(raw: &[u8], key: &str, val_pos: usize, allow_source: bool) -> bool {
+    allow_source && key == "source" && is_rejection_source_value(raw, val_pos)
 }
 
 fn next_object_field(raw: &[u8], pos: usize) -> Option<(String, usize)> {
