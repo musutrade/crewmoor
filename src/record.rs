@@ -199,7 +199,7 @@ impl Record {
         Lock::take(&self.root)
     }
     /// Host mode shares one server per team, so the binding is per role inside the team's store.
-    fn binding_path(&self) -> PathBuf {
+    pub(crate) fn binding_path(&self) -> PathBuf {
         if self.config.host.is_some() {
             return self
                 .config

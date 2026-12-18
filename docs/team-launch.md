@@ -8,6 +8,7 @@ queue, retry, recovery or role replacement.
 crewmoor team start  /absolute/team.toml /absolute/state
 crewmoor team status /absolute/state/teams/TEAM [--compact|--json]
 crewmoor team bind   /absolute/state/teams/TEAM WORKER_ROLE
+crewmoor team rotate /absolute/state/teams/TEAM WORKER_ROLE [--compact|--json]
 crewmoor team stop   /absolute/state/teams/TEAM
 ```
 
@@ -58,7 +59,9 @@ across both `tui` and `core` teams using local records only:
     `record.json` prove configuration consistency only—not binary trust.
     `team status` **never executes** `checker` unless an independent operator
     anchor (`TOOL_RULE_HOOK_EXECUTABLE`) is set to an absolute executable whose
-    canonical `(st_dev, st_ino, path)` identity matches the configured checker;
+    opened file descriptor `(st_dev, st_ino)` identity (verified via `fstat` on
+    both open descriptors, then executed through `/proc/self/fd/<fd>` without
+    TOCTOU) matches the configured checker;
     otherwise it reports `session_store.status: "unknown"` without spawning any
     subprocess. When independently trusted, it runs read-only
     `codex-session-show` / `session-show` to distinguish `unbound`, `bound`
@@ -164,6 +167,7 @@ environment variable or discovery.
 | `roles/<role>/launch/record.json` | Issue #2 launch | Launch record: handle, admission, process facts |
 | `<team>.<role>.json` | Issue #2 launch | Owner binding of that role's launch record |
 | `roles/<worker>/binding.json` | `team bind` | That worker's pair binding with the dispatcher |
+| `roles/<worker>/rotations/<seq>/` | `team rotate` | Archived prior worker generation (`context.json`, `launch/`, owner binding file, optional `binding.json`, receipts, `tool-policy*`) |
 
 ## Human entry and one dispatcher
 
@@ -509,6 +513,33 @@ file with different `(st_dev, st_ino)`, a changed cwd, or a changed native sessi
 bindings saved before #78 have no image; they keep the exact path comparison and are
 never silently relaxed or rebound.
 
+#### Manual verification and recovery for `process changed; refusing operation` (#62)
+
+When an operation refuses with `process changed; refusing operation`—whether a
+pre-#78 legacy binding without `(st_dev, st_ino)` hit an in-place package
+replacement (`(deleted)` `/proc/<pid>/exe`) or a bound process/executable
+actually changed—do **not** silently edit `binding.json`, rebind over it, or
+auto-resend the refused message:
+
+1. **Preserve evidence**: keep the original `roles/<role>/binding.json`,
+   `binding.json.receipts.jsonl`, launch record, and feedback instance logs
+   untouched.
+2. **Inspect read-only**: check the error's named subject (`bound(<role>) Agent`,
+   `opencode-server`, `opencode-tui`, `core-server`, etc.) and
+   `expected(pid, start_ticks, dev:ino, exe)` vs `actual(...)`, then verify
+   recorded instance, session, and process facts with `crewmoor team status
+   TEAM_DIR --json`, `crewmoor feedback show REGISTRY INSTANCE --summary`, and
+   `crewmoor inspect TEAM_DIR/roles/ROLE/launch` (for OpenCode, also verify the
+   private endpoint's server/TUI/session identity).
+3. **Explicit operator/dispatcher decision**: once the exact cause and task
+   boundary are confirmed, choose one controlled action:
+   - For a **worker** role at a clean handoff boundary: run `crewmoor team
+     rotate TEAM_DIR WORKER_ROLE` (which archives the old generation and
+     launches a fresh session with the current binary/image) followed by
+     `crewmoor team bind TEAM_DIR WORKER_ROLE`;
+   - For the **dispatcher** or a whole-team reset: run `crewmoor team stop
+     TEAM_DIR` and start a new team in a fresh team directory.
+
 `team start` re-checks the runtime version (`runtime_binary --version == runtime_version`)
 and every role's static launch config (including `is_executable(agent_executable)`)
 before creating `<state>/teams/<team>` or any container resource. When the runtime
@@ -697,3 +728,94 @@ identity/session recheck failure returns
   `binding.json` continues delivering messages via `hook-injected`. Live `claude`
   and `codex` terminal UI behavior and Herdr TUI live acceptance remain separate
   authorized verification items.
+
+## Controlled worker session rotation (`team rotate`, Issue #73)
+
+Replace one owned **worker** role's native session at an explicit dispatcher
+handoff boundary without compressing full history or disturbing sibling roles:
+
+```text
+crewmoor team rotate /absolute/TEAM_DIR WORKER_ROLE [--compact|--json]
+crewmoor team bind   /absolute/TEAM_DIR WORKER_ROLE
+```
+
+### Shortest controlled native call chain
+
+1. **Pre-stop validation (fail closed before mutation)**: validates `TEAM_DIR`,
+   `team.json`, and worker-only scope (explicitly rejects `dispatcher`, unknown
+   roles, and unlaunched roles). Verifies the dispatcher is active and passes
+   `Record::guard()`, verifies both dispatcher and worker launch records agree
+   with `team.json`, role `context.json`, feedback registry, and container
+   endpoint/socket inode, rejects workers already in uncertain phases
+   (`UnknownOutcome`, `PartialStop`, `StopIntent`), validates static worker
+   launch/tool-policy configuration, and verifies `runtime_binary --version ==
+   team.runtime_version` on the native CLI path.
+2. **Controlled stop of the previous worker**: reuses `stop_role` (ending any
+   old Codex `session_store` binding, revoking unclaimed Antigravity pending
+   tickets for the old instance, and closing only the worker's owned TUI pane or
+   Core terminal). If stopping fails, cleanup fails, or the record does not
+   reach a stopped phase, `team rotate` aborts immediately, retains
+   `roles/<worker>/` untouched, names the completed step and affected role, and
+   never retries or double-launches.
+3. **Generation archival**: moves the previous generation's active files into
+   1-based `roles/<worker>/rotations/<seq>/` (`context.json`, `launch/`,
+   optional `binding.json`, `binding.json.receipts.jsonl`,
+   `binding.json.receipts.lock`, `tool-policy.json`,
+   `tool-policy-claude-settings.json`, and the role's owner binding file—
+   `roles/<worker>/<team>.json` for `Runtime::Core` or
+   `<TEAM_DIR>/<team>.<worker>.json` for `Runtime::Tui`, preserved from a
+   pre-stop snapshot when `Record::release()` removed the live file). The old
+   `<feedback_registry>/instances/<old_instance>/` directory remains intact as
+   historical evidence; because the new generation receives a fresh `instance`
+   and `binding.json`, late Hook events or receipts from the old session never
+   forward to the dispatcher or attach to new-generation tasks.
+4. **Clean replacement launch**: registers a fresh `feedback_instance` in
+   `roles/<worker>/context.json` and launches a clean native session via
+   `start_role_in_dir` inside the dispatcher's `Shared` TUI workspace or Core
+   App project/space, reusing the worker's full `team.json` configuration
+   (`agent_executable`, `agent_args` including explicit `--model` and
+   `--effort`/`model_reasoning_effort`, `cwd`, `trust_cwd`,
+   `tool_policy`/`session_store`, `initial_prompt`, `opencode`, `label`,
+   `tab_id`, and `message_constraint`), non-blocking `--version` observation,
+   and Antigravity's `CREWMOOR_ANTIGRAVITY_PROMPT_DELAY_MS` deferred prompt
+   delivery. Never uses `resume`/`fork` or replays full history. If launch fails
+   or has an unknown outcome, the new `launch/record.json` evidence is retained
+   and blind retries are refused.
+5. **Re-bind through existing `team bind`**: once the new worker registers its
+   native `SessionStart` (or OpenCode `session.create`), run `crewmoor team bind
+   TEAM_DIR WORKER_ROLE` to write the new `roles/<worker>/binding.json` (with
+   `team_config` pointing to `team.json` so single-envelope
+   `recipient_constraints` stays active), write `<new_instance>/binding-ref.json`,
+   and bind any Codex `session_store` session. Subsequent `team status`, `team
+   allow-rule`, `team compact`, `team rename-tabs`, `team constraint`, `team
+   stop`, and `batch-disband.py` operate cleanly on the active generation across
+   one or more rotations.
+
+### Native client context-usage readability (installed baseline)
+
+Verified read-only on installed versions (`crewmoor 0.1.0`, `hc 0.1.23`,
+`codex-cli 0.179.0`, `2.1.351 (Claude Code)`, `agy 1.6.0`, `opencode v2.6.1`)
+without screen scraping or model estimation:
+
+| Client (installed version) | Formal native source | Readable fields & exact semantics | Not readable / must report `unknown` |
+| --- | --- | --- | --- |
+| Codex (`codex-cli 0.179.0`) | `~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-*-<session_id>.jsonl` | `session_meta.context_window` / `event_msg(token_count).info.model_context_window` (capacity limit); `last_token_usage` (last single-request tokens); `total_token_usage` (cumulative session tokens, distinct from current occupancy); `turn_context` (`model`, `effort`, `cwd`) | Native Hooks carry no token counts; before a `token_count` event, report `unknown` |
+| Claude Code (`2.1.351`) | `~/.claude/projects/<project>/<session_id>.jsonl` (excluding `memory/`) | `assistant.message.usage` (last single-request `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`); `cost-state.modelUsage` (cumulative per-model tokens & cost) | Model context-window capacity limit and occupancy percentage are absent from session JSONL and standard Hooks (`unknown`) |
+| Antigravity CLI (`agy 1.6.0`) | `<appDataDir>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` | Latest `PLANNER_RESPONSE`: `input_tokens`, `cache_read_tokens`, `output_tokens`, `model`, `step_index` (per-step single-request usage) | Context-window capacity limit and occupancy percentage (`unknown`); `agy usage` is account quota, `agy conversations list` is disk size, `agy models` omits window size |
+| OpenCode v2 (`opencode v2.6.1`) | Owned private loopback API (`/api/session/<id>`) / `opencode session export` | `opencode stats` is project/lifetime aggregate only (not current session occupancy) | Per-session current context occupancy & capacity fields are unverified on a live v2.6.1 session (`unknown` unless directly observed with confirmed semantics; never enumerate user sessions) |
+
+### Verification scope & boundaries
+
+- **Dispatcher rotation** is explicitly out of scope for `team rotate`;
+  unexpected `/clear` inside an active session still triggers `session-rejected`
+  halt and is never auto-adopted.
+- **Synthetic regression tests** (`tests/support/team_rotate_checks.rs`,
+  `tests/examples_and_cli.rs`) cover TUI and Core owner-file archival, single
+  and multi-rotation lifecycles, full config/model/effort/guard/constraint
+  preservation, post-rotation `team bind`/`message send`/`status`/`allow-rule`/
+  `compact`/`rename-tabs`/`stop` and `batch-disband.py`, Antigravity ticket
+  revocation + deferred initial prompt, dispatcher/unlaunched/socket-drift
+  refusals, unexpected `/clear` halt, late old-instance event/receipt
+  isolation, and stop/launch failure evidence retention without blind retry.
+- **Real client checks and live rotation acceptance** are recorded separately in
+  the task batch's `evidence/` archive, outside repository `docs/`.

@@ -271,13 +271,17 @@ fn start_member(
     if role.role == team.dispatcher {
         *shared = team.shared(&record)?;
     }
-    let mut summary = json!({"role":role.role,"feedback_instance":record.config.feedback_instance,
+    let summary = role_summary(&role.role, &record);
+    Ok((summary, record))
+}
+pub(super) fn role_summary(role: &str, record: &Record) -> Value {
+    let mut summary = json!({"role":role,"feedback_instance":record.config.feedback_instance,
         "handle":record.handle,"accepted":record.accepted,
         "process_verified":record.process_verified,"phase":record.phase});
     if let Some(error) = &record.request_error {
         summary["request_error"] = json!(error);
     }
-    Ok((summary, record))
+    summary
 }
 fn create(team: &Team, state: &Path) -> Result<PathBuf> {
     crate::config::absolute(state)?;
@@ -299,7 +303,28 @@ fn start_role(
     launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
 ) -> Result<Record> {
     let root = role_dir(dir, &role.role);
-    let context = register_role(team, role, &root, observed.clone())?;
+    new_dir(&root)?;
+    start_role_in_dir(
+        team,
+        role,
+        dir,
+        shared,
+        observed,
+        defer_initial_prompt,
+        launch,
+    )
+}
+pub(super) fn start_role_in_dir(
+    team: &Team,
+    role: &Role,
+    dir: &Path,
+    shared: &Shared,
+    observed: Option<String>,
+    defer_initial_prompt: bool,
+    launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
+) -> Result<Record> {
+    let root = role_dir(dir, &role.role);
+    let context = register_role_in_dir(team, role, &root, observed.clone())?;
     let config = role_launch_config(
         team,
         role,
@@ -313,13 +338,12 @@ fn start_role(
     record_observed_version(&mut record, observed)?;
     Ok(record)
 }
-fn register_role(
+fn register_role_in_dir(
     team: &Team,
     role: &Role,
     root: &Path,
     observed: Option<String>,
 ) -> Result<feedback::Context> {
-    new_dir(root)?;
     let context = feedback::register(&team.feedback_registry, team.registration(role, observed))?;
     let bytes = serde_json::to_vec_pretty(&context)?;
     model::write_new(&root.join("context.json"), &bytes)?;

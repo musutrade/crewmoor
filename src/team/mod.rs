@@ -8,6 +8,7 @@ mod constraint;
 mod generate;
 mod model;
 mod prompt;
+mod rotate;
 mod start;
 mod status;
 mod status_checks;
@@ -31,6 +32,7 @@ pub use constraint::update_constraint;
 pub use generate::validate_template;
 pub use model::{ANTIGRAVITY_START_STAGGER_ENV, AntigravityPacing, Clock, Role, Team};
 pub use prompt::ANTIGRAVITY_PROMPT_DELAY_ENV;
+pub use rotate::{format_compact as format_rotate_compact, rotate, rotate_with_pacing};
 pub use start::{
     ObservedVersions, observe_agent_versions, preflight, start, start_with_pacing,
     start_with_stagger,

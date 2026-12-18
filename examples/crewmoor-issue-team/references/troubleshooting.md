@@ -30,8 +30,25 @@ crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>
 
 Python 多命令脚本经核实需跳过源码静态扫描时附加 `--skip-source`。验证返回 JSON 中的 `rules`、`session_updated` 与 `revision` 并主动回复调度，包括失败或需要用户决定的情况。配置方不可用时报告用户并明确新联系人，不重启或收养已有会话。
 
-## 长批次与异常输出
+## 长批次、受控换班与异常输出
 
-批次交接或上下文接近容量时，对空闲角色运行 `crewmoor team compact TEAM_DIR ROLE`。调度处理 worker，调度自身在空闲前通知配置方代办，配置方反馈结果。命令会核对原生会话与最新 `Stop`，agy 还需明确报告 `fullyIdle: true` 且无待领票据。受理仅说明已提交，拒绝或结果不明时不强制重试。
+- **明确交接边界受控换班（#73，优先于耗时压缩）**：调度收到 worker 业务交接、核对上下文报告（或 `未知`）并确认无在跑工具/待处理审批/未确认发送后，可在交接边界直接换新 worker 会话（仅限 worker，显式拒绝 `dispatcher`；`Stop` 本身不触发换班，不硬编码阈值）：
+  ```bash
+  crewmoor team rotate TEAM_DIR WORKER_ROLE --compact
+  crewmoor team status TEAM_DIR --compact
+  crewmoor team bind TEAM_DIR WORKER_ROLE
+  ```
+  换班自动归档旧代次至 `roles/<worker>/rotations/<seq>/` 并保留旧实例历史日志与 `team.json` 完整配置（模型/effort/cwd/guard/角色约束）；绑定后仅发短交接，不回灌全量历史、不重跑已完成验证。停止或启动失败/结果不明时保留现场证据并回报，绝不盲目重试。
+- **需要保留当前会话压缩时**：对空闲角色运行 `crewmoor team compact TEAM_DIR ROLE`。调度处理 worker，调度自身在空闲前通知配置方代办，配置方反馈结果。命令会核对原生会话与最新 `Stop`，agy 还需明确报告 `fullyIdle: true` 且无待领票据。受理仅说明已提交，拒绝或结果不明时不强制重试。
+- **agy 异常输出**：若 agy 输出末尾空行持续增多，或出现 `<USER_REQUEST>`、`<ADDITIONAL_METADATA>` 等内部标签，暂停向该角色派工。不要把模型续写的 `CM-` 或 `<hc>` 文本当作收件证据。确认原生空闲后再按上面流程换班或压缩，核实会话和交接状态后继续。
 
-若 agy 输出末尾空行持续增多，或出现 `<USER_REQUEST>`、`<ADDITIONAL_METADATA>` 等内部标签，暂停向该角色派工。不要把模型续写的 `CM-` 或 `<hc>` 文本当作收件证据。确认原生空闲后再按上面流程压缩，核实会话和交接状态后继续。
+## 四类故障只读排障对照与进程变更人工恢复（#26 / #62）
+
+全流程禁止自动重试、自动恢复、终端抓屏或静默修改既有 record/binding：
+
+| 故障现象 | 零写入只读诊断命令 | 核查要点 | 人工处置步骤 |
+| --- | --- | --- | --- |
+| Agent 长时间无响应、Hooks 无状态输出 | `crewmoor team status TEAM_DIR --compact`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 看最新原生事件与 agy 待领票据；缺原生状态时保持 `agent_state: unknown` | 确认是否未启动、等审批或卡住；仅在人工/调度确认后介入 |
+| `message send` 返回 `unconfirmed` | `crewmoor message query --compact -- BINDING MESSAGE_ID` | 核对投递回执与反向关联回复；`business_completion` 恒为 `unknown` | **严禁自动重发**；保留原请求与回执并报告一次 |
+| `team bind` 失败或 session 不匹配 | `crewmoor team status TEAM_DIR --json`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 区分未注册、`partial`/`conflict`、原生 `session-rejected` 停派与显式 `feedback report` 拒收 | 未注册待原生事件后重绑；`session-rejected` 立即停派并报告，不自动 rebind/收养 |
+| core 终端与 record 不一致 / `process changed; refusing operation`（#62）/ 已完成日志行损坏（#61） | `crewmoor team status TEAM_DIR --json`、`crewmoor feedback show REGISTRY INSTANCE --summary`、`crewmoor inspect TEAM_DIR/roles/ROLE/launch` | `#62` 核查具体角色/组件及 `expected(pid, start_ticks, dev:ino, exe)` vs `actual(...)`（含旧绑定缺 `dev:ino` 遇包替换 `(deleted)`，或进程/二进制确已变更）；`#61` 核查 `corrupt_line` | 保留原 `binding.json` 与日志（严禁静默 `rebind` 或自动重发）；日志行损坏显式执行 `crewmoor feedback repair REGISTRY INSTANCE`；进程/终端变更由用户或调度在确认边界执行 `crewmoor team rotate` + `team bind`（worker）或 `crewmoor team stop` 后换新团队目录重启 |

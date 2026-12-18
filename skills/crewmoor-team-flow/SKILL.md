@@ -146,6 +146,30 @@ dispatcher 是唯一派工者。worker 等待有效任务后执行，只按已�
 验证日志、真实验收与剩余限制。区分传输受理、本人实际收件、自动测试、独立审计、
 真实原生验收和 CI；不得相互代替。没有可推进事项时结束本轮，等待主动消息。
 
+### 上下文情况报告与调度受控换班（#73）
+
+工作角色（`dev`/`audit`/`release` 等）在正常业务交接时复用既有完成报告，**在正文末尾附一段简短、有来源的本会话上下文情况**，不为换班额外生成长历史摘要或重读全量历史：
+
+- **严格区分口径**：明确标注来源文件/接口，分开写明「单次请求用量」「累计 token」「当前上下文占用」「容量上限／占用比例」，严禁混用。
+- **缺项必须写 `未知`**：没有正式可读入口、字段缺失或语义不可确认时直接写 `未知`（`unknown`），严禁模型估算数字、抓终端画面或扫描全量历史凑数。
+- **各客户端实际安装版本核查口径**（基线核查：`codex-cli 0.179.0`、`2.1.351 (Claude Code)`、`agy 1.6.0`、`opencode v2.6.1`）：
+  - **Codex (`codex-cli 0.179.0`)**：从本会话原生记录 `~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-*-<session_id>.jsonl` 读取 `session_meta.context_window` / `event_msg(token_count).info.model_context_window`（容量上限）、`last_token_usage`（最近单次请求用量）与 `total_token_usage`（累计 token，非当前占用）；未产生 `token_count` 或字段缺失写 `未知`。原生 Hook 不含 token 字段。
+  - **Claude Code (`2.1.351`)**：从本会话记录 `~/.claude/projects/<project>/<session_id>.jsonl`（严禁读 `memory/`）读取 `assistant.message.usage`（最近单次请求用量：`input_tokens` + `cache_creation_input_tokens` + `cache_read_input_tokens` + `output_tokens`）与 `cost-state.modelUsage`（按模型累计 token）；原生会话日志与标准 Hook 未提供模型容量上限与占用比例，须明确写 `容量上限/占用比例：未知`。
+  - **Antigravity CLI (`agy 1.6.0`)**：从本会话日志 `<appDataDir>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` 读取最新 `PLANNER_RESPONSE` 的 `input_tokens` / `cache_read_tokens` / `output_tokens`（单步请求用量）；`agy usage` 为账号配额、`agy conversations list` 为磁盘体积、`agy models` 无上下文窗口列，故 `容量上限/占用比例` 须明确写 `未知`。
+  - **OpenCode v2 (`opencode v2.6.1`)**：`opencode stats` 仅为项目/历史汇总统计而非当前会话上下文；仅当从本次自有的私有本地 API（`/api/session/<id>`）直接观测到明确语义的用量与上限字段时才引用，否则写 `未知`（严禁枚举或读取用户既有 session）。
+
+**调度换班边界与最短受控调用链**：
+
+1. `dispatcher` 仅在收到 worker 明确业务交接、准备分配下一项工作时决定继续原会话或换班。`Stop` 事件本身绝不触发换班；不硬编码 80k/120k 等自动阈值；换班前须确认无在跑工具、待处理审批或结果未明的发送，信息不足时暂不换班并报告缺项。上下文为 `未知` 不阻止调度在已确认任务边界显式换班，但不得宣称达到某阈值。
+2. 受控换班仅限已配置的 **worker 角色**（显式拒绝 `dispatcher`；调度自身换班另行边界处理，不增加第二层调度）：
+   ```bash
+   crewmoor team rotate TEAM_DIR WORKER_ROLE [--compact|--json]
+   # 经只读 team status 确认新会话原生 SessionStart / session.create 已登记后：
+   crewmoor team bind TEAM_DIR WORKER_ROLE
+   ```
+3. `team rotate` 会复用既有 `stop` 闭环停止旧 worker（结束旧 Codex `session_store`、撤销旧 Antigravity 待领票据、关闭自有容器句柄），将旧代次运行文件（`context.json`、`launch/`、owner 绑定文件及若存在的 `binding.json`、`binding.json.receipts.jsonl`、`tool-policy*`）归档至 `roles/<worker>/rotations/<seq>/`，保留 `<feedback_registry>/instances/<old_instance>/` 历史日志不变，并按 `team.json` 原样配置（含显式 `--model`/`--effort`/cwd/guard/`initial_prompt`/`message_constraint`）启动干净新会话（绝不 `resume`/`fork` 或回灌全量历史）。
+4. 换班绑定后，调度只发送短交接（含当前任务目标、必要路径与下一步）；同条消息 `── 角色约束 ──` 继续由 `team.json` 注入；已完成的构建、审计与测试不因换班重跑。若停止或新启动失败/结果不明，立即停止操作、保留原现场或新 `launch/record.json` 证据并报告已完成步骤与受影响角色，绝不盲目重试。活跃会话内意外 `/clear` 仍按第 5 节触发 `session-rejected` 停派，绝不自动收养。
+
 ## 4. Hook 通知与避免循环
 
 Agent 状态仅以实际版本原生 hooks 提供的事实为准。未提供时报告 unknown，
@@ -200,12 +224,25 @@ dispatcher 停止向受影响角色派工，向用户一次说明角色、新旧
 再发送确认消息。已明确授权的独立验收资源按其测试计划清理，不影响真实团队。
 
 ```text
-crewmoor feedback show REGISTRY INSTANCE
+crewmoor feedback show REGISTRY INSTANCE --summary
+crewmoor team status TEAM_DIR --compact
+crewmoor message query --compact -- BINDING MESSAGE_ID
 crewmoor team stop TEAM_DIR
 ```
 
 只结束当前任务明确拥有、返回身份仍匹配的资源；保留现有容器服务和用户资源。
-`feedback show` 是诊断入口，不是轮询调度机制。
+`feedback show` / `team status` / `message query` 是零写入只读诊断入口，不是轮询调度机制。
+
+### 只读排障诊断对照与进程变更人工恢复（#26 / #62）
+
+排障坚持**零自动重试、零自动恢复、零静默修改既有 record 或 binding**：
+
+| 场景 | 只读诊断命令 | 关键事实与边界 | 人工决策步骤 |
+| --- | --- | --- | --- |
+| Agent 长时间无响应、Hooks 无状态输出 | `crewmoor team status TEAM_DIR --compact`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 查看最后原生事件与 Antigravity 待领票据；保持 `agent_state: unknown`，严禁抓终端画面或按进程存活猜状态 | 区分未启动、待审批、运行中或静默异常；仅在用户/调度确认后人工介入 |
+| `message send` 返回 `unconfirmed` | `crewmoor message query --compact -- BINDING MESSAGE_ID` | 核对同一绑定下的投递回执（`channel_accepted`/`unconfirmed`/`rejected_before_submit`/`no_record`）与反向关联回复；`business_completion` 恒为 `unknown` | **严禁自动重发**；保存原请求与回执并报告一次，待人工核实是否已收件再决策 |
+| `team bind` 失败或 session 不匹配 | `crewmoor team status TEAM_DIR --json`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 区分尚未注册原生 session、`binding` `partial`/`conflict`、原生 `session-rejected` 停派（`halt.status=halted`）与显式 `feedback report` 拒收 | 未注册时等待原生事件后再手动 `bind`；发生 `session-rejected` 立即停派并报告，不自动 `rebind` 或收养 |
+| core 终端状态与 record 不一致 / `process changed; refusing operation`（#62）/ 已完成日志行损坏（#61） | `crewmoor team status TEAM_DIR --json`、`crewmoor feedback show REGISTRY INSTANCE --summary`、`crewmoor inspect TEAM_DIR/roles/ROLE/launch` | `#62` 核查报错中的角色/组件与 `expected(pid, start_ticks, dev:ino, exe)` vs `actual(...)`（含旧绑定缺 `dev:ino` 遇包替换 `(deleted)`，或进程/二进制确已变更）；`#61` 核对 `corrupt_line` | 保留原 `binding.json` 与日志，**严禁静默 `rebind` 或自动重发**；日志损坏显式执行 `crewmoor feedback repair REGISTRY INSTANCE`；进程/终端变更由用户或调度在确认边界选择 worker 受控换班（`crewmoor team rotate` + `team bind`）或 `crewmoor team stop` 后换新团队目录重启 |
 
 ## 6. 本批记录与本地技能同步
 
