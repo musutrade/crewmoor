@@ -14,7 +14,7 @@ fn registration(dir: &std::path::Path) -> Registration {
         task: "issue-4".into(),
         cwd: dir.to_path_buf(),
         agent: AgentKind::Claude,
-        agent_version: "2.1.316 (Claude Code)".into(),
+        agent_version: Some("2.1.316 (Claude Code)".into()),
         evidence: Evidence::Synthetic,
         native_session_id: None,
     }
@@ -100,7 +100,7 @@ fn antigravity_hooks_use_the_native_conversation_and_keep_stop_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let mut entry = registration(dir.path());
     entry.agent = AgentKind::Antigravity;
-    entry.agent_version = "1.5.22".into();
+    entry.agent_version = Some("1.5.22".into());
     let context = feedback::register(dir.path(), entry).unwrap();
     let instance = &context.instance;
     let registry = dir.path();
@@ -263,7 +263,7 @@ fn codex_has_its_own_event_set_and_repeated_sessionstart_is_not_ready_or_a_new_i
     let dir = tempfile::tempdir().unwrap();
     let mut config = registration(dir.path());
     config.agent = AgentKind::Codex;
-    config.agent_version = "codex-cli 0.166.0".into();
+    config.agent_version = Some("codex-cli 0.166.0".into());
     let context = feedback::register(dir.path(), config).unwrap();
     for source in ["startup", "resume", "compact"] {
         let mut input = payload(dir.path(), "SessionStart");
@@ -642,4 +642,60 @@ fn antigravity_subagent_hooks_never_enroll_or_halt_bound_root_session() {
         feedback::REJECTED
     );
     assert!(feedback::cli(&["report-to".into()]).is_err());
+}
+
+#[test]
+fn registration_agent_version_is_optional_omitted_when_none_and_keeps_legacy_and_safety_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let omitted: Registration = serde_json::from_value(json!({
+        "team": "feedback-opt",
+        "role": "dev",
+        "task": "issue-124",
+        "cwd": dir.path(),
+        "agent": "codex",
+        "evidence": "synthetic",
+        "native_session_id": null
+    }))
+    .unwrap();
+    assert_eq!(omitted.agent_version, None);
+    let context = feedback::register(dir.path(), omitted).unwrap();
+    let saved_path = dir
+        .path()
+        .join("instances")
+        .join(&context.instance)
+        .join("context.json");
+    let raw: Value = serde_json::from_slice(&std::fs::read(&saved_path).unwrap()).unwrap();
+    assert!(raw["registration"].get("agent_version").is_none());
+    let loaded: feedback::Context =
+        serde_json::from_slice(&std::fs::read(&saved_path).unwrap()).unwrap();
+    assert_eq!(loaded.registration.agent_version, None);
+    let shown = feedback::show(dir.path(), &context.instance).unwrap();
+    assert!(
+        shown["context"]["registration"]
+            .get("agent_version")
+            .is_none()
+    );
+
+    // Historical registration with agent_version stays readable and preserves its value.
+    let legacy: Registration = serde_json::from_value(json!({
+        "team": "feedback-opt",
+        "role": "dev",
+        "task": "issue-124",
+        "cwd": dir.path(),
+        "agent": "claude",
+        "agent_version": "2.1.316 (Claude Code)",
+        "evidence": "synthetic",
+        "native_session_id": null
+    }))
+    .unwrap();
+    let legacy_ctx = feedback::register(dir.path(), legacy).unwrap();
+    assert_eq!(
+        legacy_ctx.registration.agent_version.as_deref(),
+        Some("2.1.316 (Claude Code)")
+    );
+
+    // Non-empty invalid diagnostic text is still rejected.
+    let mut bad = registration(dir.path());
+    bad.agent_version = Some("bad\nversion".into());
+    assert!(feedback::register(dir.path(), bad).is_err());
 }

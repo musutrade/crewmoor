@@ -83,7 +83,7 @@ facts; on `agy 1.5.32`, `/compact` triggers `PreInvocation` with ordinary
 
 ## Task and instance ownership
 
-Global Hook installation is not permission to collect every session. Register a task using an example JSON with real team/role/task, Agent version, canonical cwd and evidence class:
+Global Hook installation is not permission to collect every session. Register a task using an example JSON with real team/role/task, optional diagnostic `agent_version`, canonical cwd and evidence class:
 
 ```text
 crewmoor feedback register /absolute/registry /absolute/registration.json

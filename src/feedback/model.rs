@@ -21,7 +21,8 @@ pub struct Registration {
     pub task: String,
     pub cwd: PathBuf,
     pub agent: AgentKind,
-    pub agent_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
     pub evidence: Evidence,
     pub native_session_id: Option<String>,
 }
@@ -35,7 +36,9 @@ impl Registration {
         crate::config::name(&self.team)?;
         crate::config::name(&self.role)?;
         identifier(&self.task)?;
-        identifier(&self.agent_version)?;
+        if let Some(version) = &self.agent_version {
+            identifier(version)?;
+        }
         crate::config::absolute(&self.cwd)?;
         self.cwd = self.cwd.canonicalize()?;
         if let Some(session) = &self.native_session_id {

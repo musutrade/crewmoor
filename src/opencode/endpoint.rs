@@ -21,7 +21,8 @@ pub struct Endpoint {
     pub session_id: String,
     pub url: String,
     pub password: String,
-    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub launcher: Identity,
     pub server: Identity,
     pub tui: Identity,
@@ -83,12 +84,21 @@ impl Endpoint {
 
     fn verify_server(&self, deadline: Instant) -> Result<()> {
         let info = self.api_before(deadline)?.get("/api/info")?;
-        if info["pid"].as_u64() != Some(u64::from(self.server.pid))
-            || info["version"] != self.version
-        {
-            return Err("private OpenCode server identity/version differs".into());
+        if info["pid"].as_u64() != Some(u64::from(self.server.pid)) {
+            return Err("private OpenCode server PID differs".into());
+        }
+        if let Some(actual) = self.version_changed(&info) {
+            eprintln!(
+                "CrewMoor diagnostic: OpenCode server reported version changed (recorded {:?}, current {:?})",
+                self.version, actual
+            );
         }
         Ok(())
+    }
+
+    pub fn version_changed(&self, info: &Value) -> Option<Option<String>> {
+        let actual = reported_version(info);
+        (actual != self.version).then_some(actual)
     }
 
     fn api_before(&self, deadline: Instant) -> Result<Api> {
@@ -109,4 +119,11 @@ impl Endpoint {
         }
         Ok(())
     }
+}
+
+/// Safely read the optional diagnostic version field from `/api/info`.
+pub(crate) fn reported_version(info: &Value) -> Option<String> {
+    let text = info.get("version").and_then(Value::as_str)?.trim();
+    model::identifier(text).ok()?;
+    Some(text.into())
 }

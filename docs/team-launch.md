@@ -27,14 +27,18 @@ team configurations also work as templates; only factual version/path fields
 are replaced.
 
 Omit `runtime_binary` to look up `herdr` (TUI) or `hc` (core) on the current PATH;
-omit a role's `agent_executable` to look up its explicit Agent kind (`claude` or
-`codex`). An explicit executable is a file path, relative to the invocation cwd
-or absolute. It must exist and be executable: no PATH/default fallback occurs
-for an explicit hint. The selected file is canonicalized, and that same actual
-binary's `--version` supplies `runtime_version` / `agent_version`. Supplied stale
-version strings are replaced. User authentication, tool and proxy configuration
-are preserved; only inherited Agent/container routing markers are removed by the
-existing native-query helper.
+omit a role's `agent_executable` to look up its explicit Agent kind (`claude`,
+`codex`, `opencode`, or `agy`). An explicit `runtime_binary` is canonicalized and
+its `--version` supplies `runtime_version`; supplied stale runtime/server version
+strings are replaced. For Agent roles, `agent_executable` must resolve to an
+existing executable absolute path (no PATH fallback for an explicit hint) and is
+**preserved as its stable entry path without canonicalizing symlinks**, so
+symlink-based Agent upgrades keep working without regenerating `team.toml`.
+Generated team configs omit `agent_version` by default (optional legacy
+`agent_version` fields remain readable as historical metadata only and never gate
+startup). User authentication, tool and proxy configuration are preserved; only
+inherited Agent/container routing markers are removed by the existing native-query
+helper.
 
 For TUI, `[host].socket` is a mandatory explicit selection of an existing server.
 The generator calls `status server --json` on that endpoint and uses its actual
@@ -183,14 +187,12 @@ role = "lead"
 cwd = "/absolute/project"
 agent = "claude"
 agent_executable = "/absolute/bin/claude"
-agent_version = "2.1.318 (Claude Code)"
 
 [[roles]]
 role = "worker"
 cwd = "/absolute/project"
 agent = "codex"
 agent_executable = "/absolute/bin/codex"
-agent_version = "codex-cli 0.166.0"
 agent_args = ["--no-alt-screen"]
 # Optional session-only folder trust for new worktree cwds (Antigravity/Codex only; default false).
 # trust_cwd = true
@@ -443,10 +445,23 @@ file with different `(st_dev, st_ino)`, a changed cwd, or a changed native sessi
 bindings saved before #78 have no image; they keep the exact path comparison and are
 never silently relaxed or rebound.
 
-`team start` re-checks the runtime version and every role's Agent version before it
-creates `<state>/teams/<team>` or any container resource. When a binary upgraded after
-`team generate`, the start stops atomically and names the role with its configured
-and actual version; regenerate the configuration, then start again.
+`team start` re-checks the runtime version (`runtime_binary --version == runtime_version`)
+and every role's static launch config (including `is_executable(agent_executable)`)
+before creating `<state>/teams/<team>` or any container resource. When the runtime
+binary upgraded after `team generate`, or an explicit historical `agent_executable`
+path no longer exists, startup stops atomically before any write (without falling
+back to `PATH`). Agent version numbers no longer block startup: before registering
+and launching roles, `team start` performs one deduplicated, bounded read-only
+`--version` observation per distinct resolved Agent binary and records that
+pre-launch CLI observation in the run's `context.json` (`Registration.agent_version`)
+and `launch/record.json` (`observed_agent_cli_version`), recording `None` if probing
+fails, times out, or returns invalid text, without overwriting `team.json` or
+blocking launch. Actual executable resolution and kernel image `(st_dev, st_ino)`
+capture happen at launch time (`agent_image`, plus `native_image` for OpenCode).
+Synthetic tests in `tests/team_generate.rs` and `tests/upgrade_team.rs` cover
+symlink retention, symlink upgrades between generate and start, broken explicit
+path refusal, and non-blocking version observation; they are synthetic regressions,
+separate from real Agent startup, native Hook delivery, or authored business receipt.
 
 ## Session change halts the team
 

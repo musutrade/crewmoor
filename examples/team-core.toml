@@ -18,7 +18,6 @@ role = "lead"
 cwd = "/absolute/project"
 agent = "claude"
 agent_executable = "/absolute/bin/claude"
-agent_version = "2.1.318 (Claude Code)"
 # Optional: one user-authorized startup prompt before bind, for any supported Agent.
 # Single-line, <=4096 UTF-8 bytes; persisted in config/argv, so no secrets.
 # initial_prompt = "Read the supplied initialization instructions."
@@ -32,7 +31,6 @@ role = "worker"
 cwd = "/absolute/project"
 agent = "codex"
 agent_executable = "/absolute/bin/codex"
-agent_version = "codex-cli 0.166.0"
 agent_args = ["--no-alt-screen"]
 initial_prompt = "You are the worker. Wait for a team message before acting."
 # Optional receiving-role constraint in each envelope (not startup).

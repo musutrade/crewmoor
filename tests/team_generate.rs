@@ -352,16 +352,15 @@ fn tui_stdout_keeps_client_and_server_distinct_and_preserves_exact_task_choices(
     symlink(f.root().join("bin/claude"), &binary_alias).unwrap();
     f.input["roles"][0]["agent_executable"] = json!(binary_alias);
     let out = f.run(&[]);
+    let raw = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(!raw.contains("agent_version"), "{raw}");
     let team = parse(&out);
     assert_choices(&team, &f.input);
     assert_eq!(team.runtime_version, "herdr 0.9.5");
     assert_eq!(team.host.unwrap().server_version, "0.9.4");
-    assert_eq!(team.roles[0].agent_version, "2.1.316 (Claude Code)");
-    assert_eq!(team.roles[1].agent_version, "codex-cli 0.166.0");
-    assert_eq!(
-        team.roles[0].agent_executable,
-        f.root().join("bin/claude").canonicalize().unwrap()
-    );
+    assert_eq!(team.roles[0].agent_version, None);
+    assert_eq!(team.roles[1].agent_version, None);
+    assert_eq!(team.roles[0].agent_executable, binary_alias);
     let queries = fs::read_to_string(f.root().join("bin/herdr.discovery.queries.jsonl")).unwrap();
     assert_eq!(
         queries
@@ -424,8 +423,8 @@ fn antigravity_team_generation_discovers_the_native_agy_binary() {
     role.as_object_mut().unwrap().remove("agent_executable");
     let team = parse(&fixture.run(&[]));
     let worker = team.role("worker").unwrap();
-    assert_eq!(worker.agent_executable, binary.canonicalize().unwrap());
-    assert_eq!(worker.agent_version, "1.5.22");
+    assert_eq!(worker.agent_executable, binary);
+    assert_eq!(worker.agent_version, None);
     assert_eq!(worker.agent, crewmoor::config::AgentKind::Antigravity);
 }
 #[test]
@@ -514,8 +513,8 @@ fn exact_launch_constraints_are_checked_without_changing_caller_cwd_or_args() {
     }
 }
 #[test]
-fn missing_nonexecutable_or_failed_agent_discovery_never_selects_another_agent() {
-    for change in ["missing", "nonexecutable", "version-error", "empty-version"] {
+fn missing_nonexecutable_or_relative_agent_fails_while_version_probe_errors_do_not_block() {
+    for change in ["missing", "nonexecutable", "relative"] {
         let mut f = Fixture::new();
         let path = f.root().join("bin/claude");
         match change {
@@ -523,18 +522,21 @@ fn missing_nonexecutable_or_failed_agent_discovery_never_selects_another_agent()
             "nonexecutable" => {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap()
             }
-            _ => fs::write(
-                path.with_extension("discovery.json"),
-                serde_json::to_vec(&if change == "version-error" {
-                    json!({"version_error":true})
-                } else {
-                    json!({"version":""})
-                })
-                .unwrap(),
-            )
-            .unwrap(),
+            _ => f.input["roles"][0]["agent_executable"] = json!("bin/claude"),
         }
         failed(&f.run(&[]));
+    }
+    for payload in [json!({"version_error": true}), json!({"version": ""})] {
+        let f = Fixture::new();
+        let path = f.root().join("bin/claude");
+        fs::write(
+            path.with_extension("discovery.json"),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+        let team = parse(&f.run(&[]));
+        assert_eq!(team.roles[0].agent_version, None);
+        assert_eq!(team.roles[0].agent_executable, path);
     }
 }
 #[test]
@@ -802,4 +804,29 @@ fn generation_preserves_trust_cwd_and_rejects_unsupported_agents() {
     bad.input["roles"][0]["trust_cwd"] = json!(true);
     failed(&bad.run(&[]));
     server.join().unwrap();
+}
+
+#[test]
+fn generation_keeps_stable_agent_symlinks_on_path_while_canonicalizing_runtime_binary() {
+    let mut f = Fixture::new();
+    let versions = f.root().join("versions/a");
+    fs::create_dir_all(&versions).unwrap();
+    let real_claude = versions.join("claude");
+    fs::rename(f.root().join("bin/claude"), &real_claude).unwrap();
+    let claude_link = f.root().join("bin/claude");
+    symlink(&real_claude, &claude_link).unwrap();
+    let runtime_link = f.root().join("herdr-link");
+    symlink(f.root().join("bin/herdr"), &runtime_link).unwrap();
+    f.input["runtime_binary"] = json!(runtime_link);
+    f.input["roles"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("agent_executable");
+    let team = parse(&f.run(&[]));
+    assert_eq!(team.roles[0].agent_executable, claude_link);
+    assert_eq!(team.roles[0].agent_version, None);
+    assert_eq!(
+        team.runtime_binary,
+        f.root().join("bin/herdr").canonicalize().unwrap()
+    );
 }

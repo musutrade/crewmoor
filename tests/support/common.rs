@@ -26,7 +26,7 @@ pub fn config(base: &Path, runtime: Runtime) -> Config {
         runtime_version: "fixture 1".into(),
         agent: AgentKind::Codex,
         agent_executable: env!("CARGO_BIN_EXE_transport-fixture").into(),
-        agent_version: "fixture 1".into(),
+        agent_version: Some("fixture 1".into()),
         agent_args: Vec::new(),
         app: None,
         app_target: None,

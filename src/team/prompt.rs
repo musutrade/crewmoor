@@ -171,7 +171,7 @@ mod tests {
             runtime_version: "hc 0.1.23".into(),
             agent: AgentKind::Antigravity,
             agent_executable: Path::new("/bin/true").to_path_buf(),
-            agent_version: "1.5.31".into(),
+            agent_version: Some("1.5.31".into()),
             agent_args: Vec::new(),
             app: None,
             app_target: None,

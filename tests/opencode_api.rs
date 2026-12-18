@@ -340,7 +340,7 @@ fn synthetic_endpoint(url: String) -> Result<Endpoint> {
         session_id: "ses_bound_A".into(),
         url,
         password: "private-test-password".into(),
-        version: "opencode v2.2.5".into(),
+        version: Some("opencode v2.2.5".into()),
         launcher: current.clone(),
         server: current.clone(),
         tui: current,
@@ -401,10 +401,36 @@ fn endpoint_verify_fast_response_passes_and_keeps_identity_checks() -> Result<()
         vec!["GET /api/info", "GET /api/session/ses_bound_A"]
     );
 
+    // Version text changes or omitted version on /api/info do not block verification;
+    // version_changed still surfaces the drift for diagnostics.
     server.clear_requests();
-    server.behavior.lock().unwrap().info_body["version"] = json!("opencode v9.9.9");
-    assert!(endpoint.verify(Duration::from_secs(2)).is_err());
-    assert_eq!(server.requests(), vec!["GET /api/info"]);
+    let drifted = json!({"pid": std::process::id(), "version": "opencode v9.9.9"});
+    server.behavior.lock().unwrap().info_body = drifted.clone();
+    assert_eq!(
+        endpoint.version_changed(&drifted),
+        Some(Some("opencode v9.9.9".into()))
+    );
+    let session = endpoint.verify(Duration::from_secs(2))?;
+    assert_eq!(session["id"], "ses_bound_A");
+    assert_eq!(
+        server.requests(),
+        vec!["GET /api/info", "GET /api/session/ses_bound_A"]
+    );
+
+    server.clear_requests();
+    let omitted = json!({"pid": std::process::id()});
+    server.behavior.lock().unwrap().info_body = omitted.clone();
+    assert_eq!(endpoint.version_changed(&omitted), Some(None));
+    assert_eq!(
+        endpoint.version_changed(&json!({"pid": std::process::id(), "version": "bad\nver"})),
+        Some(None)
+    );
+    assert_eq!(
+        endpoint.version_changed(&json!({"pid": std::process::id(), "version": 42})),
+        Some(None)
+    );
+    let session = endpoint.verify(Duration::from_secs(2))?;
+    assert_eq!(session["id"], "ses_bound_A");
 
     server.clear_requests();
     let pid = std::process::id();
@@ -521,7 +547,7 @@ fn register_member(
             task: "synthetic-deadline".into(),
             cwd: cwd.into(),
             agent,
-            agent_version: "opencode v2.2.5".into(),
+            agent_version: Some("opencode v2.2.5".into()),
             evidence: Evidence::Synthetic,
             native_session_id: Some(session_id.into()),
         },

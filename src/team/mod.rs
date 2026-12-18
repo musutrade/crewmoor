@@ -29,7 +29,10 @@ pub use constraint::update_constraint;
 pub use generate::validate_template;
 pub use model::{ANTIGRAVITY_START_STAGGER_ENV, AntigravityPacing, Clock, Role, Team};
 pub use prompt::ANTIGRAVITY_PROMPT_DELAY_ENV;
-pub use start::{preflight, start, start_with_pacing, start_with_stagger};
+pub use start::{
+    ObservedVersions, observe_agent_versions, preflight, start, start_with_pacing,
+    start_with_stagger,
+};
 pub use stop::stop;
 pub use tabs::rename_tabs;
 

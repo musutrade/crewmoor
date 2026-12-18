@@ -276,7 +276,7 @@ fn core_custom_receiver_roles_use_current_constraints_for_codex_and_claude() {
             task: "issue-64".into(),
             cwd: fixture.dir.path().into(),
             agent: kind,
-            agent_version: "synthetic".into(),
+            agent_version: Some("synthetic".into()),
             evidence: crewmoor::feedback::Evidence::Synthetic,
             native_session_id: Some(format!("native-{role}")),
         };

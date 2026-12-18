@@ -20,7 +20,7 @@ The [official TUI LLM index](https://herdr.dev/llms.txt) currently pins stable 0
 
 TUI calls `agent start NAME --kind codex|claude --pane RETURNED_PANE --timeout 5000 -- AGENT_ARGS`. Its existing shell-busy handling and internal readiness wait are reused. CrewMoor does not add a busy loop, ready gate or status adapter. This installed CLI has a two-second busy-retry window; that is not an end-to-end two-second deadline. A slow/unavailable shell may still produce an unknown launch. `NAME` is team-scoped (`<team>-<role>`, or `<role>-<team hash>` beyond Herdr's 32-byte `[a-z][a-z0-9_-]{0,31}`), so two teams with the same role names never collide in one server. The created workspace is labeled with the team (or `workspace_label`), never the owner UUID; its tab and pane carry the role label.
 
-The official start request runs the kind's executable name plus passed arguments ([server implementation](https://github.com/herdrdev/herdr/blob/v0.9.5/src/app/agents.rs#L185)); it has no executable-path override. Configuration pins an executable/version for preflight and checks the resulting kernel executable/cwd once. An unexpected executable is not adopted.
+The official start request runs the kind's executable name plus passed arguments ([server implementation](https://github.com/herdrdev/herdr/blob/v0.9.5/src/app/agents.rs#L185)); it has no executable-path override. Configuration specifies an absolute executable `agent_executable` checked with `is_executable` at preflight (no Agent version equality gate; optional `agent_version` is historical metadata only) and resolves/captures its kernel executable image `(st_dev, st_ino)` and cwd at launch. Single-instance `crewmoor launch` also performs one bounded best-effort pre-launch CLI `--version` observation recorded in `record.json` (`observed_agent_cli_version`, `None` on failure/timeout) without modifying any caller-owned `Registration`. An unexpected executable is not adopted.
 
 On this machine the existing Codex alias already supplies `--no-daemon`. The TUI example passes only `--no-alt-screen`; it does not repeat the alias flag. Tool rule selection adds no startup flags and keeps this native chain. A plain installation without that alias can explicitly configure `--no-daemon` when needed by its verified native launch mode. Core invokes the configured canonical executable directly and retains its existing `--no-daemon` once, including guarded launches. Claude never receives Codex flags. Ordinary `agent_args` retain their Agent-specific whitelist. Optional `initial_prompt` uses Codex/Claude's interactive positional prompt or OpenCode's fixed-session interactive `--prompt`, once on native startup before binding. Its CrewMoor input limits and persistence/secret warning are documented in [team initialization](team-launch.md#optional-initialization-with-initial_prompt). No authorization text or authentication command is generated. TUI rejects control bytes as its official API does. The container performs argument quoting; CrewMoor no longer builds shell command strings.
 
@@ -57,7 +57,8 @@ To place it in Herdr App, also set `app_target` as shown in the
 [App launch guide](app-launch.md). Use the launch state directory with
 `crewmoor inspect` and `crewmoor stop`.
 
-Set `agent_version` to the exact output of `agy --version`. CrewMoor accepts
+`agent_version` is optional diagnostic metadata (omitted by default) and is not
+compared against `agy --version` during launch. CrewMoor accepts
 `--model`, `--effort`, `--mode`, `--add-dir`, `--sandbox`, `--settings`, and
 `--dangerously-skip-permissions`. Setting `trust_cwd = true` on an Antigravity or
 Codex role explicitly passes session-only folder trust for that role's `cwd`

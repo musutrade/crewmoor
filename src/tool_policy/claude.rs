@@ -146,7 +146,7 @@ mod tests {
                 task: "settings-probe".into(),
                 cwd: role.into(),
                 agent: AgentKind::Claude,
-                agent_version: "synthetic".into(),
+                agent_version: Some("synthetic".into()),
                 evidence: Evidence::Synthetic,
                 native_session_id: Some("native-main".into()),
             },

@@ -167,7 +167,7 @@ fn register(dir: &Path, role: &str, agent: AgentKind, session: &str) -> String {
             task: "issue-78".into(),
             cwd: dir.into(),
             agent,
-            agent_version: "synthetic".into(),
+            agent_version: Some("synthetic".into()),
             evidence: Evidence::Synthetic,
             native_session_id: Some(session.into()),
         },

@@ -93,12 +93,10 @@ fn generate(input: Template) -> Result<String> {
     let runtime_binary = executable(input.runtime_binary.as_deref(), command)?;
     let runtime_version = version(&runtime_binary)?;
     let found = connection(&input, &runtime_binary, &runtime_version)?;
-    let mut versions = std::collections::BTreeMap::new();
-    versions.insert(runtime_binary.clone(), runtime_version.clone());
     let roles = input
         .roles
         .into_iter()
-        .map(|item| role(item, &mut versions))
+        .map(role)
         .collect::<Result<Vec<_>>>()?;
     let team = Team {
         team: input.team,
@@ -214,10 +212,7 @@ fn core_version(app: &app::Binding, status: &Value, client: &str) -> Result<Stri
     }
     Ok(server)
 }
-fn role(
-    input: RoleInput,
-    versions: &mut std::collections::BTreeMap<PathBuf, String>,
-) -> Result<Role> {
+fn role(input: RoleInput) -> Result<Role> {
     config::absolute(&input.cwd)?;
     if !input.cwd.is_dir() {
         return Err("role cwd is not an existing directory".into());
@@ -227,17 +222,16 @@ fn role(
         config::validate_trust_cwd(&input.agent, &input.agent_args, &input.cwd)?;
     }
     config::initial_prompt(&input.agent, input.initial_prompt.as_deref())?;
-    let agent_executable = executable(
+    let agent_executable = agent_executable(
         input.agent_executable.as_deref(),
         input.agent.executable_name(),
     )?;
-    let agent_version = cached_version(versions, &agent_executable)?;
     Ok(Role {
         role: input.role,
         cwd: input.cwd,
         agent: input.agent,
         agent_executable,
-        agent_version,
+        agent_version: None,
         agent_args: input.agent_args,
         initial_prompt: input.initial_prompt,
         message_constraint: input.message_constraint,
@@ -248,21 +242,29 @@ fn role(
         trust_cwd: input.trust_cwd,
     })
 }
-fn cached_version(
-    versions: &mut std::collections::BTreeMap<PathBuf, String>,
-    binary: &Path,
-) -> Result<String> {
-    if let Some(found) = versions.get(binary) {
-        return Ok(found.clone());
-    }
-    let found = version(binary)?;
-    versions.insert(binary.to_path_buf(), found.clone());
-    Ok(found)
-}
 fn version(binary: &Path) -> Result<String> {
     let version = native::version(binary)?;
     model::identifier(&version)?;
     Ok(version)
+}
+fn agent_executable(hint: Option<&Path>, default: &str) -> Result<PathBuf> {
+    if let Some(path) = hint {
+        return require_agent_executable(path);
+    }
+    let path = env::var_os("PATH").ok_or("PATH is unset; provide an explicit executable")?;
+    let found = env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(default))
+        .find(|path| crate::fs_util::is_executable(path))
+        .ok_or_else(|| format!("executable {default} not found on PATH"))?;
+    require_agent_executable(&found)
+}
+fn require_agent_executable(path: &Path) -> Result<PathBuf> {
+    config::absolute(path)?;
+    if !crate::fs_util::is_executable(path) {
+        return Err(format!("not an executable file: {}", path.display()).into());
+    }
+    Ok(path.to_path_buf())
 }
 fn executable(hint: Option<&Path>, default: &str) -> Result<PathBuf> {
     if let Some(path) = hint {

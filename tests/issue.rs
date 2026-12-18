@@ -45,7 +45,7 @@ fn instance(dir: &Path) -> String {
         task: "issue-8".into(),
         cwd: dir.to_path_buf(),
         agent: AgentKind::Claude,
-        agent_version: "2.1.316 (Claude Code)".into(),
+        agent_version: Some("2.1.316 (Claude Code)".into()),
         evidence: Evidence::Synthetic,
         native_session_id: None,
     };

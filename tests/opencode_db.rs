@@ -21,7 +21,7 @@ fn snapshot(root: &Path, db: Option<&str>) -> Record {
             task: "synthetic-db-env".into(),
             cwd: root.into(),
             agent: AgentKind::OpenCode,
-            agent_version: "opencode v2.2.5".into(),
+            agent_version: Some("opencode v2.2.5".into()),
             evidence: Evidence::Synthetic,
             native_session_id: None,
         },

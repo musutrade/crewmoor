@@ -565,23 +565,46 @@ fn owned_transport_exec_handshake_and_input_eof_flush_a_real_successful_exit() {
 }
 
 #[test]
-fn each_agent_rejects_wrong_version_and_kernel_executable_without_claiming_launch() {
-    for agent in [AgentKind::Codex, AgentKind::Claude] {
-        let dir = common::directory();
-        let mut cfg = common::config(dir.path(), Runtime::Tui);
-        cfg.agent = agent.clone();
-        cfg.agent_version = "different agent version".into();
-        assert!(native::versions_config(&cfg).is_err());
-        let (dir, mut cfg, fake) = common::setup(Runtime::Tui);
-        cfg.agent = agent;
-        cfg.agent_executable = "/bin/false".into();
-        let root = dir.path().join("i");
-        assert!(engine::launch(cfg, &root, &fake).is_err());
-        let saved = Record::load(&root).unwrap();
-        assert!(!saved.process_verified);
-        assert_eq!(saved.agent_status, "unknown");
-        assert!(saved.binding().is_ok());
+fn each_agent_allows_version_drift_but_still_enforces_runtime_version_and_kernel_executable() {
+    for agent in [
+        AgentKind::Codex,
+        AgentKind::Claude,
+        AgentKind::Antigravity,
+        AgentKind::OpenCode,
+    ] {
+        assert_agent_version_unlocked_and_kernel_checked(agent);
     }
+}
+
+fn assert_agent_version_unlocked_and_kernel_checked(agent: AgentKind) {
+    let dir = common::directory();
+    let mut cfg = common::config(dir.path(), Runtime::Tui);
+    cfg.agent = agent.clone();
+    cfg.agent_version = Some("different agent version".into());
+    assert!(native::versions_config(&cfg).is_ok());
+    cfg.agent_version = None;
+    assert!(native::versions_config(&cfg).is_ok());
+    cfg.runtime_version = "wrong runtime version".into();
+    assert!(native::versions_config(&cfg).is_err());
+
+    let mut invalid = common::config(dir.path(), Runtime::Tui);
+    invalid.agent = agent.clone();
+    invalid.agent_executable = dir.path().join("missing-agent");
+    assert!(invalid.validate().is_err());
+
+    if agent == AgentKind::OpenCode {
+        return;
+    }
+    let (dir, mut cfg, fake) = common::setup(Runtime::Tui);
+    cfg.agent = agent;
+    cfg.agent_version = None;
+    cfg.agent_executable = "/bin/false".into();
+    let root = dir.path().join("i");
+    assert!(engine::launch(cfg, &root, &fake).is_err());
+    let saved = Record::load(&root).unwrap();
+    assert!(!saved.process_verified);
+    assert_eq!(saved.agent_status, "unknown");
+    assert!(saved.binding().is_ok());
 }
 
 #[test]

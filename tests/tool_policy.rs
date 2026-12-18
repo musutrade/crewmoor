@@ -29,7 +29,7 @@ impl Fixture {
                 task: "issue-68".into(),
                 cwd: root.into(),
                 agent: agent.clone(),
-                agent_version: "synthetic".into(),
+                agent_version: Some("synthetic".into()),
                 evidence: Evidence::Synthetic,
                 native_session_id: Some("native-main".into()),
             },

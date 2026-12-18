@@ -264,7 +264,7 @@ fn register_agent(dir: &Path, role: &str, agent: AgentKind, session: &str) -> St
             task: "issue6-step3".into(),
             cwd: dir.to_path_buf(),
             agent,
-            agent_version: "synthetic".into(),
+            agent_version: Some("synthetic".into()),
             evidence: Evidence::Synthetic,
             native_session_id: Some(session.into()),
         },

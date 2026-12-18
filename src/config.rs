@@ -46,7 +46,8 @@ pub struct Config {
     pub runtime_version: String,
     pub agent: AgentKind,
     pub agent_executable: PathBuf,
-    pub agent_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
     #[serde(default)]
     pub agent_args: Vec<String>,
     pub app: Option<crate::app::Binding>,
@@ -182,6 +183,9 @@ impl Config {
         self.validate_agent_options()
     }
     fn validate_agent_options(&self) -> Result<()> {
+        if let Some(version) = &self.agent_version {
+            crate::feedback::model::identifier(version)?;
+        }
         self.validate_tool_guard()?;
         validate_args(&self.agent, &self.agent_args)?;
         if self.trust_cwd {
@@ -294,6 +298,13 @@ impl Config {
         validate_endpoint(self.endpoint_dir.as_deref())?;
         absolute(&self.runtime_binary)?;
         absolute(&self.agent_executable)?;
+        if !crate::fs_util::is_executable(&self.agent_executable) {
+            return Err(format!(
+                "agent executable is missing or not executable: {}",
+                self.agent_executable.display()
+            )
+            .into());
+        }
         if !self.cwd.is_dir() {
             return Err("cwd is not a directory".into());
         }

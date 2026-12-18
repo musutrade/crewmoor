@@ -303,7 +303,7 @@ fn opencode_core_team_app_target_retains_the_private_launch_argv_and_identity() 
     let mut team = setup.team();
     for role in &mut team.roles {
         role.agent = AgentKind::OpenCode;
-        role.agent_version = "opencode v2.2.5".into();
+        role.agent_version = Some("opencode v2.2.5".into());
         role.agent_args.clear();
         role.initial_prompt = Some("single native bootstrap".into());
     }

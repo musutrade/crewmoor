@@ -242,7 +242,7 @@ fn installed_command_quotes_executable_and_registry_as_data_and_reaches_rust_rec
             task: "issue-4".into(),
             cwd: dir.path().into(),
             agent: AgentKind::Claude,
-            agent_version: "2.1.316 (Claude Code)".into(),
+            agent_version: Some("2.1.316 (Claude Code)".into()),
             native_session_id: None,
             evidence: Evidence::Synthetic,
         },

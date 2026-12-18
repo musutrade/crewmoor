@@ -7,5 +7,4 @@ runtime_binary = "/absolute/bin/herdr-core"
 runtime_version = "hc 0.1.15"
 agent = "claude"
 agent_executable = "/absolute/bin/claude"
-agent_version = "2.1.316 (Claude Code)"
 agent_args = []

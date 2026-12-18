@@ -106,16 +106,25 @@ fn respond(stream: &mut TcpStream, status: u16, value: &Value) -> Result<()> {
 }
 fn route(url: &str, method: &str, path: &str, body: Value, created: &mut Value) -> (u16, Value) {
     match (method, path) {
-        ("GET", "/api/info") => (
-            200,
-            json!({"pid":std::process::id(),"version":"2.2.5","urls":[url],"paths":{"tmp":"/fixture"}}),
-        ),
+        ("GET", "/api/info") => (200, info_payload(url)),
         ("POST", "/api/session") => {
             *created = body;
             (200, json!({"data":session("ses_A",created)}))
         }
         _ => session_route(method, path, body, created),
     }
+}
+fn info_payload(url: &str) -> Value {
+    let mut value = json!({"pid":std::process::id(),"urls":[url],"paths":{"tmp":"/fixture"}});
+    match std::env::var("CM_OPENCODE_TEST_INFO_VERSION")
+        .ok()
+        .as_deref()
+    {
+        Some("omit") => {}
+        Some(ver) => value["version"] = json!(ver),
+        None => value["version"] = json!("2.2.5"),
+    }
+    value
 }
 fn session_route(method: &str, path: &str, body: Value, created: &Value) -> (u16, Value) {
     let Some(tail) = path.strip_prefix("/api/session/") else {
