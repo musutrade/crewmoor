@@ -77,8 +77,11 @@ See [Hook installation](docs/agent-feedback.md) and the versioned
 ```bash
 crewmoor team generate /absolute/team-template.toml --output /absolute/team.toml
 crewmoor team start /absolute/team.toml /absolute/state
-# Use the returned team_dir; sample-team/worker are from examples/team-tui.toml.
+# Use the returned team_dir; bind one worker or all unbound workers at once.
 crewmoor team bind /absolute/state/teams/sample-team worker
+crewmoor team bind /absolute/state/teams/sample-team --all
+# Add an exact targeted allow-list entry for a guarded role (syncing active session_store if set):
+crewmoor team allow-rule /absolute/state/teams/sample-team worker -- cargo test --locked --test team
 ```
 
 **Herdr App / herdr-core** (`runtime = "core"`, team config includes `app_target`):

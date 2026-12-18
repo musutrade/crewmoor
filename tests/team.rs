@@ -316,7 +316,10 @@ fn antigravity_role_declares_the_workspace_hook_before_launch() {
     let worker = &mut team.roles[0];
     worker.agent = AgentKind::Antigravity;
     worker.agent_args = strings(&["--model", "gemini-4-neon-high", "--effort", "high"]);
-    worker.tool_policy = Some(rule_selection::policy(&setup.base()));
+    worker.tool_policy = Some(rule_selection::policy(
+        &setup.base(),
+        &AgentKind::Antigravity,
+    ));
     let error = setup.start_config(team.clone()).unwrap_err().to_string();
     assert!(error.contains("needs its workspace hook"));
     assert!(!setup.team_dir().exists());
@@ -516,7 +519,7 @@ fn role_constraint_uses_running_config_without_entering_startup_or_rebinding() {
 fn role_tool_policy_is_bound_to_the_start_context_and_never_injected_into_other_roles() {
     let setup = Setup::new();
     let mut team = setup.team();
-    team.roles[0].tool_policy = Some(rule_selection::policy(setup.dir.path()));
+    team.roles[0].tool_policy = Some(rule_selection::policy(setup.dir.path(), &AgentKind::Codex));
     let mut next = 0;
     team::start(
         team,
@@ -2439,4 +2442,436 @@ fn team_compact_claude_rejects_background_tasks_and_allows_session_crons_only() 
     let res = team::compact(&setup.team_dir(), "lead", &Native).unwrap();
     assert_eq!(res["transport"], "accepted");
     assert_eq!(res["command"], "/compact");
+}
+
+struct MultiSetup {
+    dir: tempfile::TempDir,
+    _listener: UnixListener,
+    socket: std::path::PathBuf,
+    fakes: Vec<common::Fake>,
+}
+impl MultiSetup {
+    fn new() -> Self {
+        let dir = common::directory();
+        let socket = dir.path().join("herdr.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let fakes = (0..3)
+            .map(|index| {
+                let mut fake = common::Fake::default();
+                fake.index = index;
+                fake
+            })
+            .collect();
+        Self {
+            _listener: listener,
+            socket,
+            fakes,
+            dir,
+        }
+    }
+    fn base(&self) -> std::path::PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+    fn team_dir(&self) -> std::path::PathBuf {
+        self.dir.path().join("teams/multi")
+    }
+    fn store(&self) -> std::path::PathBuf {
+        self.base().join("codex-store")
+    }
+    fn start(&self, with_store: bool) {
+        let mut team = self.team(with_store);
+        if with_store {
+            fs::create_dir_all(self.store()).unwrap();
+            let mut pol = rule_selection::policy(&self.base(), &AgentKind::Codex);
+            pol.session_store = Some(self.store());
+            team.roles[1].tool_policy = Some(pol.clone());
+            team.roles[2].tool_policy = Some(pol);
+        }
+        let mut next = 0;
+        team::start(team, self.dir.path(), &mut no_layout, &mut |cfg, root| {
+            let fake = &self.fakes[next];
+            next += 1;
+            engine::launch(cfg, root, fake)
+        })
+        .unwrap();
+    }
+    fn team(&self, codex_dispatcher: bool) -> team::Team {
+        let lead_agent = if codex_dispatcher { "codex" } else { "claude" };
+        let text = format!(
+            r#"team = "multi"
+task = "issue-122"
+runtime = "tui"
+runtime_binary = "{FIXTURE}"
+runtime_version = "herdr 0.9.5"
+feedback_registry = "{base}/registry"
+evidence = "synthetic"
+dispatcher = "lead"
+[host]
+socket = "{socket}"
+server_version = "0.9.4"
+[[roles]]
+role = "dev"
+cwd = "{base}"
+agent = "claude"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+[[roles]]
+role = "audit"
+cwd = "{base}"
+agent = "codex"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+agent_args = ["--no-alt-screen"]
+[[roles]]
+role = "lead"
+cwd = "{base}"
+agent = "{lead_agent}"
+agent_executable = "{FIXTURE}"
+agent_version = "fixture 1"
+"#,
+            base = self.base().display(),
+            socket = self.socket.display(),
+        );
+        let path = self.dir.path().join("multi.toml");
+        fs::write(&path, text).unwrap();
+        team::read(&path).unwrap()
+    }
+    fn fake_for(&self, role: &str) -> &common::Fake {
+        match role {
+            "lead" => &self.fakes[0],
+            "dev" => &self.fakes[1],
+            _ => &self.fakes[2],
+        }
+    }
+    fn write_native_state(&self, bad_audit_pid: bool) {
+        let mut state = json!({"processes":{}});
+        for role in ["lead", "dev", "audit"] {
+            let record = Record::load(&team::launch_root(&self.team_dir(), role)).unwrap();
+            let kind = record.config.agent.executable_name();
+            let fake = self.fake_for(role);
+            let pane = fake.pane_id();
+            let mut agent = json!({
+                "agent": kind, "pane_id": pane,
+                "terminal_id": fake.terminal_id(), "workspace_id": fake.workspace_id()
+            });
+            if kind == "claude" {
+                agent["agent_session"] = json!({"kind": "id", "value": format!("{role}-session")});
+            }
+            let pid = if bad_audit_pid && role == "audit" {
+                Some(std::process::id())
+            } else {
+                common::child_pid(&fake.agent)
+            };
+            state[&pane] = agent;
+            state["processes"][&pane] = json!([{"name": kind, "pid": pid}]);
+        }
+        fs::write(self.socket.with_extension("json"), state.to_string()).unwrap();
+    }
+    fn session_start(&self, role: &str, kind: AgentKind, session: &str) {
+        let ctx: Value = serde_json::from_slice(
+            &fs::read(self.team_dir().join(format!("roles/{role}/context.json"))).unwrap(),
+        )
+        .unwrap();
+        let input = json!({
+            "session_id": session, "cwd": self.base(),
+            "hook_event_name": "SessionStart", "source": "startup"
+        });
+        feedback::ingest(
+            &self.base().join("registry"),
+            ctx["instance"].as_str().unwrap(),
+            &kind,
+            &serde_json::to_vec(&input).unwrap(),
+        )
+        .unwrap();
+    }
+    fn stop(&self) -> crewmoor::Result<Value> {
+        team::stop(&self.team_dir(), &mut |root| {
+            let mut record = Record::load(root)?;
+            let _lock = record.lock()?;
+            let fake = self.fake_for(&record.config.role);
+            engine::stop(&mut record, fake)?;
+            Ok(record)
+        })
+    }
+}
+
+fn read_bindings_store(store: &std::path::Path) -> Value {
+    serde_json::from_slice(&fs::read(store.join("bindings.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn team_bind_all_preflights_atomically_binds_remaining_and_is_idempotent() {
+    let setup = MultiSetup::new();
+    setup.start(false);
+    setup.write_native_state(false);
+    let dir = setup.team_dir();
+
+    // Missing sessions across dispatcher and workers: 0 files written, missing roles listed.
+    let err = team::bind_all(&dir, &Native).unwrap_err().to_string();
+    assert!(
+        err.contains("lead") && err.contains("dev") && err.contains("audit"),
+        "{err}"
+    );
+    assert!(!dir.join("roles/dev/binding.json").exists());
+    assert!(!dir.join("roles/audit/binding.json").exists());
+
+    // Register lead + dev only: audit missing -> still 0 writes.
+    setup.session_start("lead", AgentKind::Claude, "lead-session");
+    setup.session_start("dev", AgentKind::Claude, "dev-session");
+    let err = team::bind_all(&dir, &Native).unwrap_err().to_string();
+    assert!(err.contains("audit"), "{err}");
+    assert!(!dir.join("roles/dev/binding.json").exists());
+
+    // Bind dev individually first, then bind --all binds only audit without overwriting dev.
+    team::bind(&dir, "dev", &Native).unwrap();
+    let dev_before = fs::read(dir.join("roles/dev/binding.json")).unwrap();
+    setup.session_start("audit", AgentKind::Codex, "audit-session");
+    let out = crewmoor_cli(&["team", "bind", dir.to_str().unwrap(), "--all"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bound: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(bound["bound_count"], 1);
+    assert_eq!(bound["dispatcher_session"], "lead-session");
+    assert_eq!(
+        fs::read(dir.join("roles/dev/binding.json")).unwrap(),
+        dev_before
+    );
+    assert!(dir.join("roles/audit/binding.json").exists());
+
+    // Calling bind --all when all workers are already bound is idempotent with 0 writes.
+    let again = team::bind_all(&dir, &Native).unwrap();
+    assert_eq!(again["bound_count"], 0);
+    assert_eq!(again["workers"][0]["status"], "already-bound");
+    assert_eq!(again["workers"][1]["status"], "already-bound");
+}
+
+#[test]
+fn team_bind_all_preflight_rejects_container_mismatch_with_zero_writes() {
+    let setup = MultiSetup::new();
+    setup.start(false);
+    setup.write_native_state(true);
+    setup.session_start("lead", AgentKind::Claude, "lead-session");
+    setup.session_start("dev", AgentKind::Claude, "dev-session");
+    setup.session_start("audit", AgentKind::Codex, "audit-session");
+    let dir = setup.team_dir();
+
+    let err = team::bind_all(&dir, &Native).unwrap_err().to_string();
+    assert!(
+        err.contains("audit") && err.contains("nothing written"),
+        "{err}"
+    );
+    assert!(!dir.join("roles/dev/binding.json").exists());
+    assert!(!dir.join("roles/audit/binding.json").exists());
+}
+
+#[test]
+fn codex_session_store_binds_updates_and_ends_across_team_lifecycle() {
+    let setup = MultiSetup::new();
+    setup.start(true);
+    setup.write_native_state(false);
+    let dir = setup.team_dir();
+
+    // Launch must not inject CLI hooks.PreToolUse or TOOL_RULE_HOOK_* env vars.
+    let audit_calls = setup.fake_for("audit").calls.borrow();
+    assert!(
+        !audit_calls
+            .iter()
+            .flatten()
+            .any(|a| a.contains("hooks.PreToolUse"))
+    );
+    assert!(
+        !audit_calls
+            .iter()
+            .flatten()
+            .any(|a| a.contains("TOOL_RULE_HOOK_"))
+    );
+    drop(audit_calls);
+
+    setup.session_start("lead", AgentKind::Codex, "lead-codex");
+    setup.session_start("dev", AgentKind::Claude, "dev-session");
+    setup.session_start("audit", AgentKind::Codex, "audit-codex");
+
+    // allow-rule before store bind updates file only and reports session_updated=false.
+    let pre = team::allow_rule(
+        &dir,
+        "audit",
+        &strings(&["cargo", "test", "--test", "team"]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(pre["session_updated"], false);
+    assert!(pre["revision"].is_null());
+
+    // bind --all binds both Codex dispatcher and Codex worker in session_store.
+    let bound = team::bind_all(&dir, &Native).unwrap();
+    assert_eq!(bound["bound_count"], 2);
+    let store_doc = read_bindings_store(&setup.store());
+    let audit_key = serde_json::to_string(&("codex", "audit-codex", "audit-codex")).unwrap();
+    let lead_key = serde_json::to_string(&("codex", "lead-codex", "lead-codex")).unwrap();
+    assert_eq!(store_doc["bindings"][&audit_key]["revision"], 1);
+    assert_eq!(store_doc["bindings"][&audit_key]["ended"], false);
+    assert_eq!(store_doc["bindings"][&lead_key]["revision"], 1);
+
+    // allow-rule via CLI updates rules file and bumps active Codex store revision.
+    let out = crewmoor_cli(&[
+        "team",
+        "allow-rule",
+        dir.to_str().unwrap(),
+        "audit",
+        "--skip-source",
+        "--",
+        "python3",
+        "scripts/check.py",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let updated: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(updated["session_updated"], true);
+    assert_eq!(updated["skip_source"], true);
+    assert_eq!(updated["revision"], 2);
+
+    // Broad sweep rejected by checker; existing rules preserved.
+    let bad = team::allow_rule(&dir, "audit", &strings(&["cargo", "test"]), false);
+    assert!(bad.is_err());
+
+    // team stop ends both Codex session store bindings; repeat stop is idempotent.
+    setup.stop().unwrap();
+    let ended_doc = read_bindings_store(&setup.store());
+    assert_eq!(ended_doc["bindings"][&audit_key]["ended"], true);
+    assert_eq!(ended_doc["bindings"][&lead_key]["ended"], true);
+    setup.stop().unwrap();
+
+    // allow-rule after session end updates file only and reports session_updated=false.
+    let post = team::allow_rule(
+        &dir,
+        "audit",
+        &strings(&["cargo", "test", "--test", "tool_policy"]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(post["session_updated"], false);
+    assert!(post["revision"].is_null());
+}
+
+#[test]
+fn codex_session_store_bind_rejects_ended_or_mismatched_and_stop_reports_checker_failure() {
+    let setup = MultiSetup::new();
+    setup.start(true);
+    setup.write_native_state(false);
+    let dir = setup.team_dir();
+    setup.session_start("lead", AgentKind::Codex, "lead-codex");
+    setup.session_start("dev", AgentKind::Claude, "dev-session");
+    setup.session_start("audit", AgentKind::Codex, "audit-codex");
+
+    // Pre-seed mismatched rules for audit in store -> team bind must refuse.
+    let audit_key = serde_json::to_string(&("codex", "audit-codex", "audit-codex")).unwrap();
+    let mismatch = json!({"bindings": { &audit_key: {
+        "scope": "audit-codex", "session": "audit-codex",
+        "rules": "/other/rules.json", "revision": 1, "ended": false
+    }}});
+    fs::write(setup.store().join("bindings.json"), mismatch.to_string()).unwrap();
+    let err = team::bind(&dir, "audit", &Native).unwrap_err().to_string();
+    assert!(err.contains("rules differ"), "{err}");
+
+    // Pre-seed ended binding for audit -> team bind must refuse.
+    let ended = json!({"bindings": { &audit_key: {
+        "scope": "audit-codex", "session": "audit-codex",
+        "rules": setup.base().join("external-rules.json"), "revision": 2, "ended": true
+    }}});
+    fs::write(setup.store().join("bindings.json"), ended.to_string()).unwrap();
+    let err = team::bind(&dir, "audit", &Native).unwrap_err().to_string();
+    assert!(err.contains("already ended"), "{err}");
+
+    // Clear store, bind cleanly (lead reused across two single binds), then force end failure.
+    fs::remove_file(setup.store().join("bindings.json")).unwrap();
+    team::bind(&dir, "dev", &Native).unwrap();
+    team::bind(&dir, "audit", &Native).unwrap();
+    fs::write(setup.store().join("fail-session-end"), "").unwrap();
+    let err = setup.stop().unwrap_err().to_string();
+    assert!(err.contains("team stop incomplete"), "{err}");
+    assert!(err.contains("role cleanup failed"), "{err}");
+    assert!(
+        Record::load(&team::launch_root(&dir, "audit"))
+            .unwrap()
+            .phase
+            .is_stopped()
+    );
+}
+
+#[test]
+fn team_allow_rule_updates_active_opencode_store_and_rejects_unguarded_roles() {
+    let setup = Setup::new();
+    setup.start().unwrap();
+    let dir = setup.team_dir();
+    assert!(
+        team::allow_rule(
+            &dir,
+            "worker",
+            &strings(&["cargo", "test", "--test", "team"]),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        team::allow_rule(
+            &dir,
+            "missing",
+            &strings(&["cargo", "test", "--test", "team"]),
+            false
+        )
+        .is_err()
+    );
+
+    // Set up an OpenCode role record with active session_store binding and verify CAS update.
+    let store = setup.base().join("opencode-store");
+    fs::create_dir(&store).unwrap();
+    let rules = setup.base().join("opencode-rules.json");
+    fs::write(&rules, "{\"entries\":[]}").unwrap();
+    let oc_key = serde_json::to_string(&("opencode", "oc-realm", "oc-ses-1")).unwrap();
+    fs::write(
+        store.join("bindings.json"),
+        json!({"bindings": { &oc_key: {
+            "scope": "oc-realm", "session": "oc-ses-1",
+            "rules": rules, "revision": 1, "ended": false
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut record = setup.record("worker");
+    record.config.agent = AgentKind::OpenCode;
+    record.config.tool_guard = Some(crewmoor::tool_policy::Guard {
+        snapshot: setup.base().join("snap.json"),
+        checker: FIXTURE.into(),
+        rules: Some(rules.clone()),
+        verifier: Some(FIXTURE.into()),
+        codex_args: None,
+        session_store: Some(store),
+        session_scope: Some("oc-realm".into()),
+        settings: None,
+        plugin: Some(setup.base().join("plugin")),
+    });
+    record.save().unwrap();
+    let reg = setup.base().join("registry");
+    let ctx_path = dir.join("roles/worker/context.json");
+    let mut ctx: feedback::Context = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+    ctx.registration.agent = AgentKind::OpenCode;
+    ctx.registration.native_session_id = Some("oc-ses-1".into());
+    fs::write(&ctx_path, serde_json::to_vec(&ctx).unwrap()).unwrap();
+    let _ = reg;
+
+    let res = team::allow_rule(
+        &dir,
+        "worker",
+        &strings(&["cargo", "test", "--test", "team"]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(res["session_updated"], true);
+    assert_eq!(res["revision"], 2);
 }

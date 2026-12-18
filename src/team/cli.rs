@@ -1,12 +1,12 @@
 use super::{
-    AntigravityPacing, Clock, bind, compact, constraint, generate, load, preflight, prompt, read,
-    start, stop, tabs,
+    AntigravityPacing, Clock, allow_rule, bind, bind_all, compact, constraint, generate, load,
+    preflight, prompt, read, start, stop, tabs,
 };
 use crate::{Result, message, record::Record};
 use serde_json::Value;
 use std::{path::Path, time::Instant};
 
-pub(super) const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | bind TEAM_DIR WORKER | stop TEAM_DIR | compact TEAM_DIR ROLE | constraint TEAM_DIR ROLE TEXT_FILE | rename-tabs TEAM_DIR";
+pub(super) const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | bind TEAM_DIR (WORKER|--all) | stop TEAM_DIR | compact TEAM_DIR ROLE | constraint TEAM_DIR ROLE TEXT_FILE | allow-rule TEAM_DIR ROLE [--skip-source] -- ARGV... | rename-tabs TEAM_DIR";
 
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
@@ -28,6 +28,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Result<Value> {
         "stop" => stop_cli(rest),
         "compact" => compact_cli(rest),
         "constraint" => constraint::cli(rest),
+        "allow-rule" => allow_rule::cli(rest),
         "rename-tabs" => tabs::cli(rest),
         _ => Err(USAGE.into()),
     }
@@ -39,13 +40,30 @@ fn start_cli(args: &[String]) -> Result<Value> {
     start_native(config, state)
 }
 fn bind_cli(args: &[String]) -> Result<Value> {
-    let [dir, worker] = args else {
+    let [dir, target] = args else {
         return Err(USAGE.into());
     };
     let dir = Path::new(dir);
-    let result = bind(dir, worker, &message::Native)?;
+    if target == "--all" {
+        return bind_all_cli(dir);
+    }
+    let result = bind(dir, target, &message::Native)?;
     if let Ok(team) = load(dir) {
-        tabs::best_effort_for_roles(dir, &[&team.dispatcher, worker]);
+        tabs::best_effort_for_roles(dir, &[&team.dispatcher, target]);
+    }
+    Ok(result)
+}
+fn bind_all_cli(dir: &Path) -> Result<Value> {
+    let result = bind_all(dir, &message::Native)?;
+    if result["bound_count"].as_u64().unwrap_or(0) > 0
+        && let Ok(team) = load(dir)
+    {
+        let roles: Vec<&str> = team
+            .ordered()
+            .into_iter()
+            .map(|role| role.role.as_str())
+            .collect();
+        tabs::best_effort_for_roles(dir, &roles);
     }
     Ok(result)
 }

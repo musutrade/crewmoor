@@ -1,5 +1,6 @@
 //! Thin team entries over existing launch (#2), feedback registration (#4) and
 //! message binding (#9). One team directory per start; never reused or overwritten.
+mod allow_rule;
 mod bind;
 mod cli;
 mod compact;
@@ -19,7 +20,8 @@ use std::{
     time::Duration,
 };
 
-pub use bind::bind;
+pub use allow_rule::allow_rule;
+pub use bind::{bind, bind_all};
 use cli::USAGE;
 pub use cli::cli;
 pub use compact::compact;

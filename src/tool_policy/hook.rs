@@ -80,33 +80,62 @@ fn legacy_checker() -> Result<std::ffi::OsString> {
     crate::config::absolute(Path::new(&checker))?;
     Ok(checker)
 }
-pub(super) fn forward(command: Command, value: &Value) -> Result<Value> {
-    let (mut child, mut stdout) = legacy_io(command, value)?;
-    wait(&mut child)?;
-    stdout.rewind()?;
-    let bytes = crate::fs_util::read_bounded(&mut stdout, 1_048_576, "checker output")?;
-    Ok(serde_json::from_slice(&bytes)?)
+pub(super) struct RawOutput {
+    pub success: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
 }
-fn legacy_io(mut command: Command, value: &Value) -> Result<(std::process::Child, std::fs::File)> {
+pub(super) fn forward(command: Command, value: &Value) -> Result<Value> {
+    let raw = run_raw(command, value)?;
+    if !raw.success {
+        return Err(checker_error(&raw.stderr).into());
+    }
+    Ok(serde_json::from_slice(&raw.stdout)?)
+}
+pub(super) fn run_raw(command: Command, value: &Value) -> Result<RawOutput> {
+    let (mut child, mut stdout, mut stderr) = legacy_io(command, value)?;
+    let status = wait_status(&mut child, Duration::from_secs(6))?;
+    stdout.rewind()?;
+    stderr.rewind()?;
+    let out = crate::fs_util::read_bounded(&mut stdout, 1_048_576, "checker output")?;
+    let err = crate::fs_util::read_bounded(&mut stderr, 65_536, "checker stderr")?;
+    Ok(RawOutput {
+        success: status.success(),
+        stdout: out,
+        stderr: String::from_utf8_lossy(&err).trim().into(),
+    })
+}
+fn checker_error(stderr: &str) -> String {
+    if stderr.is_empty() {
+        "independent checker failed".into()
+    } else {
+        format!("independent checker failed: {stderr}")
+    }
+}
+fn legacy_io(
+    mut command: Command,
+    value: &Value,
+) -> Result<(std::process::Child, std::fs::File, std::fs::File)> {
     let mut stdin = tempfile::tempfile()?;
     stdin.write_all(&serde_json::to_vec(value)?)?;
     stdin.rewind()?;
     let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
     let child = command
         .stdin(Stdio::from(stdin))
         .stdout(stdout.try_clone()?)
-        .stderr(Stdio::null())
+        .stderr(stderr.try_clone()?)
         .spawn()?;
-    Ok((child, stdout))
+    Ok((child, stdout, stderr))
 }
-fn wait(child: &mut std::process::Child) -> Result<()> {
-    wait_within(child, Duration::from_secs(6))
-}
-fn wait_within(child: &mut std::process::Child, limit: Duration) -> Result<()> {
+fn wait_status(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> Result<std::process::ExitStatus> {
     let start = std::time::Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            return check_status(status);
+            return Ok(status);
         }
         if start.elapsed() >= limit {
             reap_timeout(child);
@@ -115,7 +144,9 @@ fn wait_within(child: &mut std::process::Child, limit: Duration) -> Result<()> {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
-fn check_status(status: std::process::ExitStatus) -> Result<()> {
+#[cfg(test)]
+fn wait_within(child: &mut std::process::Child, limit: Duration) -> Result<()> {
+    let status = wait_status(child, limit)?;
     if !status.success() {
         return Err("independent checker failed".into());
     }

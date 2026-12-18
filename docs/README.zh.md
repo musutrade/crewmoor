@@ -75,8 +75,11 @@ Hook 审阅。仅收集已注册的任务实例；`team bind` 后，worker 的 `
 ```bash
 crewmoor team generate /absolute/team-template.toml --output /absolute/team.toml
 crewmoor team start /absolute/team.toml /absolute/state
-# 使用返回的 team_dir；sample-team/worker 对应 examples/team-tui.toml。
+# 使用返回的 team_dir；可绑定单个 worker 或一次性绑定全部未绑 worker。
 crewmoor team bind /absolute/state/teams/sample-team worker
+crewmoor team bind /absolute/state/teams/sample-team --all
+# 为受限角色原子追加精确定向白名单（若配置了活跃 session_store 会自动 CAS 刷新）：
+crewmoor team allow-rule /absolute/state/teams/sample-team worker -- cargo test --locked --test team
 ```
 
 **Herdr App / herdr-core**（`runtime = "core"`，配置含 `app_target`）：

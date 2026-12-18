@@ -186,7 +186,10 @@ impl Config {
             guard.validate(self)?;
         }
         validate_args(&self.agent, &self.agent_args)?;
-        if self.tool_guard.is_some() && self.agent == AgentKind::Codex {
+        if let Some(guard) = &self.tool_guard
+            && self.agent == AgentKind::Codex
+            && guard.session_store.is_none()
+        {
             crate::tool_policy::codex::validate(&self.agent_args)?;
         }
         if self.trust_cwd {

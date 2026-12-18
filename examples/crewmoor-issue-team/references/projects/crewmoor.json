@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "repo_slug": "crewmoor",
+  "github_repo": "musutrade/crewmoor",
+  "contract_lookup": [
+    "<repo>/.crewmoor/project.json",
+    "<skill>/references/projects/<repo_slug>.json"
+  ],
+  "clean_env": {
+    "description": "运行 tools/quality（verify/check/lint-policy）前剥离宿主机 mbx 注入的 rustc wrapper，并将 $HOME/.cargo/bin 置顶。",
+    "unset": [
+      "RUSTC_WRAPPER",
+      "RUSTC_WORKSPACE_WRAPPER",
+      "CARGO_BUILD_RUSTC_WRAPPER",
+      "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+    ],
+    "prepend_path": [
+      "$HOME/.cargo/bin"
+    ]
+  },
+  "quality_redlines": [
+    "全仓生产函数与测试函数严格满足 CRAP <= 10（拆小函数，建议单函数 CC <= 5）。",
+    "非测试代码禁止 .unwrap()；全仓（含测试）禁止 #[allow(...)] / #[expect(...)] lint 属性豁免。",
+    "examples/ 目录下严禁包含个人硬编码绝对路径，统一使用 ~、$HOME、Path.home()、os.environ 或 shutil.which。"
+  ],
+  "full_gates": [
+    {
+      "name": "quality-verify",
+      "clean_env": true,
+      "command": "cargo +stable run --locked --manifest-path tools/quality/Cargo.toml -- verify"
+    },
+    {
+      "name": "smoke-fmt",
+      "clean_env": false,
+      "command": "cargo +stable fmt --manifest-path tools/smoke/Cargo.toml --all --check"
+    },
+    {
+      "name": "smoke-clippy",
+      "clean_env": false,
+      "command": "cargo +stable clippy --locked --manifest-path tools/smoke/Cargo.toml --all-targets -- -D warnings"
+    },
+    {
+      "name": "smoke-test",
+      "clean_env": false,
+      "command": "cargo +stable test --locked --manifest-path tools/smoke/Cargo.toml"
+    }
+  ],
+  "static_checks_note": "受限角色（dev/audit）可直接运行 cargo fmt --all -- --check、cargo clippy --locked --all-targets -- -D warnings、干净子环境 tools/quality lint-policy Cargo.toml 与已显式放行的定向 cargo test。",
+  "restricted_rules_overrides": {
+    "remove_argv_prefixes": [
+      ["npm"]
+    ],
+    "extra_entries": [
+      {
+        "argv": ["cargo", "run", "--locked", "--manifest-path", "tools/quality/Cargo.toml", "--", "verify"],
+        "label": "禁止非发布角色执行完整质量门禁 verify"
+      },
+      {
+        "argv": ["cargo", "run", "--manifest-path", "tools/quality/Cargo.toml", "--", "verify"],
+        "label": "禁止非发布角色执行完整质量门禁 verify"
+      },
+      {
+        "argv": ["cargo", "run", "--locked", "--manifest-path", "tools/quality/Cargo.toml", "--", "check"],
+        "label": "禁止非发布角色执行质量覆盖率门禁 check"
+      },
+      {
+        "argv": ["cargo", "run", "--manifest-path", "tools/quality/Cargo.toml", "--", "check"],
+        "label": "禁止非发布角色执行质量覆盖率门禁 check"
+      },
+      {
+        "argv": ["cargo", "run", "--", "verify"],
+        "label": "禁止非发布角色执行完整质量门禁 verify"
+      },
+      {
+        "argv": ["cargo", "run", "--", "check"],
+        "label": "禁止非发布角色执行质量覆盖率门禁 check"
+      },
+      {
+        "argv": ["cargo", "run", "verify"],
+        "label": "禁止非发布角色执行完整质量门禁 verify"
+      },
+      {
+        "argv": ["cargo", "run", "check"],
+        "label": "禁止非发布角色执行质量覆盖率门禁 check"
+      }
+    ]
+  },
+  "preflight_probes": {
+    "restricted": [
+      {
+        "command": "cargo test --help",
+        "expect": "deny"
+      }
+    ],
+    "release": [
+      {
+        "command": "cargo clean --help",
+        "expect": "deny"
+      },
+      {
+        "command": "cargo test --help",
+        "expect": "allow"
+      }
+    ]
+  },
+  "pr_merge": {
+    "method": "squash",
+    "forbid_delete_branch_flag": true,
+    "delete_remote_branch_separately": true
+  },
+  "local_release": {
+    "enabled": true,
+    "fast_forward_main": true,
+    "build_argv": ["cargo", "+stable", "build", "--release", "--locked", "--bin", "crewmoor"],
+    "backup_dir": "$HOME/.local/state/crewmoor/backups",
+    "install_targets": [
+      "$HOME/.local/bin/crewmoor",
+      "$HOME/.local/libexec/crewmoor-feedback/crewmoor"
+    ],
+    "file_mode": "0755",
+    "atomic_replace": "同目录临时文件 + chmod 0755 + mv -f 原子替换",
+    "verify_sha256_equal": true,
+    "never_touch": [
+      "$HOME/.gemini/config"
+    ]
+  }
+}

@@ -1,0 +1,90 @@
+{
+  "default_profile": "full",
+  "user_override_rule": "用户显式提出的约束（如不发本机、合并前确认、仅做到本地）始终优先于档位默认值。",
+  "configurator_proxy_authority": {
+    "delegated_without_asking_user": [
+      "在既定 Issue 需求范围与质量门禁内，直接拍板常规技术实现细节与文档/测试组织方式。",
+      "通过 `crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>` 为受限角色授权必要的精确定向测试命令。"
+    ],
+    "escalate_to_user": [
+      "需求范围扩张、功能删减或用户需求本身存在矛盾。",
+      "破坏性兼容变更或放宽质量/安全门禁。",
+      "修改用户全局配置、代理、认证、技能安装目录或信任哈希。",
+      "宿主出现 `Hooks need review` 等需要用户本人审阅的原生信任提示。"
+    ]
+  },
+  "mandatory_gates": {
+    "gate_1_pre_pr_acceptance": {
+      "when": "audit 独立只读审计 PASS 且 release 本地完整门禁 PASS 之后、推送分支与开 PR 之前",
+      "action": "暂停推送与开 PR，由调度通过已核实入口回调配置方进行独立验收，获配置方明确放行后再推进远端动作。"
+    },
+    "gate_2_post_release_verify": {
+      "when": "达到交付终点（合并并完成适用的本机发布）之后、清理临时工作区与解散之前",
+      "action": "由调度回调配置方核验合并/发布结果；获清理指令后各角色清空私有 targets/<role> 并核对 worktree 干净，最后由配置方统一执行 batch-disband.py。"
+    }
+  },
+  "profiles": {
+    "full": {
+      "label": "默认全闭环交付（默认档）",
+      "description": "用户仅给出 Issue 号且未指定终点时默认采用，不再反问交付终点。",
+      "terminal_stage": "disbanded",
+      "stages": [
+        "dev_implement_and_targeted_verify",
+        "audit_readonly_pass",
+        "release_local_full_gates_pass",
+        "gate_1_pre_pr_acceptance",
+        "push_pr_ci_green",
+        "squash_merge_and_delete_remote_branch",
+        "project_local_release_if_defined",
+        "gate_2_post_release_verify",
+        "workers_clean_targets_and_verify_worktrees",
+        "configurator_batch_disband"
+      ],
+      "gates": [
+        "gate_1_pre_pr_acceptance",
+        "gate_2_post_release_verify"
+      ],
+      "requires_pr": true,
+      "auto_merge": true,
+      "local_release": true,
+      "disband_after_verify": true
+    },
+    "pr": {
+      "label": "开发审计门禁至 PR 与 CI 全绿",
+      "description": "含卡点 1 配置方验收，做到开 PR 且 CI 全绿后停下汇报，不自动合并、不执行本机发布。",
+      "terminal_stage": "pr_ci_green",
+      "stages": [
+        "dev_implement_and_targeted_verify",
+        "audit_readonly_pass",
+        "release_local_full_gates_pass",
+        "gate_1_pre_pr_acceptance",
+        "push_pr_ci_green"
+      ],
+      "gates": [
+        "gate_1_pre_pr_acceptance"
+      ],
+      "requires_pr": true,
+      "auto_merge": false,
+      "local_release": false,
+      "disband_after_verify": false
+    },
+    "local": {
+      "label": "本地闭环（开发、审计、完整门禁与配置方验收）",
+      "description": "做到 audit PASS、release 本地完整门禁 PASS 并经配置方验收后停下，不推送远端。",
+      "terminal_stage": "local_verified",
+      "stages": [
+        "dev_implement_and_targeted_verify",
+        "audit_readonly_pass",
+        "release_local_full_gates_pass",
+        "gate_1_pre_pr_acceptance"
+      ],
+      "gates": [
+        "gate_1_pre_pr_acceptance"
+      ],
+      "requires_pr": false,
+      "auto_merge": false,
+      "local_release": false,
+      "disband_after_verify": false
+    }
+  }
+}
