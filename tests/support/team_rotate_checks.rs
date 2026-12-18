@@ -230,18 +230,20 @@ agent_executable = "{FIXTURE}"
         fs::write(self.socket.with_extension("json"), state.to_string()).unwrap();
     }
 
+    fn stop_role_record(&self, root: &Path) -> crewmoor::Result<Record> {
+        let mut record = Record::load(root)?;
+        let _lock = record.lock()?;
+        let old_idx = self.role_fake.borrow()[&record.config.role];
+        let fakes = self.fakes.borrow();
+        engine::stop(&mut record, &fakes[old_idx])?;
+        Ok(record)
+    }
+
     fn rotate_with_fake(&self, worker: &str, new_fake_idx: usize) -> crewmoor::Result<Value> {
         team::rotate(
             &self.team_dir(),
             worker,
-            &mut |root| {
-                let mut record = Record::load(root)?;
-                let _lock = record.lock()?;
-                let old_idx = self.role_fake.borrow()[&record.config.role];
-                let fakes = self.fakes.borrow();
-                engine::stop(&mut record, &fakes[old_idx])?;
-                Ok(record)
-            },
+            &mut |root| self.stop_role_record(root),
             &mut |cfg, root| {
                 self.role_fake
                     .borrow_mut()
@@ -621,6 +623,24 @@ message_constraint = "Core worker constraint"
         )
         .unwrap();
     }
+
+    fn stop_role_record(&self, root: &Path) -> crewmoor::Result<Record> {
+        let mut record = Record::load(root)?;
+        let _lock = record.lock()?;
+        let old_idx = self.role_fake.borrow()[&record.config.role];
+        let fakes = self.fakes.borrow();
+        engine::stop(&mut record, &CoreHost(&fakes[old_idx]))?;
+        Ok(record)
+    }
+
+    fn rotate_worker(&self, worker: &str, new_fake_idx: usize) -> crewmoor::Result<Value> {
+        team::rotate(
+            &self.team_dir(),
+            worker,
+            &mut |root| self.stop_role_record(root),
+            &mut |cfg, root| self.launch_core(cfg, root, new_fake_idx),
+        )
+    }
 }
 
 struct CoreTransport<'a>(&'a CoreRotateSetup);
@@ -645,6 +665,66 @@ impl Transport for CoreTransport<'_> {
     }
 }
 
+fn assert_core_archive(arch: &Path) {
+    // Core owner binding file is roles/<worker>/<team>.json.
+    for expected in [
+        "context.json",
+        "launch/record.json",
+        "rot-core.json",
+        "binding.json",
+        "binding.json.receipts.jsonl",
+    ] {
+        assert!(
+            arch.join(expected).is_file(),
+            "missing core archive {expected}"
+        );
+    }
+}
+
+fn assert_core_rename_tabs(dir: &Path, lead_handle: &str, worker_handle: &str) {
+    let mut doc = json!({
+        "version": 1,
+        "value": {
+            "spaces": [{
+                "id": "sp-existing",
+                "tabs": [{
+                    "id": "tb-existing",
+                    "name": "old",
+                    "root": {
+                        "children": [
+                            {"content": {"terminal": lead_handle}},
+                            {"content": {"terminal": worker_handle}}
+                        ]
+                    }
+                }]
+            }]
+        }
+    });
+    let renamed = team::rename_tabs(dir, &mut |method, params| match method {
+        "server.status" => Ok(json!({"core": {"id": "own-core"}})),
+        "doc.get" => Ok(doc.clone()),
+        "doc.set" => {
+            doc["version"] = json!(2);
+            doc["value"] = params["value"].clone();
+            Ok(json!({"version": 2}))
+        }
+        _ => Err("unexpected rpc".into()),
+    })
+    .unwrap();
+    assert_eq!(renamed["version"], 2);
+}
+
+fn assert_core_project_placement_rotation() {
+    let proj_setup = CoreRotateSetup::new(true);
+    proj_setup.start();
+    let disp_project = proj_setup.record("lead").project.unwrap();
+    proj_setup.rotate_worker("worker", 2).unwrap();
+    let worker_project = proj_setup.record("worker").project.unwrap();
+    assert_eq!(worker_project.id, disp_project.id);
+    assert_eq!(worker_project.space_id, disp_project.space_id);
+    assert_ne!(worker_project.tab_id, disp_project.tab_id);
+}
+
 #[test]
 fn core_worker_rotation_archives_core_owner_file_reuses_app_placement_and_supports_rename_tabs_and_stop()
  {
@@ -666,35 +746,9 @@ fn core_worker_rotation_archives_core_owner_file_reuses_app_placement_and_suppor
     };
     message::send_with_receipts(&binding_path, &b1, &msg1, &transport).unwrap();
 
-    let rot = team::rotate(
-        &dir,
-        "worker",
-        &mut |root| {
-            let mut record = Record::load(root)?;
-            let _lock = record.lock()?;
-            let old_idx = setup.role_fake.borrow()[&record.config.role];
-            let fakes = setup.fakes.borrow();
-            engine::stop(&mut record, &CoreHost(&fakes[old_idx]))?;
-            Ok(record)
-        },
-        &mut |cfg, root| setup.launch_core(cfg, root, 2),
-    )
-    .unwrap();
+    let rot = setup.rotate_worker("worker", 2).unwrap();
     assert_eq!(rot["rotation"], 1);
-    let arch = dir.join("roles/worker/rotations/1");
-    // Core owner binding file is roles/<worker>/<team>.json.
-    for expected in [
-        "context.json",
-        "launch/record.json",
-        "rot-core.json",
-        "binding.json",
-        "binding.json.receipts.jsonl",
-    ] {
-        assert!(
-            arch.join(expected).is_file(),
-            "missing core archive {expected}"
-        );
-    }
+    assert_core_archive(&dir.join("roles/worker/rotations/1"));
     assert!(dir.join("roles/worker/rot-core.json").is_file());
     let new_handle = setup.record("worker").handle.unwrap();
     setup.session_start("worker", AgentKind::Codex, "worker-c2");
@@ -713,63 +767,12 @@ fn core_worker_rotation_archives_core_owner_file_reuses_app_placement_and_suppor
         "Core worker constraint"
     );
 
-    // rename-tabs works against the rotated worker handle.
-    let mut doc = json!({
-        "version": 1,
-        "value": {
-            "spaces": [{
-                "id": "sp-existing",
-                "tabs": [{
-                    "id": "tb-existing",
-                    "name": "old",
-                    "root": {
-                        "children": [
-                            {"content": {"terminal": setup.record("lead").handle.unwrap()}},
-                            {"content": {"terminal": new_handle}}
-                        ]
-                    }
-                }]
-            }]
-        }
-    });
-    let renamed = team::rename_tabs(&dir, &mut |method, params| match method {
-        "server.status" => Ok(json!({"core": {"id": "own-core"}})),
-        "doc.get" => Ok(doc.clone()),
-        "doc.set" => {
-            doc["version"] = json!(2);
-            doc["value"] = params["value"].clone();
-            Ok(json!({"version": 2}))
-        }
-        _ => Err("unexpected rpc".into()),
-    })
-    .unwrap();
-    assert_eq!(renamed["version"], 2);
-
+    assert_core_rename_tabs(&dir, &setup.record("lead").handle.unwrap(), &new_handle);
     let st = team::status(&dir).unwrap();
     assert!(!st.incomplete);
 
     // Core project placement also preserves shared.project on rotation.
-    let proj_setup = CoreRotateSetup::new(true);
-    proj_setup.start();
-    let disp_project = proj_setup.record("lead").project.unwrap();
-    team::rotate(
-        &proj_setup.team_dir(),
-        "worker",
-        &mut |root| {
-            let mut record = Record::load(root)?;
-            let _lock = record.lock()?;
-            let old_idx = proj_setup.role_fake.borrow()[&record.config.role];
-            let fakes = proj_setup.fakes.borrow();
-            engine::stop(&mut record, &CoreHost(&fakes[old_idx]))?;
-            Ok(record)
-        },
-        &mut |cfg, root| proj_setup.launch_core(cfg, root, 2),
-    )
-    .unwrap();
-    let worker_project = proj_setup.record("worker").project.unwrap();
-    assert_eq!(worker_project.id, disp_project.id);
-    assert_eq!(worker_project.space_id, disp_project.space_id);
-    assert_ne!(worker_project.tab_id, disp_project.tab_id);
+    assert_core_project_placement_rotation();
 }
 
 #[test]
@@ -1112,14 +1115,7 @@ fn rotation_stop_or_launch_failure_retains_evidence_and_refuses_blind_retry() {
     let err2 = team::rotate(
         &dir_launch,
         "worker",
-        &mut |root| {
-            let mut record = Record::load(root)?;
-            let _lock = record.lock()?;
-            let old_idx = setup_launch.role_fake.borrow()[&record.config.role];
-            let fakes = setup_launch.fakes.borrow();
-            engine::stop(&mut record, &fakes[old_idx])?;
-            Ok(record)
-        },
+        &mut |root| setup_launch.stop_role_record(root),
         &mut |cfg, root| {
             launch_attempts.set(launch_attempts.get() + 1);
             let fakes = setup_launch.fakes.borrow();
@@ -1389,14 +1385,7 @@ fn rotation_reports_archive_failure_progress_and_pre_launch_preparation_failure_
     let err = team::rotate(
         &dir_arch,
         "worker",
-        &mut |root| {
-            let mut record = Record::load(root)?;
-            let _lock = record.lock()?;
-            let old_idx = setup_arch.role_fake.borrow()[&record.config.role];
-            let fakes = setup_arch.fakes.borrow();
-            engine::stop(&mut record, &fakes[old_idx])?;
-            Ok(record)
-        },
+        &mut |root| setup_arch.stop_role_record(root),
         &mut |_, _| {
             launch_calls.set(launch_calls.get() + 1);
             Err("must not launch".into())
@@ -1421,14 +1410,7 @@ fn rotation_reports_archive_failure_progress_and_pre_launch_preparation_failure_
     let err2 = team::rotate(
         &dir_prep,
         "worker",
-        &mut |root| {
-            let mut record = Record::load(root)?;
-            let _lock = record.lock()?;
-            let old_idx = setup_prep.role_fake.borrow()[&record.config.role];
-            let fakes = setup_prep.fakes.borrow();
-            engine::stop(&mut record, &fakes[old_idx])?;
-            Ok(record)
-        },
+        &mut |root| setup_prep.stop_role_record(root),
         &mut |_, _| Err("simulated pre-record failure".into()),
     )
     .unwrap_err()
