@@ -141,9 +141,9 @@ fn repair_if_needed(root: &Path) -> Result<Value> {
 pub(super) fn quarantine_partial_tail(root: &Path, tail: &[u8]) -> Result<PathBuf> {
     let dir = root.join("quarantine");
     model::private_dir(&dir)?;
+    let ts = now()?;
     let name = format!(
-        "partial-tail-{}-{}.raw",
-        now()?,
+        "partial-tail-{ts}-{}.raw",
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
     let path = dir.join(name);
@@ -559,9 +559,9 @@ fn write_report_file(qdir: &Path, report: &Value) -> Result<()> {
 fn create_quarantine_dir(root: &Path) -> Result<PathBuf> {
     let parent = root.join("quarantine");
     model::private_dir(&parent)?;
+    let ts = now()?;
     let dir = parent.join(format!(
-        "repair-{}-{}",
-        now()?,
+        "repair-{ts}-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
     model::private_dir(&dir)?;
