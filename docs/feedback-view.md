@@ -90,3 +90,24 @@ and halt paths. `tests/message.rs` verifies ordinary content is never decoded;
 `tests/core_message.rs` checks authored and Hook views with the existing native
 core send parameters. These are synthetic tests. Actual receipt evidence is
 kept with the task's batch records, outside this documentation.
+
+## Read-only diagnostic matrix (Issue #26)
+
+CrewMoor pairs its feedback journals with strictly zero-write, lock-free CLI
+primitives (`team status`, `feedback show --summary`, `message query`) and
+explicit manual intervention entries (`feedback repair`, `team rotate`,
+`team stop`). Diagnostics never auto-retry, auto-recover, scrape terminal
+screens, or silently mutate records/bindings:
+
+| Symptom | Read-only commands | Native facts checked | Explicit manual action |
+| --- | --- | --- | --- |
+| Agent silent / no Hook status output | `crewmoor team status TEAM_DIR --compact`, `crewmoor feedback show REGISTRY INSTANCE --summary` | Latest native Hook/SSE event, Antigravity unclaimed pending tickets; `agent_state` stays `unknown` when native Hooks do not report it | Distinguish unlaunched, awaiting approval, working, or stalled; intervene only after operator/dispatcher confirmation |
+| `message send` returns `unconfirmed` | `crewmoor message query --compact -- BINDING MESSAGE_ID` | Sibling receipt log delivery history (`channel_accepted`, `unconfirmed`, `rejected_before_submit`, `no_record`) and reverse-direction replies (`business_completion: "unknown"`) | **Never auto-resend**; preserve original request and receipt, verify receipt once before deciding next step |
+| `team bind` fails or session mismatches | `crewmoor team status TEAM_DIR --json`, `crewmoor feedback show REGISTRY INSTANCE --summary` | Unregistered native session vs `binding` `partial`/`conflict` vs `halt.status: "halted"` (`session-rejected.flag` / native-hook `session-rejected`) vs explicit `feedback report` rejection | Wait for initial registration before manual `team bind`; halt dispatch immediately on `session-rejected` without auto-rebind or adoption |
+| Core terminal vs record mismatch / `process changed` (#62) / corrupt completed journal line (#61) | `crewmoor team status TEAM_DIR --json`, `crewmoor feedback show REGISTRY INSTANCE --summary`, read-only check of `record.json`/`binding.json` and live `/proc` identity | Named process subject & `expected(pid, start_ticks, dev:ino, exe)` vs `actual(...)` (including `(deleted)`), or `corrupt_line` with `incomplete: true` | Keep original `binding.json` and logs; run `crewmoor feedback repair REGISTRY INSTANCE` for corrupt journal lines, or explicitly choose `crewmoor team rotate` + `team bind` (worker) or `crewmoor team stop` + fresh team directory |
+
+Note: `crewmoor inspect` is **not** a zero-write read-only command—it locks and
+mutates `launch/record.json` (`Observed` on success; `UnknownOutcome` with
+`process_verified = false` on failure, which alters preserved evidence and
+blocks subsequent `team rotate`). Reserve it for explicitly authorized
+state-updating operations only.

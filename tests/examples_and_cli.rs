@@ -178,6 +178,10 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
         "{team_stdout}"
     );
     assert!(
+        team_stdout.contains("rotate TEAM_DIR WORKER [--compact|--json]"),
+        "{team_stdout}"
+    );
+    assert!(
         team_stdout.contains("allow-rule TEAM_DIR ROLE [--skip-source] -- ARGV..."),
         "{team_stdout}"
     );
@@ -339,6 +343,13 @@ fn batch_prepare_and_disband_scripts_prepare_reject_dirty_and_clean_disband() {
     assert_disband_rejects_modified_hook(&env, &team_dir, batch_dir, &stop_log);
     assert_disband_rejects_feedback_failure(&env, &team_dir, batch_dir);
 
+    // Ensure batch-disband.py stays compatible when archived rotations exist under a worker role.
+    fs::create_dir_all(team_dir.join("roles/audit/rotations/1/launch")).unwrap();
+    fs::write(
+        team_dir.join("roles/audit/rotations/1/context.json"),
+        r#"{"instance":"inst-0"}"#,
+    )
+    .unwrap();
     let clean = env.run_disband(
         &team_dir,
         batch_dir,

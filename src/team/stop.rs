@@ -20,7 +20,7 @@ pub fn stop(dir: &Path, operate: &mut impl FnMut(&Path) -> Result<Record>) -> Re
     }
     Ok(summary)
 }
-fn stop_role(
+pub(super) fn stop_role(
     team: &Team,
     dir: &Path,
     role: &str,

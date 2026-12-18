@@ -10,6 +10,8 @@ mod rule_selection;
 mod team_core_checks;
 #[path = "support/team_opencode_checks.rs"]
 mod team_opencode_checks;
+#[path = "support/team_rotate_checks.rs"]
+mod team_rotate_checks;
 #[path = "support/team_status_checks.rs"]
 mod team_status_checks;
 use crewmoor::{
