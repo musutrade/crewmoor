@@ -467,7 +467,8 @@ fn assert_prepared_batch(manifest: &serde_json::Value, batch_dir: &Path) {
     assert!(template.contains("session_store ="));
     assert!(batch_dir.join("worktrees/dev/.agents/hooks.json").is_file());
     let brief = fs::read_to_string(batch_dir.join("brief.md")).unwrap();
-    assert!(brief.contains("强制卡点 1") && brief.contains("强制卡点 2"));
+    assert!(brief.contains("强制卡点 1"));
+    assert!(brief.contains("强制卡点 2"));
 }
 
 fn seed_mock_team_dir(
@@ -878,5 +879,6 @@ fn assert_prepare_profiles_and_issue_mismatch(env: &ScriptEnv, root: &Path) {
         String::from_utf8_lossy(&local_out.stderr)
     );
     let nn_brief = fs::read_to_string(root.join("nullnum-state/batches/nn122/brief.md")).unwrap();
-    assert!(nn_brief.contains("issues/122.md") && !nn_brief.contains("issues/None.md"));
+    assert!(nn_brief.contains("issues/122.md"));
+    assert!(!nn_brief.contains("issues/None.md"));
 }

@@ -2608,10 +2608,9 @@ fn team_bind_all_preflights_atomically_binds_remaining_and_is_idempotent() {
 
     // Missing sessions across dispatcher and workers: 0 files written, missing roles listed.
     let err = team::bind_all(&dir, &Native).unwrap_err().to_string();
-    assert!(
-        err.contains("lead") && err.contains("dev") && err.contains("audit"),
-        "{err}"
-    );
+    assert!(err.contains("lead"), "{err}");
+    assert!(err.contains("dev"), "{err}");
+    assert!(err.contains("audit"), "{err}");
     assert!(!dir.join("roles/dev/binding.json").exists());
     assert!(!dir.join("roles/audit/binding.json").exists());
 
@@ -2659,10 +2658,8 @@ fn team_bind_all_preflight_rejects_container_mismatch_with_zero_writes() {
     let dir = setup.team_dir();
 
     let err = team::bind_all(&dir, &Native).unwrap_err().to_string();
-    assert!(
-        err.contains("audit") && err.contains("nothing written"),
-        "{err}"
-    );
+    assert!(err.contains("audit"), "{err}");
+    assert!(err.contains("nothing written"), "{err}");
     assert!(!dir.join("roles/dev/binding.json").exists());
     assert!(!dir.join("roles/audit/binding.json").exists());
 }
@@ -2679,10 +2676,8 @@ fn team_bind_all_attributes_dispatcher_process_mismatch_to_dispatcher_with_zero_
 
     let err = team::bind_all(&dir, &Native).unwrap_err().to_string();
     assert!(err.contains("(nothing written): lead: "), "{err}");
-    assert!(
-        !err.contains("; dev:") && !err.contains("; audit:"),
-        "{err}"
-    );
+    assert!(!err.contains("; dev:"), "{err}");
+    assert!(!err.contains("; audit:"), "{err}");
     assert!(!dir.join("roles/dev/binding.json").exists());
     assert!(!dir.join("roles/audit/binding.json").exists());
 }
