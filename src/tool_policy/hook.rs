@@ -95,15 +95,17 @@ pub(super) fn forward(command: Command, value: &Value) -> Result<Value> {
 pub(super) fn run_raw(command: Command, value: &Value) -> Result<RawOutput> {
     let (mut child, mut stdout, mut stderr) = legacy_io(command, value)?;
     let status = wait_status(&mut child, Duration::from_secs(6))?;
-    stdout.rewind()?;
-    stderr.rewind()?;
-    let out = crate::fs_util::read_bounded(&mut stdout, 1_048_576, "checker output")?;
-    let err = crate::fs_util::read_bounded(&mut stderr, 65_536, "checker stderr")?;
+    let out = read_output_file(&mut stdout, 1_048_576, "checker output")?;
+    let err = read_output_file(&mut stderr, 65_536, "checker stderr")?;
     Ok(RawOutput {
         success: status.success(),
         stdout: out,
         stderr: String::from_utf8_lossy(&err).trim().into(),
     })
+}
+fn read_output_file(file: &mut std::fs::File, limit: u64, label: &str) -> Result<Vec<u8>> {
+    file.rewind()?;
+    crate::fs_util::read_bounded(file, limit, label)
 }
 fn checker_error(stderr: &str) -> String {
     if stderr.is_empty() {
@@ -116,17 +118,23 @@ fn legacy_io(
     mut command: Command,
     value: &Value,
 ) -> Result<(std::process::Child, std::fs::File, std::fs::File)> {
-    let mut stdin = tempfile::tempfile()?;
-    stdin.write_all(&serde_json::to_vec(value)?)?;
-    stdin.rewind()?;
-    let stdout = tempfile::tempfile()?;
-    let stderr = tempfile::tempfile()?;
+    let stdin = write_stdin_file(value)?;
+    let (stdout, stderr) = open_pipe_pair()?;
     let child = command
         .stdin(Stdio::from(stdin))
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .spawn()?;
     Ok((child, stdout, stderr))
+}
+fn write_stdin_file(value: &Value) -> Result<std::fs::File> {
+    let mut stdin = tempfile::tempfile()?;
+    stdin.write_all(&serde_json::to_vec(value)?)?;
+    stdin.rewind()?;
+    Ok(stdin)
+}
+fn open_pipe_pair() -> Result<(std::fs::File, std::fs::File)> {
+    Ok((tempfile::tempfile()?, tempfile::tempfile()?))
 }
 fn wait_status(
     child: &mut std::process::Child,

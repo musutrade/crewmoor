@@ -79,19 +79,22 @@ fn end_codex_store(
     role: &str,
     ctx: &crate::feedback::Context,
 ) -> Result<()> {
-    let root = launch_root(dir, role);
-    if !root.join("record.json").exists() {
-        return Ok(());
-    }
-    let record = Record::load(&root)?;
-    let Some(guard) = &record.config.tool_guard else {
+    let Some(guard) = codex_store_guard(dir, role)? else {
         return Ok(());
     };
-    if !guard.codex_uses_store(&record.config.agent) {
-        return Ok(());
-    }
     let Some(session) = crate::feedback::registered_session(&team.feedback_registry, ctx)? else {
         return Ok(());
     };
-    crate::tool_policy::end_codex(guard, &session)
+    crate::tool_policy::end_codex(&guard, &session)
+}
+fn codex_store_guard(dir: &Path, role: &str) -> Result<Option<crate::tool_policy::Guard>> {
+    let root = launch_root(dir, role);
+    if !root.join("record.json").exists() {
+        return Ok(None);
+    }
+    let record = Record::load(&root)?;
+    Ok(record
+        .config
+        .tool_guard
+        .filter(|guard| guard.codex_uses_store(&record.config.agent)))
 }

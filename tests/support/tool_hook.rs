@@ -21,10 +21,15 @@ fn route(args: &[String]) -> Option<crewmoor::Result<()>> {
         "rules-update" => Some(rules_update(args)),
         "compat-hook" => Some(compat(false)),
         "compat-bridge" => Some(compat(true)),
-        _ if cmd.starts_with("session-") || cmd.starts_with("codex-session-") => {
-            Some(session_control(cmd, args))
-        }
-        _ => None,
+        _ => route_session(cmd, args),
+    }
+}
+
+fn route_session(cmd: &str, args: &[String]) -> Option<crewmoor::Result<()>> {
+    if cmd.starts_with("session-") || cmd.starts_with("codex-session-") {
+        Some(session_control(cmd, args))
+    } else {
+        None
     }
 }
 
@@ -37,10 +42,14 @@ fn read_stdin_json() -> crewmoor::Result<Value> {
 fn rules_update(args: &[String]) -> crewmoor::Result<()> {
     let dest = Path::new(args.get(2).ok_or("missing rules-update dest")?);
     let src = Path::new(args.get(3).ok_or("missing rules-update source")?);
-    let doc: Value = serde_json::from_slice(&fs::read(src)?)?;
+    let doc = read_json_file(src)?;
     validate_allow_entries(&doc)?;
     fs::write(dest, serde_json::to_vec_pretty(&doc)?)?;
     Ok(())
+}
+
+fn read_json_file(path: &Path) -> crewmoor::Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
 fn validate_allow_entries(doc: &Value) -> crewmoor::Result<()> {
