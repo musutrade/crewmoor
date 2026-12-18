@@ -912,7 +912,7 @@ fn stdin_send_supports_compact_json_utf8_and_creates_no_files() {
     assert!(!bad_tmp.exists());
     fs::set_permissions(&ro_cwd, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Existing file mode continues to work unchanged alongside stdin.
+    // Existing file mode continues to work unchanged alongside stdin (including literal `./-`).
     let msg_file = fixture.dir.path().join("file-mode.json");
     fs::write(&msg_file, &payload).unwrap();
     let file_out = run_send_cli(&[
@@ -923,6 +923,21 @@ fn stdin_send_supports_compact_json_utf8_and_creates_no_files() {
         msg_file.to_str().unwrap(),
     ]);
     assert!(file_out.status.success());
+
+    let dash_dir = fixture.dir.path().join("literal-dash-file");
+    fs::create_dir(&dash_dir).unwrap();
+    fs::write(dash_dir.join("-"), &payload).unwrap();
+    let dash_file_out = run_send_cli_stdin(
+        &["message", "send", "--compact", bp, "./-"],
+        b"",
+        &dash_dir,
+        &bad_tmp,
+    );
+    assert!(
+        dash_file_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dash_file_out.stderr)
+    );
 }
 
 #[test]
@@ -1241,4 +1256,91 @@ fn stdin_send_preserves_refusal_and_unconfirmed_semantics() {
     );
     assert!(!bad_bin_out.status.success());
     bad_bin_fixture.no_submission();
+}
+
+#[test]
+fn output_piped_enforces_deadline_with_pipe_holding_grandchild_and_large_dual_streams() {
+    use crewmoor::transport::{SpawnError, output_piped};
+    use std::time::{Duration, Instant};
+
+    // Direct child prints and exits immediately while a bounded grandchild keeps pipes open.
+    let start = Instant::now();
+    let mut grandchild = Command::new("sh");
+    grandchild.args(["-c", "sleep 3 & printf ok"]);
+    let err = output_piped(&mut grandchild, Duration::from_millis(300)).unwrap_err();
+    assert!(start.elapsed() < Duration::from_millis(1500));
+    assert!(!err.is::<SpawnError>(), "{err}");
+    assert!(err.to_string().contains("timed out"), "{err}");
+
+    // Direct hanging child times out within budget and is not a SpawnError.
+    let start_hang = Instant::now();
+    let mut hang = Command::new("sh");
+    hang.args(["-c", "sleep 3"]);
+    let hang_err = output_piped(&mut hang, Duration::from_millis(150)).unwrap_err();
+    assert!(start_hang.elapsed() < Duration::from_millis(1500));
+    assert!(!hang_err.is::<SpawnError>(), "{hang_err}");
+    assert!(hang_err.to_string().contains("timed out"), "{hang_err}");
+
+    // Concurrent >128 KiB stdout + >128 KiB stderr drains without deadlocking on pipe buffers.
+    let mut dual = Command::new("python3");
+    dual.args([
+        "-c",
+        "import sys; sys.stdout.write('o'*131072); sys.stderr.write('e'*131072)",
+    ]);
+    let out = output_piped(&mut dual, Duration::from_secs(5)).unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout.len(), 131_072);
+    assert_eq!(out.stderr.len(), 131_072);
+
+    // Output exceeding 8 MiB fails without SpawnError classification.
+    let mut big = Command::new("python3");
+    big.args([
+        "-c",
+        "import sys; sys.stdout.buffer.write(b'x' * (8 * 1024 * 1024 + 1))",
+    ]);
+    let big_err = output_piped(&mut big, Duration::from_secs(5)).unwrap_err();
+    assert!(!big_err.is::<SpawnError>(), "{big_err}");
+    assert!(big_err.to_string().contains("exceeds"), "{big_err}");
+
+    // Only pre-spawn failure is classified as SpawnError.
+    let mut missing = Command::new("/nonexistent/crewmoor-missing-transport-bin");
+    let spawn_err = output_piped(&mut missing, Duration::from_secs(1)).unwrap_err();
+    assert!(spawn_err.is::<SpawnError>(), "{spawn_err}");
+}
+
+#[test]
+fn bounded_tui_send_treats_pipe_holding_grandchild_timeout_as_unconfirmed_without_resend() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let mut fixture = Fixture::new();
+    let prompt_log = fixture.dir.path().join("prompt-count.log");
+    let wrapper = fixture.dir.path().join("herdr-grandchild-wrapper.sh");
+    let fixture_bin = env!("CARGO_BIN_EXE_transport-fixture");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"agent\" ] && [ \"$2\" = \"prompt\" ]; then\n  printf '1\\n' >> '{}'\n  sleep 3 &\n  printf '{{\"type\":\"agent_prompted\"}}'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+        prompt_log.display(),
+        fixture_bin
+    );
+    fs::write(&wrapper, script).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.config.runtime_binary = wrapper;
+    let binding = fixture.binding();
+
+    let start = Instant::now();
+    let err = message::send(
+        &binding,
+        &request(),
+        &message::Bounded::new(Duration::from_millis(400)),
+    )
+    .unwrap_err();
+    assert!(start.elapsed() < Duration::from_millis(2000));
+    assert!(!err.is::<crewmoor::transport::SpawnError>(), "{err}");
+    assert!(!err.is::<message::NotStarted>(), "{err}");
+    let text = err.to_string();
+    assert!(text.starts_with(message::SUBMISSION_UNCONFIRMED), "{text}");
+    assert!(text.contains("do not automatically resend"), "{text}");
+    let count = fs::read_to_string(&prompt_log).unwrap();
+    assert_eq!(count.lines().count(), 1);
 }

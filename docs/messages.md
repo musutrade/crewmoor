@@ -113,13 +113,16 @@ or `-` to read from `stdin`).
 
 **Stdin input for read-only senders (Issue #57).** Passing `-` as the `MESSAGE`
 argument reads the exact same flat `Message` JSON directly from `stdin` into
-memory — creating no message file and no temporary file, with no `TMPDIR`
-dependency — and reuses the same `Message` schema/limits, `message::send`
-identity checks, and outcome semantics as file mode. Raw `stdin` input is capped
-at 256 KiB (sufficient for a JSON-escaped 16,384-UTF-8-byte `content` plus
-metadata; the business content limit remains 1..16,384 UTF-8 bytes of `content`,
-not 16 KiB of raw JSON). Any other `MESSAGE` value continues to be read as a
-file path.
+memory — creating no message input file and no temporary file for stdin reading
+or TUI CLI output capture, with no `TMPDIR` dependency — and reuses the same
+`Message` schema/limits, `message::send` identity checks, and outcome semantics
+as file mode. (The Antigravity CLI transport still writes its documented
+`<token>.pending` ticket inside `<feedback_registry>/agy-tickets/`; that
+transport ticket is separate from caller-created message input files.) Raw
+`stdin` input is capped at 256 KiB (sufficient for a JSON-escaped 16,384-UTF-8-byte
+`content` plus metadata; the business content limit remains 1..16,384 UTF-8
+bytes of `content`, not 16 KiB of raw JSON). Any other `MESSAGE` value (including
+`./-`) continues to be read as a file path.
 
 Recommended pipe form for read-only audit roles (no intermediate message file or
 heredoc temp file; replace role names, IDs, `reply_to` and binding path with
