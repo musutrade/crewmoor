@@ -361,6 +361,7 @@ enum ObjectScan {
 }
 
 enum FieldStep {
+    Rejection,
     Comma(usize),
     Done(usize),
 }
@@ -383,6 +384,7 @@ fn scan_object_fields(raw: &[u8], mut pos: usize) -> ObjectScan {
             return ObjectScan::Rejection;
         }
         match step_after_value(raw, val_pos) {
+            FieldStep::Rejection => return ObjectScan::Rejection,
             FieldStep::Comma(next) => pos = next,
             FieldStep::Done(next) => return ObjectScan::Resume(next),
         }
@@ -436,16 +438,27 @@ fn find_string_end(raw: &[u8], quote_pos: usize) -> Option<usize> {
 }
 
 fn step_after_value(raw: &[u8], val_pos: usize) -> FieldStep {
-    let broken = raw.len().min(val_pos.saturating_add(1));
     let Some(end) = skip_json_value(raw, val_pos) else {
-        return FieldStep::Done(broken);
+        return FieldStep::Done(val_pos);
     };
+    if is_complete_rejection_event(&raw[val_pos..end]) {
+        return FieldStep::Rejection;
+    }
+    after_value_sep(raw, val_pos, end)
+}
+
+fn after_value_sep(raw: &[u8], val_pos: usize, end: usize) -> FieldStep {
     let sep = skip_ws(raw, end);
     match raw.get(sep) {
         Some(b',') => FieldStep::Comma(sep + 1),
         Some(b'}') => FieldStep::Done(sep + 1),
-        _ => FieldStep::Done(broken),
+        _ => FieldStep::Done(val_pos),
     }
+}
+
+fn is_complete_rejection_event(slice: &[u8]) -> bool {
+    slice.first() == Some(&b'{')
+        && parse_valid_event(slice).is_some_and(|event| event.source == REJECTED)
 }
 
 fn skip_json_value(raw: &[u8], pos: usize) -> Option<usize> {
