@@ -37,7 +37,13 @@ impl Fixture {
         .unwrap();
         let mut config: Config = serde_json::from_value(json!({"team":"policy-team","role":"arbitrary-builder","runtime":"tui","cwd":root,"store":root,"runtime_binary":"/bin/false","runtime_version":"synthetic","agent":agent,"agent_executable":"/bin/false","agent_version":"synthetic","feedback_registry":root,"feedback_instance":context.instance})).unwrap();
         config.tool_guard = Some(
-            tool_policy::prepare(&config, &rule_selection::policy(root), root, &context).unwrap(),
+            tool_policy::prepare(
+                &config,
+                &rule_selection::policy(root, &agent),
+                root,
+                &context,
+            )
+            .unwrap(),
         );
         Self {
             directory,
@@ -298,7 +304,7 @@ fn codex_guard_preserves_explicit_flags_and_existing_core_startup_behavior() {
         config.tool_guard = Some(
             tool_policy::prepare(
                 &config,
-                &rule_selection::policy(fixture.directory.path()),
+                &rule_selection::policy(fixture.directory.path(), &AgentKind::Codex),
                 &root,
                 &fixture.context,
             )
@@ -369,7 +375,7 @@ fn claude_settings_are_merged_and_source_preserved() {
     fs::create_dir(&root).unwrap();
     let guard = tool_policy::prepare(
         &fixture.config,
-        &rule_selection::policy(fixture.directory.path()),
+        &rule_selection::policy(fixture.directory.path(), &AgentKind::Claude),
         &root,
         &fixture.context,
     )
@@ -396,7 +402,7 @@ fn selection_paths_resolve_from_role_cwd_and_old_inline_configs_require_migratio
     assert_eq!(resolved.rules, dir.path().join("rules.json"));
     assert_eq!(resolved.checker, dir.path().join("bin/hook"));
     assert!(serde_json::from_value::<Policy>(json!({"checker":"/bin/true","entries":[]})).is_err());
-    let mut invalid = rule_selection::policy(dir.path());
+    let mut invalid = rule_selection::policy(dir.path(), &AgentKind::Codex);
     invalid.checker = dir.path().join("missing");
     assert!(invalid.validate().is_err());
     let mut fixture = Fixture::new(AgentKind::Claude);
@@ -417,7 +423,7 @@ fn claude_conflicting_process_selection_settings_are_rejected_without_source_edi
         assert!(
             tool_policy::prepare(
                 &config,
-                &rule_selection::policy(fixture.directory.path()),
+                &rule_selection::policy(fixture.directory.path(), &AgentKind::Claude),
                 &root,
                 &fixture.context
             )
@@ -469,4 +475,113 @@ fn legacy_snapshot_forwarding_preserves_identity_and_translates_into_independent
             assert_eq!(result, json!({}));
         }
     }
+}
+
+#[test]
+fn codex_session_store_skips_cli_hook_and_env_injection_and_rejects_opencode_fields() {
+    let fixture = Fixture::new(AgentKind::Codex);
+    let root = fixture.directory.path();
+    let store = root.join("codex-store");
+    fs::create_dir(&store).unwrap();
+    let mut policy = rule_selection::policy(root, &AgentKind::Codex);
+    policy.session_store = Some(store.clone());
+
+    let prep = root.join("codex-store-prep");
+    fs::create_dir(&prep).unwrap();
+    let guard = tool_policy::prepare(&fixture.config, &policy, &prep, &fixture.context).unwrap();
+    assert!(guard.codex_args.is_none());
+    assert_eq!(guard.session_store.as_deref(), Some(store.as_path()));
+    assert!(guard.environment().is_empty());
+
+    let mut cfg = fixture.config.clone();
+    cfg.agent_args = vec!["--no-alt-screen".into()];
+    cfg.tool_guard = Some(guard);
+    cfg.validate().unwrap();
+    let native = cfg.native_args();
+    assert_eq!(native, vec!["--no-alt-screen"]);
+    assert!(!native.iter().any(|a| a.contains("hooks.PreToolUse")));
+    assert!(!native.iter().any(|a| a.contains("features.hooks")));
+
+    let record = crewmoor::record::Record::prepare(cfg.clone(), &root.join("tui-rec")).unwrap();
+    let ws = crewmoor::tui::workspace_args(&record);
+    assert!(!ws.iter().any(|a| a.starts_with("TOOL_RULE_HOOK_")));
+
+    let mut core_cfg = cfg.clone();
+    core_cfg.runtime = Runtime::Core;
+    let core_argv = crewmoor::app::child_argv(&core_cfg);
+    assert!(
+        !core_argv
+            .iter()
+            .any(|a| a.starts_with("TOOL_RULE_HOOK_RULES="))
+    );
+    assert!(
+        !core_argv
+            .iter()
+            .any(|a| a.starts_with("TOOL_RULE_HOOK_CONTEXT="))
+    );
+    assert!(
+        !core_argv
+            .iter()
+            .any(|a| a.starts_with("TOOL_RULE_HOOK_VERIFY="))
+    );
+    assert!(!core_argv.iter().any(|a| a.contains("hooks.PreToolUse")));
+
+    // Reject OpenCode-only fields on Codex and file-backed session_store.
+    let mut bad_scope = policy.clone();
+    bad_scope.session_scope = Some("realm".into());
+    assert!(
+        tool_policy::prepare(
+            &fixture.config,
+            &bad_scope,
+            &root.join("b1"),
+            &fixture.context
+        )
+        .is_err()
+    );
+
+    let mut bad_plugin = policy.clone();
+    let plugin = root.join("opencode-plugin");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(plugin.join("index.ts"), "").unwrap();
+    bad_plugin.opencode_plugin = Some(plugin);
+    assert!(
+        tool_policy::prepare(
+            &fixture.config,
+            &bad_plugin,
+            &root.join("b2"),
+            &fixture.context
+        )
+        .is_err()
+    );
+
+    let not_dir = root.join("store-file");
+    fs::write(&not_dir, "x").unwrap();
+    let mut bad_store = policy.clone();
+    bad_store.session_store = Some(not_dir);
+    assert!(bad_store.validate().is_err());
+
+    // Codex relative session_store must be rejected before cwd.join, even if cwd/<rel> exists.
+    fs::create_dir(root.join("relative-store")).unwrap();
+    let mut rel_store = policy.clone();
+    rel_store.session_store = Some("relative-store".into());
+    assert!(
+        tool_policy::prepare(
+            &fixture.config,
+            &rel_store,
+            &root.join("b-rel"),
+            &fixture.context
+        )
+        .is_err()
+    );
+    assert!(rel_store.validate().is_err());
+
+    // Reject session_store on Claude / Antigravity and bad guard shapes.
+    let claude = Fixture::new(AgentKind::Claude);
+    assert!(
+        tool_policy::prepare(&claude.config, &policy, &root.join("b3"), &claude.context).is_err()
+    );
+
+    let mut bad_guard_cfg = cfg;
+    bad_guard_cfg.tool_guard.as_mut().unwrap().session_scope = Some("realm".into());
+    assert!(bad_guard_cfg.validate().is_err());
 }

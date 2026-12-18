@@ -535,7 +535,7 @@ fn guarded_launch_argv(fixture: &Fixture, peer: &crewmoor::message::Peer) -> Vec
     config.tool_guard = Some(
         crewmoor::tool_policy::prepare(
             &config,
-            &rule_selection::policy(fixture.dir.path()),
+            &rule_selection::policy(fixture.dir.path(), &context.registration.agent),
             &root,
             &context,
         )

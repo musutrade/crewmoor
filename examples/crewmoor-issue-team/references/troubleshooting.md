@@ -12,7 +12,13 @@ core 下从本技能目录运行一次 `python3 -B scripts/team-status.py TEAM_D
 
 调度通过已核实的入口联系配置方，提交角色、完整命令、cwd、对应验收要求、必要性和拦截原文。业务角色不得自行改规则或绕过。
 
-配置方核对授权和 [工具规则](tool-policy.md)，只调整该角色。文件规则用 `rules-update`，Codex 插件的绑定快照用 `codex-session-update` 更新。验证实际效果并主动回复调度，包括失败或需要用户决定的情况。配置方不可用时报告用户并明确新联系人，不重启或收养已有会话。
+配置方按 [交付档位与代理授权](delivery-profiles.json) 和 [工具规则](tool-policy.md) 核对授权，只调整该角色：直接执行单命令更新文件规则并同步活跃 `session_store`（Codex 或 OpenCode）：
+
+```bash
+crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>
+```
+
+Python 多命令脚本经核实需跳过源码静态扫描时附加 `--skip-source`。验证返回 JSON 中的 `rules`、`session_updated` 与 `revision` 并主动回复调度，包括失败或需要用户决定的情况。配置方不可用时报告用户并明确新联系人，不重启或收养已有会话。
 
 ## 长批次与异常输出
 

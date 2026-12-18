@@ -111,8 +111,11 @@ fn generation_preserves_role_reminders_independently_and_rejects_oversize() {
 #[test]
 fn generation_preserves_role_policy_without_writing_native_hook_files() {
     let mut fixture = Fixture::new();
-    fixture.input["roles"][1]["tool_policy"] =
-        serde_json::to_value(rule_selection::policy(fixture.root())).unwrap();
+    fixture.input["roles"][1]["tool_policy"] = serde_json::to_value(rule_selection::policy(
+        fixture.root(),
+        &crewmoor::config::AgentKind::Codex,
+    ))
+    .unwrap();
     let team = parse(&fixture.run(&[]));
     let policy = team.roles[1].tool_policy.as_ref().unwrap();
     assert_eq!(policy.rules, fixture.root().join("external-rules.json"));

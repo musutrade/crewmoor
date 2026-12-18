@@ -13,15 +13,221 @@ use std::path::{Path, PathBuf};
 pub fn bind(dir: &Path, worker: &str, transport: &impl Transport) -> Result<Value> {
     let team = load(dir)?;
     let path = binding_path(&team, dir, worker)?;
-    let binding = Binding::bind(message_config(&team, dir, worker)?, transport)?;
+    let binding = prepare_binding(&team, dir, worker, transport)?;
     for member in [&binding.dispatcher, &binding.worker] {
-        launched(dir, member)?;
+        bind_codex_store(dir, member)?;
     }
     record_binding(&team, &path, &binding)?;
     Ok(
         json!({"binding":path,"dispatcher_session":binding.dispatcher.native_session,
         "worker_session":binding.worker.native_session}),
     )
+}
+/// Bind every unbound worker after an all-or-nothing preflight across dispatcher and pending roles.
+/// Already-bound workers are reported without modifying their existing `binding.json`/`binding-ref`.
+pub fn bind_all(dir: &Path, transport: &impl Transport) -> Result<Value> {
+    let team = load(dir)?;
+    let (already, pending) = partition_workers(&team, dir);
+    if pending.is_empty() {
+        return all_already_bound(&team, dir, &already);
+    }
+    let prepared = preflight_all(&team, dir, &pending, transport)?;
+    commit_all(&team, dir, prepared)
+}
+fn commit_all(team: &Team, dir: &Path, prepared: Vec<(String, PathBuf, Binding)>) -> Result<Value> {
+    let dispatcher_session = prepared[0].2.dispatcher.native_session.clone();
+    bind_codex_store(dir, &prepared[0].2.dispatcher)?;
+    let mut newly_bound = std::collections::BTreeMap::new();
+    for (role, path, binding) in prepared {
+        bind_codex_store(dir, &binding.worker)?;
+        record_binding(team, &path, &binding)?;
+        newly_bound.insert(role, (path, binding.worker.native_session));
+    }
+    let bound_count = newly_bound.len();
+    let workers = summarize_workers(team, dir, &newly_bound);
+    Ok(json!({
+        "team_dir": dir,
+        "dispatcher_session": dispatcher_session,
+        "bound_count": bound_count,
+        "workers": workers,
+    }))
+}
+fn prepare_binding(
+    team: &Team,
+    dir: &Path,
+    worker: &str,
+    transport: &impl Transport,
+) -> Result<Binding> {
+    let binding = Binding::bind(message_config(team, dir, worker)?, transport)?;
+    for member in [&binding.dispatcher, &binding.worker] {
+        launched(dir, member)?;
+    }
+    Ok(binding)
+}
+fn partition_workers(team: &Team, dir: &Path) -> (Vec<String>, Vec<String>) {
+    let mut already = Vec::new();
+    let mut pending = Vec::new();
+    for role in team.ordered() {
+        if role.role == team.dispatcher {
+            continue;
+        }
+        if role_dir(dir, &role.role)
+            .join("binding.json")
+            .symlink_metadata()
+            .is_ok()
+        {
+            already.push(role.role.clone());
+        } else {
+            pending.push(role.role.clone());
+        }
+    }
+    (already, pending)
+}
+fn all_already_bound(team: &Team, dir: &Path, already: &[String]) -> Result<Value> {
+    let ctx = context(dir, &team.dispatcher)?;
+    let dispatcher_session = feedback::registered_session(&team.feedback_registry, &ctx)?;
+    let workers: Vec<Value> = already
+        .iter()
+        .map(|role| already_bound_entry(dir, role))
+        .collect();
+    Ok(json!({
+        "team_dir": dir,
+        "dispatcher_session": dispatcher_session,
+        "bound_count": 0,
+        "workers": workers,
+    }))
+}
+fn preflight_all(
+    team: &Team,
+    dir: &Path,
+    pending: &[String],
+    transport: &impl Transport,
+) -> Result<Vec<(String, PathBuf, Binding)>> {
+    check_pending_sessions(team, dir, pending)?;
+    let mut failures = Vec::new();
+    let dispatcher_ok = check_dispatcher_endpoint(team, dir, &pending[0], transport, &mut failures);
+    let prepared =
+        check_worker_endpoints(team, dir, pending, dispatcher_ok, transport, &mut failures);
+    if !failures.is_empty() {
+        return Err(format!(
+            "team bind --all preflight failed (nothing written): {}",
+            failures.join("; ")
+        )
+        .into());
+    }
+    Ok(prepared)
+}
+fn check_dispatcher_endpoint(
+    team: &Team,
+    dir: &Path,
+    sample_worker: &str,
+    transport: &impl Transport,
+    failures: &mut Vec<String>,
+) -> bool {
+    let result = verify_endpoint(team, dir, sample_worker, true, transport);
+    if let Err(error) = result {
+        failures.push(format!("{}: {error}", team.dispatcher));
+        return false;
+    }
+    true
+}
+fn check_worker_endpoints(
+    team: &Team,
+    dir: &Path,
+    pending: &[String],
+    dispatcher_ok: bool,
+    transport: &impl Transport,
+    failures: &mut Vec<String>,
+) -> Vec<(String, PathBuf, Binding)> {
+    let mut prepared = Vec::with_capacity(pending.len());
+    for worker in pending {
+        if !dispatcher_ok {
+            if let Err(error) = verify_endpoint(team, dir, worker, false, transport) {
+                failures.push(format!("{worker}: {error}"));
+            }
+            continue;
+        }
+        let path = role_dir(dir, worker).join("binding.json");
+        match prepare_binding(team, dir, worker, transport) {
+            Ok(binding) => prepared.push((worker.clone(), path, binding)),
+            Err(error) => failures.push(format!("{worker}: {error}")),
+        }
+    }
+    prepared
+}
+fn verify_endpoint(
+    team: &Team,
+    dir: &Path,
+    worker: &str,
+    is_dispatcher: bool,
+    transport: &impl Transport,
+) -> Result<()> {
+    let member =
+        Binding::verify_peer(message_config(team, dir, worker)?, is_dispatcher, transport)?;
+    launched(dir, &member)
+}
+fn check_pending_sessions(team: &Team, dir: &Path, pending: &[String]) -> Result<()> {
+    let mut missing = Vec::new();
+    for role in std::iter::once(team.dispatcher.as_str()).chain(pending.iter().map(String::as_str))
+    {
+        if let Err(error) = check_role_session(team, dir, role) {
+            missing.push(format!("{role}: {error}"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "team bind --all missing native sessions (nothing written): {}",
+            missing.join("; ")
+        )
+        .into());
+    }
+    Ok(())
+}
+fn check_role_session(team: &Team, dir: &Path, role: &str) -> Result<()> {
+    let ctx = context(dir, role)?;
+    feedback::registered_session(&team.feedback_registry, &ctx)?
+        .ok_or("native session not registered yet")?;
+    feedback::require_unchanged(&team.feedback_registry, &ctx)
+}
+fn summarize_workers(
+    team: &Team,
+    dir: &Path,
+    newly_bound: &std::collections::BTreeMap<String, (PathBuf, Option<String>)>,
+) -> Vec<Value> {
+    team.ordered()
+        .into_iter()
+        .filter(|role| role.role != team.dispatcher)
+        .map(|role| match newly_bound.get(&role.role) {
+            Some((path, session)) => json!({
+                "role": role.role,
+                "status": "bound",
+                "binding": path,
+                "worker_session": session,
+            }),
+            None => already_bound_entry(dir, &role.role),
+        })
+        .collect()
+}
+fn already_bound_entry(dir: &Path, role: &str) -> Value {
+    json!({
+        "role": role,
+        "status": "already-bound",
+        "binding": role_dir(dir, role).join("binding.json"),
+    })
+}
+fn bind_codex_store(dir: &Path, member: &message::Member) -> Result<()> {
+    let record = Record::load(&launch_root(dir, &member.context.registration.role))?;
+    let Some(guard) = &record.config.tool_guard else {
+        return Ok(());
+    };
+    if !guard.codex_uses_store(&record.config.agent) {
+        return Ok(());
+    }
+    let session = member
+        .native_session
+        .as_deref()
+        .ok_or("Codex native session missing")?;
+    crate::tool_policy::bind_codex(guard, &record.config, session)
 }
 /// Publish the worker's Hook reference before the binding so a crash or failed write
 /// never leaves a dispatchable `binding.json` without forwarding; roll back the newly
@@ -117,9 +323,12 @@ pub(super) fn peer(dir: &Path, role: &str) -> Result<Peer> {
 }
 /// The bound pane/process must be exactly what this team directory launched.
 pub(super) fn launched(dir: &Path, member: &message::Member) -> Result<()> {
-    let record = Record::load(&launch_root(dir, &member.context.registration.role))?;
+    let role = &member.context.registration.role;
+    let record = Record::load(&launch_root(dir, role))?;
     if !same_resource(&record, member) {
-        return Err("bound Agent is not the resource launched by this team".into());
+        return Err(
+            format!("role {role}: bound Agent is not the resource launched by this team").into(),
+        );
     }
     Ok(())
 }

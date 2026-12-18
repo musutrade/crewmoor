@@ -224,7 +224,7 @@ fn foreground_launch_keeps_private_lease_until_owned_tui_exits() {
     let context = context(&registry, root.path(), "probe", None);
     let mut config = config(root.path(), &context);
     config.initial_prompt = Some("启动 \"中文\" \\路径".into());
-    let policy = rule_selection::policy(root.path());
+    let policy = rule_selection::policy(root.path(), &AgentKind::OpenCode);
     config.tool_guard =
         Some(crewmoor::tool_policy::prepare(&config, &policy, root.path(), &context).unwrap());
     let mut record = Record::prepare(config, &root.path().join("launch")).unwrap();

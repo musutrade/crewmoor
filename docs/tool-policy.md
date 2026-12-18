@@ -17,6 +17,8 @@ in CrewMoor:
 [roles.tool_policy]
 checker = "/chosen/prefix/bin/tool-rule-hook"
 rules = "/absolute/external/builder-rules.json"
+# Optional Codex native plugin session store (omits CLI -c hooks.PreToolUse & TOOL_RULE_HOOK_* env):
+# session_store = "/absolute/codex-plugin-data/tool-rule-hook"
 # OpenCode only:
 opencode_plugin = "/chosen/fixed-opencode-plugin"
 session_store = "/absolute/tool-rule-hook-state"
@@ -95,15 +97,23 @@ Native `session_id` is the tree; `agent_id`, if present, identifies the child.
 CrewMoor's existing root-role verifier explicitly rejects a child caller rather
 than accepting its shared tree ID as that registered root role.
 
-This adds no automatic Codex launcher binding or core startup change. The current
-role-local strict `hook`/environment/verifier route remains; Claude's global
-`optional-hook` remains its separate process contract. All three variables absent
-there return `{}`; partial selection stays strict. For ordinary shared-runtime
-Codex independent use, select the explicit native-session route rather than
-claiming that client RULES reached the Hook. The package README documents native
-data location, bind/update/end, snapshot timing, parent/caller separation and
-the version 0.1.1 asset/cache/trust migration. Existing running teams and installed
-declarations are never silently rewritten.
+When a Codex role omits `session_store`, the current role-local strict `hook`/environment/verifier route remains unchanged. When a Codex role explicitly sets `session_store` (without OpenCode-only `opencode_plugin` or `session_scope`):
+
+- `crewmoor team start` validates the absolute directory path and omits CLI `-c hooks.PreToolUse` and `TOOL_RULE_HOOK_{RULES,CONTEXT,VERIFY}` process environment assignments, keeping core `launch_argv` and `check_argv` exact.
+- `crewmoor team bind TEAM_DIR WORKER` / `crewmoor team bind TEAM_DIR --all` verifies native `SessionStart`, checks `codex-session-show` (reusing an active binding with identical rules, rejecting ended or mismatched bindings), calls `codex-session-bind`, and only then writes `binding-ref` and `binding.json`.
+- `crewmoor team stop TEAM_DIR` checks `codex-session-show` and calls `codex-session-end` with `expected_revision` for any active Codex session (unbound, pre-`SessionStart`, or already-ended bindings succeed idempotently; checker errors are reported in `team stop` while preserving evidence).
+
+Claude's global `optional-hook` remains its separate process contract. All three variables absent there return `{}`; partial selection stays strict.
+
+## Targeted allow-list updates (`team allow-rule`)
+
+To authorize one exact targeted command for a guarded role without hand-editing JSON or looking up store revisions:
+
+```bash
+crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>
+```
+
+CrewMoor validates that `ROLE` belongs to `TEAM_DIR` and has `tool_guard.rules`, idempotently appends `ARGV` to `allow` (and `skip_source` when `--skip-source` is passed) in a private temporary file, delegates full rule validation and atomic replacement to `<checker> rules-update`, and—when `session_store` is configured and the role's Codex or OpenCode session is active (`ended == false`)—atomically refreshes the store snapshot with `expected_revision` via `codex-session-update` or `session-update`. Note that `tool-rule-hook` requires every `allow` and `skip_source` entry to strictly extend an existing `entries` prefix in that role's rules document; CrewMoor does not duplicate scanner rules or relax that prefix boundary. Existing running teams and installed declarations are never silently rewritten.
 
 ## Antigravity CLI workspace hook
 

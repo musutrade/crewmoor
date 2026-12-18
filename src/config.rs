@@ -182,17 +182,22 @@ impl Config {
         self.validate_agent_options()
     }
     fn validate_agent_options(&self) -> Result<()> {
-        if let Some(guard) = &self.tool_guard {
-            guard.validate(self)?;
-        }
+        self.validate_tool_guard()?;
         validate_args(&self.agent, &self.agent_args)?;
-        if self.tool_guard.is_some() && self.agent == AgentKind::Codex {
-            crate::tool_policy::codex::validate(&self.agent_args)?;
-        }
         if self.trust_cwd {
             validate_trust_cwd(&self.agent, &self.agent_args, &self.cwd)?;
         }
         initial_prompt(&self.agent, self.initial_prompt.as_deref())
+    }
+    fn validate_tool_guard(&self) -> Result<()> {
+        let Some(guard) = &self.tool_guard else {
+            return Ok(());
+        };
+        guard.validate(self)?;
+        if self.agent == AgentKind::Codex && guard.session_store.is_none() {
+            crate::tool_policy::codex::validate(&self.agent_args)?;
+        }
+        Ok(())
     }
     fn validate_opencode(&self) -> Result<()> {
         if let Some(options) = &self.opencode {

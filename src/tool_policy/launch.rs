@@ -74,8 +74,8 @@ pub(super) struct Snapshot {
     pub policy: Option<Value>,
 }
 pub fn prepare(config: &Config, policy: &Policy, root: &Path, context: &Context) -> Result<Guard> {
-    let policy = policy.resolve(&config.cwd);
     policy.validate_role(&config.agent, &config.agent_args, &config.cwd)?;
+    let policy = policy.resolve(&config.cwd);
     let snapshot = write_context(config, root, context)?;
     let mut guard = Guard {
         snapshot,
@@ -106,10 +106,16 @@ fn write_context(config: &Config, root: &Path, context: &Context) -> Result<Path
     Ok(snapshot)
 }
 impl Guard {
+    pub(crate) fn codex_uses_store(&self, agent: &AgentKind) -> bool {
+        *agent == AgentKind::Codex && self.session_store.is_some()
+    }
     fn prepare_agent(&mut self, config: &Config, root: &Path, policy: &Policy) -> Result<()> {
         match config.agent {
             AgentKind::Codex => {
-                self.codex_args = Some(super::codex::inject(&config.agent_args, &self.command())?);
+                if self.session_store.is_none() {
+                    self.codex_args =
+                        Some(super::codex::inject(&config.agent_args, &self.command())?);
+                }
                 Ok(())
             }
             AgentKind::Claude => claude::prepare(self, config, root),
@@ -122,6 +128,7 @@ impl Guard {
             .into_iter()
             .chain(self.rules.as_ref())
             .chain(self.verifier.as_ref())
+            .chain(self.session_store.as_ref())
             .chain(self.settings.as_ref())
             .chain(self.plugin.as_ref())
         {
@@ -142,11 +149,20 @@ impl Guard {
         self.validate_agent(&config.agent)
     }
     fn validate_agent(&self, agent: &AgentKind) -> Result<()> {
-        if *agent == AgentKind::Claude && self.settings.is_none() {
-            return Err("Claude role guard needs local settings".into());
+        match agent {
+            AgentKind::Claude if self.settings.is_none() => {
+                Err("Claude role guard needs local settings".into())
+            }
+            AgentKind::OpenCode if self.plugin.is_none() => {
+                Err("OpenCode role guard needs its authorized local bridge".into())
+            }
+            AgentKind::Codex => self.validate_codex_guard(),
+            _ => Ok(()),
         }
-        if *agent == AgentKind::OpenCode && self.plugin.is_none() {
-            return Err("OpenCode role guard needs its authorized local bridge".into());
+    }
+    fn validate_codex_guard(&self) -> Result<()> {
+        if self.session_store.is_some() && (self.plugin.is_some() || self.session_scope.is_some()) {
+            return Err("Codex role guard cannot set opencode plugin or session_scope".into());
         }
         Ok(())
     }
@@ -161,6 +177,9 @@ impl Guard {
         format!("{} hook", quote_path(&self.checker))
     }
     pub fn environment(&self) -> Vec<(String, String)> {
+        if self.session_store.is_some() {
+            return Vec::new();
+        }
         let (Some(rules), Some(verifier)) = (&self.rules, &self.verifier) else {
             return Vec::new();
         };
@@ -183,6 +202,9 @@ impl Guard {
     pub(crate) fn apply(&self, agent: &AgentKind, args: &mut Vec<String>) {
         match agent {
             AgentKind::Codex => {
+                if self.session_store.is_some() {
+                    return;
+                }
                 if let Some(prepared) = &self.codex_args {
                     *args = prepared.clone();
                     return;
