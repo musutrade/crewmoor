@@ -213,15 +213,7 @@ fn core_version(app: &app::Binding, status: &Value, client: &str) -> Result<Stri
     Ok(server)
 }
 fn role(input: RoleInput) -> Result<Role> {
-    config::absolute(&input.cwd)?;
-    if !input.cwd.is_dir() {
-        return Err("role cwd is not an existing directory".into());
-    }
-    config::validate_args(&input.agent, &input.agent_args)?;
-    if input.trust_cwd {
-        config::validate_trust_cwd(&input.agent, &input.agent_args, &input.cwd)?;
-    }
-    config::initial_prompt(&input.agent, input.initial_prompt.as_deref())?;
+    validate_role_input(&input)?;
     let agent_executable = agent_executable(
         input.agent_executable.as_deref(),
         input.agent.executable_name(),
@@ -241,6 +233,21 @@ fn role(input: RoleInput) -> Result<Role> {
         label: input.label,
         trust_cwd: input.trust_cwd,
     })
+}
+fn validate_role_input(input: &RoleInput) -> Result<()> {
+    validate_role_cwd(&input.cwd)?;
+    config::validate_args(&input.agent, &input.agent_args)?;
+    if input.trust_cwd {
+        config::validate_trust_cwd(&input.agent, &input.agent_args, &input.cwd)?;
+    }
+    config::initial_prompt(&input.agent, input.initial_prompt.as_deref())
+}
+fn validate_role_cwd(cwd: &Path) -> Result<()> {
+    config::absolute(cwd)?;
+    if !cwd.is_dir() {
+        return Err("role cwd is not an existing directory".into());
+    }
+    Ok(())
 }
 fn version(binary: &Path) -> Result<String> {
     let version = native::version(binary)?;

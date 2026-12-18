@@ -13,19 +13,23 @@ pub fn launch(config: Config, root: &Path, runner: &impl Runner) -> Result<Recor
     launch_with_observed(config, root, runner, None)
 }
 pub fn launch_with_observed(
-    mut config: Config,
+    config: Config,
     root: &Path,
     runner: &impl Runner,
     observed_agent_cli_version: Option<String>,
 ) -> Result<Record> {
-    config.resolve_target()?;
-    let mut record = Record::prepare(config, root)?;
-    if observed_agent_cli_version.is_some() {
-        record.observed_agent_cli_version = observed_agent_cli_version;
-        record.save()?;
-    }
+    let mut record = prepare_record(config, root, observed_agent_cli_version)?;
     crate::opencode::prepare::prepare(&record)?;
     start_prepared(&mut record, runner)?;
+    Ok(record)
+}
+fn prepare_record(mut config: Config, root: &Path, observed: Option<String>) -> Result<Record> {
+    config.resolve_target()?;
+    let mut record = Record::prepare(config, root)?;
+    if observed.is_some() {
+        record.observed_agent_cli_version = observed;
+        record.save()?;
+    }
     Ok(record)
 }
 /// Finish launching a `Record` whose OpenCode launcher alias is already prepared.

@@ -122,41 +122,10 @@ where
     N: FnMut() -> Instant,
     P: FnMut(Duration),
 {
-    team.validate_for_launch()?;
-    team.check_placement(layout)?;
-    let computed;
-    let observed_map = match options.observed {
-        Some(observed) => observed,
-        None => {
-            computed = observe_agent_versions(&team, &mut crate::native::observe_agent_version);
-            &computed
-        }
-    };
-    let dir = create(&team, state)?;
-    let mut roles = Vec::new();
-    let mut deferred = Vec::new();
-    let mut shared = Shared::default();
-    let mut antigravity_started = false;
-    for role in team.ordered() {
-        stagger_antigravity(
-            &role.agent,
-            &mut antigravity_started,
-            options.pacing.start_stagger,
-            &mut clock.pause,
-        );
-        let defer = prompt::should_defer(
-            &role.agent,
-            role.initial_prompt.as_deref(),
-            options.pacing.prompt_delay,
-        );
-        let observed = observed_for(observed_map, &role.agent_executable);
-        let (summary, record) =
-            start_member(&team, role, &dir, &mut shared, observed, defer, launch)
-                .map_err(|e| start_error(&dir, &role.role, &roles, e))?;
-        let index = roles.len();
-        roles.push(summary);
-        queue_deferred(&mut deferred, index, role, record, defer, &mut clock.now);
-    }
+    let dir = prepare_team_dir(&team, state, layout)?;
+    let observed = resolve_observed(&team, options.observed);
+    let (mut roles, deferred) =
+        launch_all_roles(&team, &dir, options.pacing, &observed, clock, launch)?;
     prompt::deliver_all(
         &dir,
         deferred,
@@ -167,6 +136,64 @@ where
         send_prompt,
     )?;
     Ok(json!({"team_dir":dir,"roles":roles}))
+}
+fn prepare_team_dir(
+    team: &Team,
+    state: &Path,
+    layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
+) -> Result<PathBuf> {
+    team.validate_for_launch()?;
+    team.check_placement(layout)?;
+    create(team, state)
+}
+fn resolve_observed<'a>(
+    team: &Team,
+    observed: Option<&'a ObservedVersions>,
+) -> std::borrow::Cow<'a, ObservedVersions> {
+    match observed {
+        Some(observed) => std::borrow::Cow::Borrowed(observed),
+        None => std::borrow::Cow::Owned(observe_agent_versions(
+            team,
+            &mut crate::native::observe_agent_version,
+        )),
+    }
+}
+fn launch_all_roles<N, P>(
+    team: &Team,
+    dir: &Path,
+    pacing: AntigravityPacing,
+    observed_map: &ObservedVersions,
+    clock: &mut Clock<N, P>,
+    launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
+) -> Result<(Vec<Value>, Vec<prompt::Deferred>)>
+where
+    N: FnMut() -> Instant,
+    P: FnMut(Duration),
+{
+    let mut roles = Vec::new();
+    let mut deferred = Vec::new();
+    let mut shared = Shared::default();
+    let mut antigravity_started = false;
+    for role in team.ordered() {
+        stagger_antigravity(
+            &role.agent,
+            &mut antigravity_started,
+            pacing.start_stagger,
+            &mut clock.pause,
+        );
+        let defer = prompt::should_defer(
+            &role.agent,
+            role.initial_prompt.as_deref(),
+            pacing.prompt_delay,
+        );
+        let observed = observed_for(observed_map, &role.agent_executable);
+        let (summary, record) = start_member(team, role, dir, &mut shared, observed, defer, launch)
+            .map_err(|e| start_error(dir, &role.role, &roles, e))?;
+        let index = roles.len();
+        roles.push(summary);
+        queue_deferred(&mut deferred, index, role, record, defer, &mut clock.now);
+    }
+    Ok((roles, deferred))
 }
 fn start_error(
     dir: &Path,
@@ -272,25 +299,47 @@ fn start_role(
     launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
 ) -> Result<Record> {
     let root = role_dir(dir, &role.role);
-    new_dir(&root)?;
-    let context = feedback::register(
-        &team.feedback_registry,
-        team.registration(role, observed.clone()),
+    let context = register_role(team, role, &root, observed.clone())?;
+    let config = role_launch_config(
+        team,
+        role,
+        dir,
+        &root,
+        &context,
+        shared,
+        defer_initial_prompt,
     )?;
-    model::write_new(
-        &root.join("context.json"),
-        &serde_json::to_vec_pretty(&context)?,
-    )?;
-    let mut config = team.launch_config(role, dir, Some(&context.instance), shared)?;
-    config.defer_initial_prompt = defer_initial_prompt;
-    if let Some(policy) = &role.tool_policy {
-        config.tool_guard = Some(crate::tool_policy::prepare(
-            &config, policy, &root, &context,
-        )?);
-    }
     let mut record = launch(config, &launch_root(dir, &role.role))?;
     record_observed_version(&mut record, observed)?;
     Ok(record)
+}
+fn register_role(
+    team: &Team,
+    role: &Role,
+    root: &Path,
+    observed: Option<String>,
+) -> Result<feedback::Context> {
+    new_dir(root)?;
+    let context = feedback::register(&team.feedback_registry, team.registration(role, observed))?;
+    let bytes = serde_json::to_vec_pretty(&context)?;
+    model::write_new(&root.join("context.json"), &bytes)?;
+    Ok(context)
+}
+fn role_launch_config(
+    team: &Team,
+    role: &Role,
+    dir: &Path,
+    root: &Path,
+    context: &feedback::Context,
+    shared: &Shared,
+    defer_initial_prompt: bool,
+) -> Result<Config> {
+    let mut config = team.launch_config(role, dir, Some(&context.instance), shared)?;
+    config.defer_initial_prompt = defer_initial_prompt;
+    if let Some(policy) = &role.tool_policy {
+        config.tool_guard = Some(crate::tool_policy::prepare(&config, policy, root, context)?);
+    }
+    Ok(config)
 }
 fn record_observed_version(record: &mut Record, observed: Option<String>) -> Result<()> {
     if record.observed_agent_cli_version.is_none()
