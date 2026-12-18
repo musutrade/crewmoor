@@ -1489,3 +1489,108 @@ fn normal_append_preserves_unterminated_complete_rejection_and_refuses_truncated
     assert_eq!(std::fs::read(&journal_trunc).unwrap(), trunc_before);
     assert!(!root_trunc.join("quarantine").exists());
 }
+
+#[test]
+fn sandwiched_rejection_in_multi_fragment_bad_line_blocks_repair_and_normal_append() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    let stop = payload(dir.path(), "Stop");
+    let rejection_json = serde_json::to_vec(&feedback::Event {
+        received_ms: 1_793_976_500_000,
+        source: feedback::REJECTED.into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-other-2".into(),
+        native: json!({"source":"clear","from":"native-hook","associated_session":"claude-native-1"}),
+        summary: None,
+    })
+    .unwrap();
+
+    // (a) Explicit repair on P + R + B + S + LF (no flag): MUST refuse and preserve original journal.
+    let mut prbs = Vec::new();
+    prbs.extend_from_slice(ISSUE61_PARTIAL_PREFIX);
+    prbs.extend_from_slice(&rejection_json);
+    prbs.extend_from_slice(b"{");
+    prbs.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    prbs.push(b'\n');
+
+    let mut closed_before_rej = Vec::new();
+    closed_before_rej.extend_from_slice(br#"{"ok":1}"#);
+    closed_before_rej.extend_from_slice(&rejection_json);
+    closed_before_rej.extend_from_slice(b"{\n");
+
+    let mut report_then_rej = Vec::new();
+    report_then_rej
+        .extend_from_slice(br#"{"received_ms":1,"source":"agent-report","summary":"half"#);
+    report_then_rej.extend_from_slice(&rejection_json);
+    report_then_rej.extend_from_slice(b"{\n");
+
+    for bad_line in [prbs, closed_before_rej, report_then_rej] {
+        assert_multi_fragment_repair_blocked(dir.path(), &start, &bad_line);
+    }
+
+    // (b) Normal append with unterminated tail P + R + B (no flag): MUST refuse to truncate
+    // and preserve original journal bytes verbatim.
+    let ctx = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root = instance_root(dir.path(), &ctx.instance);
+    let journal = root.join("events.jsonl");
+    feedback::ingest(
+        dir.path(),
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    assert!(!root.join("session-rejected.flag").exists());
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    f.write_all(ISSUE61_PARTIAL_PREFIX).unwrap();
+    f.write_all(&rejection_json).unwrap();
+    f.write_all(b"{").unwrap();
+    drop(f);
+    let before = std::fs::read(&journal).unwrap();
+    let err = feedback::ingest(
+        dir.path(),
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("refusing to truncate"), "{err}");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert!(!root.join("quarantine").exists());
+}
+
+fn assert_multi_fragment_repair_blocked(
+    registry: &std::path::Path,
+    start: &Value,
+    bad_line: &[u8],
+) {
+    use std::io::Write;
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let root = instance_root(registry, &ctx.instance);
+    let journal = root.join("events.jsonl");
+    feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(start).unwrap(),
+    )
+    .unwrap();
+    assert!(!root.join("session-rejected.flag").exists());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(bad_line)
+        .unwrap();
+    let before = std::fs::read(&journal).unwrap();
+    let err = feedback::repair(registry, &ctx.instance)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("refusing to commit repair"), "{err}");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+}

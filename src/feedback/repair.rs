@@ -355,25 +355,43 @@ fn parse_valid_event(bytes: &[u8]) -> Option<Event> {
     Some(event)
 }
 
-fn has_top_level_rejection_source(raw: &[u8]) -> bool {
-    let pos = skip_ws(raw, 0);
-    if raw.get(pos) != Some(&b'{') {
-        return false;
-    }
-    scan_object_fields(raw, pos + 1)
+enum ObjectScan {
+    Rejection,
+    Resume(usize),
 }
 
-fn scan_object_fields(raw: &[u8], mut pos: usize) -> bool {
-    while let Some((key, val_pos)) = next_object_field(raw, pos) {
-        if key == "source" {
-            return is_rejection_source_value(raw, val_pos);
+enum FieldStep {
+    Comma(usize),
+    Done(usize),
+}
+
+fn has_top_level_rejection_source(raw: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while let Some(offset) = raw[pos..].iter().position(|b| *b == b'{') {
+        let obj_start = pos + offset;
+        match scan_object_fields(raw, obj_start + 1) {
+            ObjectScan::Rejection => return true,
+            ObjectScan::Resume(next) => pos = next,
         }
-        let Some(next) = after_json_value(raw, val_pos) else {
-            return false;
-        };
-        pos = next;
     }
     false
+}
+
+fn scan_object_fields(raw: &[u8], mut pos: usize) -> ObjectScan {
+    while let Some((key, val_pos)) = next_object_field(raw, pos) {
+        if is_rejection_field(raw, &key, val_pos) {
+            return ObjectScan::Rejection;
+        }
+        match step_after_value(raw, val_pos) {
+            FieldStep::Comma(next) => pos = next,
+            FieldStep::Done(next) => return ObjectScan::Resume(next),
+        }
+    }
+    ObjectScan::Resume(pos)
+}
+
+fn is_rejection_field(raw: &[u8], key: &str, val_pos: usize) -> bool {
+    key == "source" && is_rejection_source_value(raw, val_pos)
 }
 
 fn next_object_field(raw: &[u8], pos: usize) -> Option<(String, usize)> {
@@ -417,10 +435,17 @@ fn find_string_end(raw: &[u8], quote_pos: usize) -> Option<usize> {
     None
 }
 
-fn after_json_value(raw: &[u8], pos: usize) -> Option<usize> {
-    let end = skip_json_value(raw, pos)?;
+fn step_after_value(raw: &[u8], val_pos: usize) -> FieldStep {
+    let broken = raw.len().min(val_pos.saturating_add(1));
+    let Some(end) = skip_json_value(raw, val_pos) else {
+        return FieldStep::Done(broken);
+    };
     let sep = skip_ws(raw, end);
-    (raw.get(sep) == Some(&b',')).then_some(sep + 1)
+    match raw.get(sep) {
+        Some(b',') => FieldStep::Comma(sep + 1),
+        Some(b'}') => FieldStep::Done(sep + 1),
+        _ => FieldStep::Done(broken),
+    }
 }
 
 fn skip_json_value(raw: &[u8], pos: usize) -> Option<usize> {
