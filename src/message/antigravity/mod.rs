@@ -114,10 +114,12 @@ fn submit(
     transport: &impl Transport,
 ) -> Result<Outcome> {
     match trigger(binding, recipient, &ticket.prompt(), transport) {
-        Ok(()) => finish_submitted(binding, recipient, ticket, wake, transport),
+        Ok(()) => finish_submitted(binding, recipient, ticket, wake, transport)
+            .map_err(super::PostSubmitError::wrap),
         Err(TriggerFailure::PreWrite(error)) => ticket.withdraw(error),
         Err(TriggerFailure::Ambiguous(error)) => {
             settle_ambiguous(ticket, wake, transport.claim_window(), error)
+                .map_err(super::PostSubmitError::wrap)
         }
     }
 }

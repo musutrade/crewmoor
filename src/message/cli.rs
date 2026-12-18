@@ -2,7 +2,7 @@ use super::{Binding, Message, Native};
 use crate::{Result, feedback::model::write_new};
 use std::{fs, io::Read, path::Path};
 
-const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) | source BINDING TEAM_DIR";
+const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) | query [--compact|--json] [--] BINDING MESSAGE_ID | source BINDING TEAM_DIR";
 /// Upper bound on raw stdin JSON bytes; accommodates a worst-case `\uXXXX`-escaped
 /// 16,384-byte UTF-8 `content` plus metadata while preventing unbounded memory reads.
 const MAX_STDIN_MESSAGE_BYTES: usize = 256 * 1024;
@@ -11,12 +11,29 @@ pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
         return Ok(());
     }
-    match args {
-        [cmd, config, binding] if cmd == "bind" => bind(config, binding),
-        [cmd, rest @ ..] if cmd == "send" => send_args(rest),
-        [cmd, binding, dir] if cmd == "source" => source(binding, dir),
+    let (cmd, rest) = args.split_first().ok_or(USAGE)?;
+    dispatch(cmd, rest)
+}
+fn dispatch(cmd: &str, rest: &[String]) -> Result<()> {
+    match cmd {
+        "bind" => bind_args(rest),
+        "send" => send_args(rest),
+        "query" => query_args(rest),
+        "source" => source_args(rest),
         _ => Err(USAGE.into()),
     }
+}
+fn bind_args(args: &[String]) -> Result<()> {
+    let [config, binding] = args else {
+        return Err(USAGE.into());
+    };
+    bind(config, binding)
+}
+fn source_args(args: &[String]) -> Result<()> {
+    let [binding, dir] = args else {
+        return Err(USAGE.into());
+    };
+    source(binding, dir)
 }
 fn send_args(args: &[String]) -> Result<()> {
     let (compact, binding, message) = match args {
@@ -54,10 +71,74 @@ fn bind(config: &str, binding: &str) -> Result<()> {
     write_new(binding, &serde_json::to_vec_pretty(&result)?)?;
     print(&result)
 }
-fn send(binding: &str, message: &str, compact: bool) -> Result<()> {
-    let binding: Binding = serde_json::from_slice(&fs::read(binding)?)?;
+fn send(binding_path: &str, message: &str, compact: bool) -> Result<()> {
+    let binding: Binding = serde_json::from_slice(&fs::read(binding_path)?)?;
     let message = read_message(message)?;
-    emit_send(&message, super::send(&binding, &message, &Native), compact)
+    let result = super::send_with_receipts(Path::new(binding_path), &binding, &message, &Native);
+    emit_send(&message, result, compact)
+}
+fn query_args(args: &[String]) -> Result<()> {
+    let (compact, binding_path, message_id) = parse_query_args(args)?;
+    let path = Path::new(binding_path);
+    let binding = super::receipt::load_binding_readonly(path)?;
+    let report = super::receipt::query(path, &binding, message_id)?;
+    emit_query(&report, compact)
+}
+struct QueryParser<'a> {
+    mode: Option<bool>,
+    literal: bool,
+    positional: Vec<&'a str>,
+}
+impl<'a> QueryParser<'a> {
+    fn feed(&mut self, arg: &'a str) -> Result<()> {
+        if self.literal {
+            self.positional.push(arg);
+            return Ok(());
+        }
+        if arg == "--" {
+            self.literal = true;
+            return Ok(());
+        }
+        self.feed_option_or_pos(arg)
+    }
+    fn feed_option_or_pos(&mut self, arg: &'a str) -> Result<()> {
+        if let Some(compact) = send_format_flag(arg) {
+            return set_query_mode(&mut self.mode, compact);
+        }
+        if arg.starts_with('-') {
+            return Err(format!("unknown query option: {arg}").into());
+        }
+        self.positional.push(arg);
+        Ok(())
+    }
+}
+fn parse_query_args(args: &[String]) -> Result<(bool, &str, &str)> {
+    let mut parser = QueryParser {
+        mode: None,
+        literal: false,
+        positional: Vec::new(),
+    };
+    for arg in args {
+        parser.feed(arg)?;
+    }
+    let [binding, message_id] = parser.positional.as_slice() else {
+        return Err(USAGE.into());
+    };
+    Ok((parser.mode.unwrap_or(false), binding, message_id))
+}
+fn set_query_mode(mode: &mut Option<bool>, compact: bool) -> Result<()> {
+    if mode.is_some() {
+        return Err("conflicting or duplicate format option for message query".into());
+    }
+    *mode = Some(compact);
+    Ok(())
+}
+fn emit_query(report: &super::QueryReport, compact: bool) -> Result<()> {
+    if compact {
+        println!("{}", super::format_query_compact(report));
+        return Ok(());
+    }
+    print(report)
 }
 fn read_message(source: &str) -> Result<Message> {
     let bytes = read_message_bytes(source)?;

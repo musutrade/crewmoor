@@ -213,6 +213,79 @@ escaped compact JSON:
     timeout, lost reply or post-submit verification failure (stderr, non-zero
     exit; explicitly warns never to auto-resend).
 
+## Query delivery receipts and correlated replies (`message query`, Issue #74)
+
+```text
+crewmoor message query [--compact|--json] [--] /absolute/binding.json MESSAGE_ID
+```
+
+Use `--` before positional arguments when querying valid `-`-prefixed message
+IDs (for example `crewmoor message query --compact -- /absolute/binding.json -req-74`
+or `crewmoor message query -- /absolute/binding.json --json`).
+
+Each ordinary `crewmoor message send` CLI call (file or `stdin` `-`) — and any
+Rust library caller using `message::send_with_receipts` (the pathless
+`message::send` API has no binding path and does not automatically write a
+receipt log) — best-effort records only minimal structured metadata
+(`recorded_ms`, `team`, `dispatcher_instance`, `worker_instance`, `id`, `from`,
+`to`, `reply_to`, `delivery`, static `transport` or static sanitized
+`failure_kind`) in a sibling `<binding>.receipts.jsonl` log under a sibling
+advisory lock (`<binding>.receipts.lock`, mode `0600`) with partial-write
+rollback. Message `content` and raw stderr are never written to the receipt
+log. If the binding directory is read-only (for example a restricted `#57`
+audit sender) or the log cannot be written, receipt logging never fails or
+reverses an already-settled send; missing records simply report `no_record`.
+
+`crewmoor message query` is strictly **read-only and side-effect-free**: it
+verifies regular files before reading (never blocking on FIFOs), creates no
+lock or temporary files, requires no `TMPDIR`, and never invokes `agent prompt`,
+`hc send` or Hooks. It validates every completed line against strict static
+`transport` and `failure_kind` allowlists (rejecting tampered or mismatched
+lines with exact path, 1-based line number, and zero raw value echo) while
+retaining only matching records in memory. It scopes every record to the
+binding's exact `team`, `dispatcher_instance`, and `worker_instance`, and keeps
+**delivery facts** and **reply facts** strictly separate:
+
+- **Delivery fact (`delivery.status`):**
+  - `channel_accepted` — native channel accepted (`accepted`, `ticket-queued`,
+    or `hook-injected`; never implies reading, execution, or completion).
+  - `rejected_before_submit` — proven pre-submit refusal (including `NotStarted`,
+    pre-spawn `SpawnError`, pre-write `agent_blocked`/`blocked`, Core
+    `status_mismatch` and Core pre-write connect/zero-byte I/O failures;
+    distinct from missing records and never merged into a vague "not delivered").
+  - `unconfirmed` — any post-submit failure whose outcome is unknown (timeout,
+    disconnect, post-submit identity change, Core `unavailable` or other
+    non-pre-write RPC errors, Antigravity post-submit recheck withdrawal or
+    Hook `.refused` after trigger submission including ambiguous trigger replies;
+    never auto-resend).
+  - `no_record` — no receipt log or no matching record for this ID (e.g.
+    pre-#74 history or unrecorded read-only send; never inferred as success or
+    failure).
+  - `multiple_directions` — same ID reused across multiple distinct bound
+    directions (or multiple unbound directions with no bound pair); when a
+    single bound-pair direction coexists with unbound-role attempts, that unique
+    bound direction sets the top-level summary while all directions are listed
+    separately in `directions` without splicing direction and outcome.
+  - Historical unconfirmed attempts on the same direction are always retained
+    in `delivery.receipts` and surfaced via `delivery.had_unconfirmed: true`
+    (and an explicit line in `--compact`) even after a later manual retry.
+- **Correlated reply fact (`reply.status`):** `found`, `not_found`, or
+  `ambiguous` (only when `multiple_directions` applies and at least one
+  correlated reply exists; otherwise `not_found`). Only
+  `channel_accepted` replies under the **same binding** whose `reply_to` equals
+  the queried `MESSAGE_ID` and whose direction is strictly opposite
+  (`from == orig.to`, `to == orig.from`) match; unrelated messages, wrong
+  directions, unbound-role attempts, rejected reply attempts, and identical IDs
+  from other teams or bindings are never mixed in. When an original delivery was
+  `unconfirmed` and a matching reply arrives later, **both** facts are preserved
+  (`delivery.status` remains `unconfirmed` alongside `reply.status: found`).
+- **Business completion (`business_completion`):** always `unknown` (never
+  inferred from delivery or replies). Corrupt completed receipt lines fail with
+  the exact file path, 1-based line number, and sanitized error classification
+  rather than being silently skipped; an unterminated trailing write fragment
+  is excluded and flagged (`unterminated_trailing_line: true`). Non-goals: no
+  auto-resend, durable task queue, cross-host protocol, or UI.
+
 **Native UI differences & multiline safety across Agents/containers.**
 - **Codex / Claude (Herdr TUI `herdr 0.9.5` & App/core `hc 0.1.23`):** CrewMoor
   passes the single rendered multiline string in one container call — one
@@ -332,13 +405,14 @@ the model on its initial turn.
 before any trigger bytes are written or before the TUI CLI child is spawned
 (including `NotStarted` budget exhaustion, pre-send `terminal.get`/verification/guard
 failures, Core socket connect or 0-byte write errors, and TUI `SpawnError`) or
-the container returns an explicit refusal (`herdr-core` valid JSON-RPC `"error"`
-object with integer `code`, string `message`, and no `result` such as `blocked`
-or `status_mismatch`; or TUI pre-write native refusal `agent_blocked`/`blocked`),
-the sender atomically revokes `<token>.pending` and reports `task not released`
-(`NotStarted` is returned unchanged). If submission becomes ambiguous after
-request bytes were written or after the TUI CLI child was spawned (`herdr-core`
-`terminal.send` partial write error, read timeout/`WouldBlock`/`os error 11`,
+the container returns an explicit proven pre-write refusal (`herdr-core` valid
+JSON-RPC `"error"` with `data.kind` in `blocked` / `agent_blocked` /
+`status_mismatch` and no `result`, or TUI pre-write native refusal
+`agent_blocked`/`blocked`), the sender atomically revokes `<token>.pending` and
+reports `task not released` (`NotStarted` is returned unchanged). If submission
+becomes ambiguous after request bytes were written or after the TUI CLI child
+was spawned (including `herdr-core` non-pre-write RPC errors such as
+`unavailable`, `terminal.send` partial write error, read timeout/`WouldBlock`/`os error 11`,
 EOF, malformed JSON, invalid RPC envelope including `error: null` or both
 `result` and `error`, or missing `turn`; TUI `agent prompt` timeout, stdout
 read/decode failure, non-pre-write-refusal errors such as `unknown`,
@@ -532,7 +606,8 @@ constraint compliance and Hook enforcement remain separate evidence.
 and `tests/team.rs` exercise the unified body-first rendering, system notice
 formatting and anti-spoofing, `--compact` and default/`--json` sender receipts,
 file and `stdin` (`-`) message input modes (including UTF-8 byte limits, identity
-checks, and zero-file/no-`TMPDIR` operation),
+checks, and zero-file/no-`TMPDIR` operation), per-binding receipt persistence
+and read-only `message query` correlation/isolation/corruption/FIFO checks,
 Chinese/multiline/quotes/backslashes/code blocks/JSON-looking bodies, empty vs
 long constraints, `reply_to` display, fixed identity binding, single submission
 per send, and all four Agents across TUI and App/core synthetic fixtures.

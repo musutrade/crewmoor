@@ -121,7 +121,14 @@ CrewMoor 本次从运行 `TEAM_DIR/team.json` 按接收角色读取约束原文�
 
 `已受理`（`accepted`）、`已排队`（`ticket-queued`）、`Hook 已注入`（`hook-injected`）
 只代表原生传输结果，不等于对方已阅读、执行或完成；`结果未确认` 时切勿自动重发，
-保存原请求与收据并报告一次。普通业务消息只走 `crewmoor message send`，
+保存原请求与收据并报告一次，可随时使用只读查询核对同一绑定下的投递回执与精确关联回复（零写入、零建锁、不触发 `agent prompt` 或 Hook，不替代主动交接，也不用于轮询）：
+
+```bash
+"$CREWMOOR" message query --compact -- "$BINDING" "$MESSAGE_ID"
+```
+
+- 默认/`--json` 输出结构化 JSON，严格分开展示 `delivery`（`channel_accepted` / `rejected_before_submit` / `unconfirmed` / `no_record` / `multiple_directions`）与 `reply`（仅匹配同一绑定下 `reply_to == MESSAGE_ID` 且方向相反的已受理回复），`business_completion` 恒为 `unknown`；若原投递为 `unconfirmed` 且后续收到匹配回复或同方向重试，历史未确认事实均完整保留、不抹掉原回执；查询以 `-` 开头的合法 `MESSAGE_ID` 时使用 `--` 分隔选项与位置参数。回执写入为尽力记录（只读目录写失败不反转已完成的发送结果，缺记录时显示 `no_record`）。
+- 普通业务消息只走 `crewmoor message send`，
 不绕过它使用 `herdr agent prompt`、`hc send` 或终端输入。它们可以是 CrewMoor 内部传输实现，
 不是另一条团队业务通道。
 
