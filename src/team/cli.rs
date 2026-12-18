@@ -1,21 +1,28 @@
 use super::{
     AntigravityPacing, Clock, allow_rule, bind, bind_all, compact, constraint, generate, load,
-    preflight, prompt, read, start, stop, tabs,
+    preflight, prompt, read, start, status, stop, tabs,
 };
 use crate::{Result, message, record::Record};
 use serde_json::Value;
 use std::{path::Path, time::Instant};
 
-pub(super) const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | bind TEAM_DIR (WORKER|--all) | stop TEAM_DIR | compact TEAM_DIR ROLE | constraint TEAM_DIR ROLE TEXT_FILE | allow-rule TEAM_DIR ROLE [--skip-source] -- ARGV... | rename-tabs TEAM_DIR";
+pub(super) const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | status TEAM_DIR [--compact|--json] | bind TEAM_DIR (WORKER|--all) | stop TEAM_DIR | compact TEAM_DIR ROLE | constraint TEAM_DIR ROLE TEXT_FILE | allow-rule TEAM_DIR ROLE [--skip-source] -- ARGV... | rename-tabs TEAM_DIR";
 
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
         return Ok(());
     }
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
-    if cmd == "generate" {
-        return generate::cli(rest);
+    run_command(cmd, rest)
+}
+fn run_command(cmd: &str, rest: &[String]) -> Result<()> {
+    match cmd {
+        "generate" => generate::cli(rest),
+        "status" => status::cli(rest),
+        _ => run_json_command(cmd, rest),
     }
+}
+fn run_json_command(cmd: &str, rest: &[String]) -> Result<()> {
     let value = dispatch(cmd, rest)?;
     let encoded = serde_json::to_string_pretty(&value)?;
     println!("{encoded}");

@@ -131,8 +131,38 @@ Agents and skills report only facts they can substantiate; an explicit `complete
 crewmoor feedback report /absolute/registry INSTANCE NATIVE_SESSION agent progress "Implementation complete; validation pending"
 crewmoor feedback report /absolute/registry INSTANCE NATIVE_SESSION skill complete "Requested change validated and handed off"
 crewmoor feedback show /absolute/registry INSTANCE
+crewmoor feedback show /absolute/registry INSTANCE --summary
 crewmoor feedback repair /absolute/registry INSTANCE
 ```
+
+### Zero-write streaming summary (`feedback show --summary`, Issue #125)
+
+`crewmoor feedback show REGISTRY INSTANCE` without flags keeps its full legacy
+output (including the `events` array). Passing `--summary` switches to a
+strictly zero-write, lock-free, single-pass streaming summary that works on
+read-only directories, instances without `operation.lock`, and standalone
+registered instances without a `TEAM_DIR`:
+
+- Never calls `Lock::acquire` or creates/modifies any file.
+- Streams completed (`\n`-terminated) lines in constant memory without building
+  a full `Vec<Event>`, omitting `events`, raw `native` objects, business report
+  `summary` bodies, startup args, ticket bodies, and credentials.
+- Resolves `native_session` via read-only `feedback::registered_session`
+  (covering Hook `SessionStart`, OpenCode `native-api`/`native-sse`, and
+  explicit registrations) and reports `latest_native_event` (event name, source,
+  and timestamp only) strictly for events matching that registered session.
+- Separates halt evidence (`halt.status`: `halted` only when
+  `session-rejected.flag` exists or a `native-hook` `session-rejected` record is
+  present, matching `require_unchanged`; `unknown` when corrupt/unreadable data
+  prevents ruling out a halt; `not_halted` otherwise) from non-halt
+  `latest_report_session_rejection` and `latest_hook_rejection`.
+- Reports an unterminated trailing line as `journal.unterminated_trailing_line: true`
+  without treating it as corrupt; when a completed line is corrupt, outputs all
+  available facts, `journal.corrupt_line`, `incomplete: true`, preserves any
+  confirmed halt evidence (or marks `halt.status: "unknown"`), and exits
+  non-zero. Exit code `0` means only that the read-only query completed, not
+  dispatch permission, and `Stop` never proves business completion.
+- Duplicate or unknown options (for example repeated `--summary`) are rejected.
 
 ### Partial-append boundary protection and explicit repair (Issue #61)
 

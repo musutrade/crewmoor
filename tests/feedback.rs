@@ -1712,3 +1712,306 @@ fn truncated_session_start_native_source_is_not_misclassified_as_rejection() {
     with_rej.push(b'\n');
     assert_multi_fragment_repair_blocked(dir.path(), &start, &with_rej);
 }
+
+#[test]
+fn feedback_show_summary_is_zero_write_readonly_sanitized_and_rejects_bad_flags() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root = instance_root(dir.path(), &ctx.instance);
+    ingest_session_and_report(dir.path(), &ctx.instance);
+    let _ = std::fs::remove_file(root.join("operation.lock"));
+    let before = dir_entries(&root);
+    assert!(!before.contains(&"operation.lock".to_string()));
+
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let output = run_feedback_show_cli(dir.path(), &ctx.instance, &["--summary"]);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let after = dir_entries(&root);
+    assert_eq!(before, after);
+    assert!(!root.join("operation.lock").exists());
+
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_summary_sanitized_fields(&doc);
+    assert_legacy_show_compatible(dir.path(), &ctx.instance);
+    assert_feedback_show_bad_flags_rejected(dir.path(), &ctx.instance);
+}
+
+fn ingest_session_and_report(registry: &std::path::Path, instance: &str) {
+    let start = payload(registry, "SessionStart");
+    let stop = payload(registry, "Stop");
+    for ev in [&start, &stop] {
+        feedback::ingest(
+            registry,
+            instance,
+            &AgentKind::Claude,
+            &serde_json::to_vec(ev).unwrap(),
+        )
+        .unwrap();
+    }
+    feedback::report(
+        registry,
+        instance,
+        "claude-native-1",
+        "agent",
+        "complete",
+        "SECRET_REPORT_BODY_DO_NOT_LEAK",
+    )
+    .unwrap();
+}
+
+fn run_feedback_show_cli(
+    registry: &std::path::Path,
+    instance: &str,
+    extra: &[&str],
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crewmoor"));
+    cmd.args(["feedback", "show", registry.to_str().unwrap(), instance]);
+    cmd.args(extra);
+    cmd.output().unwrap()
+}
+
+fn assert_summary_sanitized_fields(doc: &Value) {
+    assert_eq!(doc["agent_state"], "unknown");
+    assert_eq!(doc["session_registered"], true);
+    assert_eq!(doc["native_session"], "claude-native-1");
+    assert_eq!(doc["latest_native_event"]["event"], "Stop");
+    assert_eq!(doc["latest_native_event"]["source"], "native-hook");
+    assert_eq!(doc["latest_business_report"]["event"], "complete");
+    assert_eq!(doc["latest_business_report"]["source"], "agent-report");
+    assert_eq!(doc["halt"]["status"], "not_halted");
+    assert_eq!(doc["incomplete"], false);
+    assert!(doc.get("events").is_none());
+    let text = doc.to_string();
+    for secret in [
+        "SECRET_REPORT_BODY_DO_NOT_LEAK",
+        "SECRET_PROMPT",
+        "\"native\":",
+    ] {
+        assert!(!text.contains(secret), "leaked {secret} in {text}");
+    }
+}
+
+fn assert_legacy_show_compatible(registry: &std::path::Path, instance: &str) {
+    let output = run_feedback_show_cli(registry, instance, &[]);
+    assert!(output.status.success());
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["events"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        doc["latest_business_report"]["summary"],
+        "SECRET_REPORT_BODY_DO_NOT_LEAK"
+    );
+}
+
+fn assert_feedback_show_bad_flags_rejected(registry: &std::path::Path, instance: &str) {
+    for bad in [
+        vec!["--summary", "--summary"],
+        vec!["--unknown"],
+        vec!["--json"],
+        vec!["extra-arg"],
+    ] {
+        let out = run_feedback_show_cli(registry, instance, &bad);
+        assert!(!out.status.success(), "expected failure for {bad:?}");
+    }
+}
+
+#[test]
+fn feedback_show_summary_streams_long_opencode_journal_and_marks_unterminated_tail() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = registration(dir.path());
+    reg.agent = AgentKind::OpenCode;
+    reg.native_session_id = Some("oc-main-1".into());
+    let ctx = feedback::register(dir.path(), reg).unwrap();
+    let root = instance_root(dir.path(), &ctx.instance);
+    let journal = root.join("events.jsonl");
+
+    let mut file = std::fs::File::create(&journal).unwrap();
+    write_opencode_long_journal(&mut file);
+    file.write_all(br#"{"received_ms":999,"source":"native-sse","event":"partial"#)
+        .unwrap();
+    drop(file);
+
+    let out = run_feedback_show_cli(dir.path(), &ctx.instance, &["--summary"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["incomplete"], false);
+    assert_eq!(doc["native_session"], "oc-main-1");
+    assert_eq!(doc["latest_native_event"]["event"], "session.idle");
+    assert_eq!(doc["latest_native_event"]["source"], "native-sse");
+    assert_eq!(doc["journal"]["completed_lines"], 302);
+    assert_eq!(doc["journal"]["unterminated_trailing_line"], true);
+    assert!(doc["journal"].get("corrupt_line").is_none());
+}
+
+fn write_opencode_long_journal(file: &mut std::fs::File) {
+    use std::io::Write;
+    let create = json!({
+        "received_ms": 1,
+        "source": "native-api",
+        "event": "session.create",
+        "native_session_id": "oc-main-1",
+        "native": {"token": "SECRET_OPENCODE_TOKEN"}
+    });
+    file.write_all(format!("{create}\n").as_bytes()).unwrap();
+    for idx in 0..300u64 {
+        let ev = json!({
+            "received_ms": idx + 2,
+            "source": "native-sse",
+            "event": "session.idle",
+            "native_session_id": "oc-main-1",
+            "native": {}
+        });
+        file.write_all(format!("{ev}\n").as_bytes()).unwrap();
+    }
+    let foreign = json!({
+        "received_ms": 500,
+        "source": "native-sse",
+        "event": "foreign.event",
+        "native_session_id": "oc-other-99",
+        "native": {}
+    });
+    file.write_all(format!("{foreign}\n").as_bytes()).unwrap();
+}
+
+#[test]
+fn feedback_show_summary_separates_halt_report_rejection_hook_rejection_and_corrupt_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_summary_flag_only_halt(dir.path());
+    assert_summary_report_and_hook_rejections_not_halt(dir.path());
+    assert_summary_corrupt_line_unknown_vs_preserved_halt(dir.path());
+    assert_summary_corrupt_session_and_non_regular_journal(dir.path());
+}
+
+fn assert_summary_flag_only_halt(registry: &std::path::Path) {
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let root = instance_root(registry, &ctx.instance);
+    std::fs::write(root.join("session-rejected.flag"), b"1").unwrap();
+    let out = run_feedback_show_cli(registry, &ctx.instance, &["--summary"]);
+    assert!(out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["halt"]["status"], "halted");
+    assert_eq!(doc["halt"]["session_rejected_flag"], true);
+    assert_eq!(doc["halt"]["native_hook_session_rejected"], false);
+    assert_eq!(doc["incomplete"], false);
+}
+
+fn assert_summary_report_and_hook_rejections_not_halt(registry: &std::path::Path) {
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let start = payload(registry, "SessionStart");
+    feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        feedback::report(
+            registry,
+            &ctx.instance,
+            "foreign-session",
+            "agent",
+            "progress",
+            "wrong session report"
+        )
+        .is_err()
+    );
+    assert!(feedback::ingest(registry, &ctx.instance, &AgentKind::Claude, b"not json").is_err());
+
+    let out = run_feedback_show_cli(registry, &ctx.instance, &["--summary"]);
+    assert!(out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["halt"]["status"], "not_halted");
+    assert_eq!(
+        doc["latest_report_session_rejection"]["from"],
+        "agent-report"
+    );
+    assert_eq!(doc["latest_hook_rejection"]["source"], "hook-rejected");
+    assert_eq!(doc["latest_hook_rejection"]["reason"], "invalid-input");
+    assert_eq!(doc["incomplete"], false);
+}
+
+fn assert_summary_corrupt_line_unknown_vs_preserved_halt(registry: &std::path::Path) {
+    use std::io::Write;
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let root = instance_root(registry, &ctx.instance);
+    let start = payload(registry, "SessionStart");
+    feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("events.jsonl"))
+        .unwrap()
+        .write_all(
+            b"{\"received_ms\":\"SECRET_JOURNAL_TOKEN\",\"source\":\"native-hook\",\"event\":\"Stop\",\"native_session_id\":\"claude-native-1\",\"native\":{}}\n",
+        )
+        .unwrap();
+
+    let out_unknown = run_feedback_show_cli(registry, &ctx.instance, &["--summary"]);
+    assert!(!out_unknown.status.success());
+    let stdout_text = String::from_utf8_lossy(&out_unknown.stdout);
+    let stderr_text = String::from_utf8_lossy(&out_unknown.stderr);
+    assert!(
+        !stdout_text.contains("SECRET_JOURNAL_TOKEN"),
+        "{stdout_text}"
+    );
+    assert!(
+        !stderr_text.contains("SECRET_JOURNAL_TOKEN"),
+        "{stderr_text}"
+    );
+    let doc_unknown: Value = serde_json::from_slice(&out_unknown.stdout).unwrap();
+    assert_eq!(doc_unknown["incomplete"], true);
+    assert_eq!(doc_unknown["journal"]["corrupt_line"], 2);
+    assert_eq!(doc_unknown["latest_native_event"]["event"], "SessionStart");
+    assert_eq!(doc_unknown["halt"]["status"], "unknown");
+
+    // Adding native-hook session rejection after the corrupt line preserves halt evidence
+    // while still reporting corrupt line 2 and exiting non-zero.
+    let mut foreign = payload(registry, "SessionStart");
+    foreign["session_id"] = json!("claude-foreign-2");
+    assert!(
+        feedback::ingest(
+            registry,
+            &ctx.instance,
+            &AgentKind::Claude,
+            &serde_json::to_vec(&foreign).unwrap()
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_file(root.join("session-rejected.flag"));
+    let out_halted = run_feedback_show_cli(registry, &ctx.instance, &["--summary"]);
+    assert!(!out_halted.status.success());
+    let doc_halted: Value = serde_json::from_slice(&out_halted.stdout).unwrap();
+    assert_eq!(doc_halted["incomplete"], true);
+    assert_eq!(doc_halted["journal"]["corrupt_line"], 2);
+    assert_eq!(doc_halted["halt"]["status"], "halted");
+    assert_eq!(doc_halted["halt"]["native_hook_session_rejected"], true);
+}
+
+fn assert_summary_corrupt_session_and_non_regular_journal(registry: &std::path::Path) {
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let root = instance_root(registry, &ctx.instance);
+    std::fs::write(root.join("native-session.json"), b"not-json").unwrap();
+    std::fs::create_dir(root.join("events.jsonl")).unwrap();
+    let out = run_feedback_show_cli(registry, &ctx.instance, &["--summary"]);
+    assert!(!out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["incomplete"], true);
+    assert_eq!(doc["halt"]["status"], "unknown");
+}

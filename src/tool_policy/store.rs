@@ -160,6 +160,65 @@ fn session_modes<'a>(
     }
 }
 
+/// Read-only `codex-session-show` / `session-show` query executed directly from an already-verified
+/// open file descriptor (`/proc/self/fd/<fd>`) over OS pipes (zero tempfiles, no path TOCTOU).
+pub(crate) fn query_session(
+    checker: &std::fs::File,
+    guard: &Guard,
+    agent: &AgentKind,
+    session: &str,
+) -> std::result::Result<Option<SessionState>, &'static str> {
+    let Some((show_mode, _, scope)) =
+        session_modes(guard, agent, session).map_err(|_| "session store configuration invalid")?
+    else {
+        return Ok(None);
+    };
+    let store = guard
+        .session_store
+        .as_deref()
+        .ok_or("session store missing")?;
+    let command = checker_fd_command(checker, show_mode, store);
+    let raw = hook::run_raw_piped(command, &json!({"scope": scope, "session": session}))
+        .map_err(|_| "trusted checker session query failed")?;
+    parse_sanitized_show_output(&raw)
+}
+
+fn checker_fd_command(checker: &std::fs::File, mode: &str, store: &Path) -> Command {
+    use std::os::unix::{io::AsRawFd, process::CommandExt};
+    let raw_fd = checker.as_raw_fd();
+    let mut command = Command::new(format!("/proc/self/fd/{raw_fd}"));
+    command.arg(mode).arg(store);
+    // SAFETY: pre_exec runs in the forked child before execve; fcntl(F_SETFD, 0) is
+    // async-signal-safe and clears CLOEXEC only on the verified fd so both ELF binaries
+    // and shebang scripts execute the verified open inode without re-resolving paths.
+    unsafe {
+        command.pre_exec(move || clear_cloexec(raw_fd));
+    }
+    command
+}
+
+fn clear_cloexec(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    // SAFETY: fcntl(F_SETFD, 0) is async-signal-safe and operates on the child's verified fd.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+    (rc >= 0)
+        .then_some(())
+        .ok_or_else(std::io::Error::last_os_error)
+}
+
+fn parse_sanitized_show_output(
+    raw: &hook::RawOutput,
+) -> std::result::Result<Option<SessionState>, &'static str> {
+    if !raw.success {
+        if raw.stderr.contains("session is unbound") {
+            return Ok(None);
+        }
+        return Err("trusted checker session query failed (non-zero exit)");
+    }
+    serde_json::from_slice(&raw.stdout)
+        .map(Some)
+        .map_err(|_| "trusted checker returned invalid session state JSON")
+}
+
 fn show(guard: &Guard, mode: &str, scope: &str, session: &str) -> Result<Option<SessionState>> {
     let store = guard
         .session_store
@@ -168,6 +227,10 @@ fn show(guard: &Guard, mode: &str, scope: &str, session: &str) -> Result<Option<
     let mut command = Command::new(&guard.checker);
     command.arg(mode).arg(store);
     let raw = hook::run_raw(command, &json!({"scope": scope, "session": session}))?;
+    parse_show_output(mode, &raw)
+}
+
+fn parse_show_output(mode: &str, raw: &hook::RawOutput) -> Result<Option<SessionState>> {
     if !raw.success {
         if raw.stderr.contains("session is unbound") {
             return Ok(None);

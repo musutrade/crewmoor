@@ -103,6 +103,81 @@ pub(super) fn run_raw(command: Command, value: &Value) -> Result<RawOutput> {
         stderr: String::from_utf8_lossy(&err).trim().into(),
     })
 }
+
+type PipeReader = std::thread::JoinHandle<std::result::Result<Vec<u8>, String>>;
+
+/// Run an external checker over OS pipes only (zero tempfiles, works when `TMPDIR` is unusable).
+pub(super) fn run_raw_piped(command: Command, value: &Value) -> Result<RawOutput> {
+    let input = serde_json::to_vec(value)?;
+    let (mut child, out_reader, err_reader) = spawn_piped_child(command)?;
+    let written = write_pipe_stdin(child.stdin.take(), &input);
+    finish_piped(&mut child, written, out_reader, err_reader)
+}
+
+fn spawn_piped_child(
+    mut command: Command,
+) -> Result<(std::process::Child, PipeReader, PipeReader)> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let out_reader = spawn_pipe_reader(child.stdout.take(), 1_048_576, "checker output")?;
+    let err_reader = spawn_pipe_reader(child.stderr.take(), 65_536, "checker stderr")?;
+    Ok((child, out_reader, err_reader))
+}
+
+fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+    limit: u64,
+    label: &'static str,
+) -> Result<PipeReader> {
+    let reader = pipe.ok_or("checker output pipe missing")?;
+    Ok(std::thread::spawn(move || {
+        crate::fs_util::read_bounded(reader, limit, label).map_err(|e| e.to_string())
+    }))
+}
+
+fn write_pipe_stdin(stdin: Option<std::process::ChildStdin>, bytes: &[u8]) -> Result<()> {
+    let mut pipe = stdin.ok_or("checker stdin pipe missing")?;
+    match pipe.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn finish_piped(
+    child: &mut std::process::Child,
+    written: Result<()>,
+    out_reader: PipeReader,
+    err_reader: PipeReader,
+) -> Result<RawOutput> {
+    let status = wait_status(child, Duration::from_secs(6));
+    let out = join_pipe_reader(out_reader);
+    let err = join_pipe_reader(err_reader);
+    build_piped_output(written, status, out, err)
+}
+
+fn build_piped_output(
+    written: Result<()>,
+    status: Result<std::process::ExitStatus>,
+    out: Result<Vec<u8>>,
+    err: Result<Vec<u8>>,
+) -> Result<RawOutput> {
+    let status = status?;
+    written?;
+    Ok(RawOutput {
+        success: status.success(),
+        stdout: out?,
+        stderr: String::from_utf8_lossy(&err?).trim().into(),
+    })
+}
+
+fn join_pipe_reader(handle: PipeReader) -> Result<Vec<u8>> {
+    let result = handle.join().map_err(|_| "checker pipe reader panicked")?;
+    result.map_err(Into::into)
+}
 fn read_output_file(file: &mut std::fs::File, limit: u64, label: &str) -> Result<Vec<u8>> {
     file.rewind()?;
     crate::fs_util::read_bounded(file, limit, label)

@@ -170,6 +170,10 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
     assert!(team_help.status.success());
     let team_stdout = String::from_utf8_lossy(&team_help.stdout);
     assert!(
+        team_stdout.contains("status TEAM_DIR [--compact|--json]"),
+        "{team_stdout}"
+    );
+    assert!(
         team_stdout.contains("bind TEAM_DIR (WORKER|--all)"),
         "{team_stdout}"
     );
@@ -183,6 +187,10 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
         .unwrap();
     assert!(feedback_help.status.success());
     let feedback_stdout = String::from_utf8_lossy(&feedback_help.stdout);
+    assert!(
+        feedback_stdout.contains("show REGISTRY INSTANCE [--summary]"),
+        "{feedback_stdout}"
+    );
     assert!(
         feedback_stdout.contains("repair REGISTRY INSTANCE"),
         "{feedback_stdout}"
@@ -896,4 +904,128 @@ fn assert_prepare_profiles_and_issue_mismatch(env: &ScriptEnv, root: &Path) {
     let nn_brief = fs::read_to_string(root.join("nullnum-state/batches/nn122/brief.md")).unwrap();
     assert!(nn_brief.contains("issues/122.md"));
     assert!(!nn_brief.contains("issues/None.md"));
+}
+
+#[test]
+fn team_status_script_delegates_without_screen_scraping_and_preserves_exit_code() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/crewmoor-issue-team/scripts/team-status.py");
+    let source = fs::read_to_string(&script).unwrap();
+    assert!(!source.contains("\"hc\", \"read\""), "must not run hc read");
+    assert!(!source.contains("hc ls"), "must not scrape via hc ls");
+    assert!(
+        !source.contains("trust_prompt"),
+        "must not scrape trust prompts"
+    );
+    assert!(
+        !source.contains("/home/gem"),
+        "must not hardcode personal paths"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (team_dir, reg_dir, lead_inst) = seed_status_script_team(tmp.path());
+    assert_status_script_outputs(&script, &team_dir);
+    assert_status_script_propagates_corrupt_exit(&script, &team_dir, &reg_dir, &lead_inst);
+}
+
+fn seed_status_script_team(root: &Path) -> (std::path::PathBuf, std::path::PathBuf, String) {
+    let base = root.canonicalize().unwrap();
+    let reg = base.join("registry");
+    let team_dir = base.join("teams/script-team");
+    fs::create_dir_all(team_dir.join("roles/lead")).unwrap();
+    fs::create_dir_all(team_dir.join("roles/worker")).unwrap();
+    let lead_ctx = feedback::register(
+        &reg,
+        feedback::Registration {
+            team: "script-team".into(),
+            role: "lead".into(),
+            task: "issue-125".into(),
+            cwd: base.clone(),
+            agent: crewmoor::config::AgentKind::Claude,
+            agent_version: None,
+            evidence: feedback::Evidence::Synthetic,
+            native_session_id: Some("lead-s1".into()),
+        },
+    )
+    .unwrap();
+    fs::write(
+        team_dir.join("roles/lead/context.json"),
+        serde_json::to_vec_pretty(&lead_ctx).unwrap(),
+    )
+    .unwrap();
+    let team_doc = serde_json::json!({
+        "team": "script-team",
+        "task": "issue-125",
+        "runtime": "tui",
+        "runtime_binary": "/bin/true",
+        "runtime_version": "herdr 0.9.5",
+        "host": { "socket": base.join("herdr.sock"), "server_version": "0.9.5" },
+        "app_target": null,
+        "feedback_registry": reg,
+        "evidence": "synthetic",
+        "dispatcher": "lead",
+        "roles": [
+            { "role": "lead", "cwd": base, "agent": "claude", "agent_executable": "/bin/true" },
+            { "role": "worker", "cwd": base, "agent": "codex", "agent_executable": "/bin/true" }
+        ]
+    });
+    fs::write(
+        team_dir.join("team.json"),
+        serde_json::to_vec_pretty(&team_doc).unwrap(),
+    )
+    .unwrap();
+    (team_dir, reg, lead_ctx.instance)
+}
+
+fn run_team_status_script(script: &Path, team_dir: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new("python3")
+        .arg("-B")
+        .arg(script)
+        .arg(team_dir)
+        .args(["--crewmoor", env!("CARGO_BIN_EXE_crewmoor")])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn assert_status_script_outputs(script: &Path, team_dir: &Path) {
+    let table_out = run_team_status_script(script, team_dir, &[]);
+    assert!(
+        table_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&table_out.stderr)
+    );
+    let table = String::from_utf8_lossy(&table_out.stdout);
+    assert!(table.contains("ROLE"), "{table}");
+    assert!(table.contains("lead"), "{table}");
+    assert!(table.contains("lead-s1"), "{table}");
+
+    let json_out = run_team_status_script(script, team_dir, &["--json"]);
+    assert!(json_out.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(doc["team"], "script-team");
+    assert_eq!(doc["incomplete"], false);
+
+    let compact_out = run_team_status_script(script, team_dir, &["--compact"]);
+    assert!(compact_out.status.success());
+    let compact = String::from_utf8_lossy(&compact_out.stdout);
+    assert_eq!(compact.lines().count(), 2, "{compact}");
+}
+
+fn assert_status_script_propagates_corrupt_exit(
+    script: &Path,
+    team_dir: &Path,
+    reg_dir: &Path,
+    lead_inst: &str,
+) {
+    let journal = reg_dir.join(format!("instances/{lead_inst}/events.jsonl"));
+    fs::write(&journal, b"{\"broken\":1}\n").unwrap();
+    let table_bad = run_team_status_script(script, team_dir, &[]);
+    assert!(!table_bad.status.success());
+    let table = String::from_utf8_lossy(&table_bad.stdout);
+    assert!(table.contains("lead"), "{table}");
+    let json_bad = run_team_status_script(script, team_dir, &["--json"]);
+    assert!(!json_bad.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&json_bad.stdout).unwrap();
+    assert_eq!(doc["incomplete"], true);
 }
