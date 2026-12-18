@@ -1056,10 +1056,8 @@ fn unexpected_clear_still_halts_and_late_old_instance_events_or_receipts_never_a
     )
     .unwrap_err()
     .to_string();
-    assert!(
-        err.contains("halted") || err.contains("changed native session"),
-        "{err}"
-    );
+    let blocked = err.contains("halted") || err.contains("changed native session");
+    assert!(blocked, "{err}");
 }
 
 #[test]
