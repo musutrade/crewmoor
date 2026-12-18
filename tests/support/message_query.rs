@@ -884,6 +884,7 @@ fn antigravity_post_submit_withdrawal_and_hook_refusal_record_unconfirmed() {
     assert_eq!(rep_a.delivery.failure_kind.as_deref(), Some("hook_refused"));
 }
 
+#[derive(Clone, Copy)]
 enum CoreSendFailure {
     Unavailable,
     Blocked,
@@ -1044,5 +1045,164 @@ fn core_native_unavailable_records_unconfirmed_while_pre_write_refusals_record_r
             Some(expect_kind),
             "{id}"
         );
+    }
+}
+
+fn rename_pending_tickets(registry: &Path, ext: &str) {
+    let dir = registry.join(message::antigravity::TICKET_DIRECTORY);
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("pending") {
+            fs::rename(&path, path.with_extension(ext)).unwrap();
+        }
+    }
+}
+
+struct CoreAgyTransport {
+    cwd: std::path::PathBuf,
+    registry: std::path::PathBuf,
+    disp_pid: u32,
+    work_pid: u32,
+    failure: CoreSendFailure,
+    ticket_ext: Option<&'static str>,
+}
+impl CoreAgyTransport {
+    fn terminal_info(&self, handle: &str) -> Value {
+        let pid = if handle == "t1" {
+            self.disp_pid
+        } else {
+            self.work_pid
+        };
+        json!({
+            "address": handle,
+            "created_ms": 100u64,
+            "pid": pid,
+            "cwd": self.cwd,
+            "argv": [super::agents::EXECUTABLE],
+            "reported": true,
+            "status": {"state": "working"}
+        })
+    }
+    fn handle_send(&self) -> crewmoor::Result<Value> {
+        if let Some(ext) = self.ticket_ext {
+            rename_pending_tickets(&self.registry, ext);
+        }
+        let inner = CoreMockTransport {
+            cwd: self.cwd.clone(),
+            disp_pid: self.disp_pid,
+            work_pid: self.work_pid,
+            failure: self.failure,
+        };
+        inner.send_error()
+    }
+}
+impl message::Transport for CoreAgyTransport {
+    fn remaining(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(30)
+    }
+    fn claim_window(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(20)
+    }
+    fn call(&self, _config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+        match args.first().map(String::as_str) {
+            Some("server") => Ok(json!({"core": {"id": "core-74"}, "version": "0.1.23"})),
+            Some("get") => Ok(self.terminal_info(&args[1])),
+            Some("send") => self.handle_send(),
+            _ => Err("unexpected mock core-agy call".into()),
+        }
+    }
+}
+
+fn core_agy_binding_for_test() -> (Fixture, message::Binding, std::path::PathBuf, u32, u32) {
+    let mut fixture = Fixture::new();
+    let worker = super::register(
+        fixture.dir.path(),
+        "worker",
+        crewmoor::config::AgentKind::Antigravity,
+        Some("core-agy-conv-1"),
+    );
+    fixture.config.worker.instance = worker;
+    fixture.agents =
+        super::agents::Agents::spawn(fixture.dir.path(), &[("w1:p1", "codex"), ("w1:p2", "agy")]);
+    let (binding, binding_path, disp_pid, work_pid) = core_binding_for_receipt_test(&mut fixture);
+    (fixture, binding, binding_path, disp_pid, work_pid)
+}
+
+#[test]
+fn core_antigravity_unavailable_keeps_unconfirmed_for_pending_refused_and_accepts_injected() {
+    let (fixture, binding, binding_path, disp_pid, work_pid) = core_agy_binding_for_test();
+    let base_msg = |id: &str| Message {
+        id: id.into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "core antigravity unavailable classification".into(),
+    };
+    let make_transport = |failure, ticket_ext| CoreAgyTransport {
+        cwd: fixture.dir.path().to_path_buf(),
+        registry: fixture.dir.path().to_path_buf(),
+        disp_pid,
+        work_pid,
+        failure,
+        ticket_ext,
+    };
+
+    // (a) unavailable + ticket still .pending -> unconfirmed (not revoked as pre-write refusal).
+    let t_pending = make_transport(CoreSendFailure::Unavailable, None);
+    let err_p = message::send_with_receipts(
+        &binding_path,
+        &binding,
+        &base_msg("core-agy-unavail-pending"),
+        &t_pending,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_p.starts_with(message::SUBMISSION_UNCONFIRMED),
+        "{err_p}"
+    );
+    let rep_p = message::query(&binding_path, &binding, "core-agy-unavail-pending").unwrap();
+    assert_eq!(rep_p.delivery.status, "unconfirmed");
+    assert_eq!(rep_p.delivery.failure_kind.as_deref(), Some("timeout"));
+
+    // (b) unavailable + Hook wrote .refused -> unconfirmed (hook_refused).
+    let t_refused = make_transport(CoreSendFailure::Unavailable, Some("refused"));
+    let err_r = message::send_with_receipts(
+        &binding_path,
+        &binding,
+        &base_msg("core-agy-unavail-refused"),
+        &t_refused,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_r.contains("different instance or conversation"),
+        "{err_r}"
+    );
+    let rep_r = message::query(&binding_path, &binding, "core-agy-unavail-refused").unwrap();
+    assert_eq!(rep_r.delivery.status, "unconfirmed");
+    assert_eq!(rep_r.delivery.failure_kind.as_deref(), Some("hook_refused"));
+
+    // (c) unavailable + Hook wrote .injected -> channel_accepted (hook-injected).
+    let t_injected = make_transport(CoreSendFailure::Unavailable, Some("injected"));
+    let msg_injected = base_msg("core-agy-unavail-injected");
+    let ok_receipt =
+        message::send_with_receipts(&binding_path, &binding, &msg_injected, &t_injected).unwrap();
+    assert_eq!(ok_receipt.transport, "hook-injected");
+    let rep_i = message::query(&binding_path, &binding, "core-agy-unavail-injected").unwrap();
+    assert_eq!(rep_i.delivery.status, "channel_accepted");
+    assert_eq!(rep_i.delivery.transport.as_deref(), Some("hook-injected"));
+
+    // (d) Controls: proven pre-write refusals (blocked, status_mismatch) stay rejected_before_submit.
+    for (id, failure) in [
+        ("core-agy-blocked", CoreSendFailure::Blocked),
+        ("core-agy-mismatch", CoreSendFailure::StatusMismatch),
+    ] {
+        let t_ref = make_transport(failure, None);
+        assert!(
+            message::send_with_receipts(&binding_path, &binding, &base_msg(id), &t_ref).is_err()
+        );
+        let rep = message::query(&binding_path, &binding, id).unwrap();
+        assert_eq!(rep.delivery.status, "rejected_before_submit", "{id}");
     }
 }

@@ -205,10 +205,10 @@ fn prepare_antigravity_send(
 fn classify_core_send_error(
     error: Box<dyn std::error::Error>,
 ) -> super::antigravity::TriggerFailure {
-    if error.is::<crate::app::PostWriteError>() {
-        super::antigravity::TriggerFailure::Ambiguous(error)
-    } else {
+    if error.is::<super::NotStarted>() || super::core_pre_submit_kind(error.as_ref()).is_some() {
         super::antigravity::TriggerFailure::PreWrite(error)
+    } else {
+        super::antigravity::TriggerFailure::Ambiguous(error)
     }
 }
 fn antigravity_input(value: &Value, terminal: &str, ticket: &str) -> Result<Vec<String>> {

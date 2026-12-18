@@ -373,7 +373,9 @@ fn pre_submit_kind(
     }
     None
 }
-fn core_pre_submit_kind(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+pub(super) fn core_pre_submit_kind(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<&'static str> {
     if error.is::<crate::app::PostWriteError>() {
         return None;
     }
@@ -385,14 +387,14 @@ fn core_pre_submit_kind(error: &(dyn std::error::Error + 'static)) -> Option<&'s
     }
     None
 }
-/// Only core RPC codes proven to fail before writing terminal input (e.g. `status_mismatch`;
-/// `blocked`/`agent_blocked` are handled via `has_pre_write_refusal`) map to pre-submit refusal.
-/// Codes such as `unavailable` (which herdr-core can return after writing input) stay unconfirmed.
+/// Only core RPC codes proven to fail before writing terminal input (`blocked`, `agent_blocked`,
+/// `status_mismatch`) map to pre-submit refusal; codes such as `unavailable` (which herdr-core can
+/// return after writing input) stay unconfirmed/ambiguous across both plain and Antigravity sends.
 fn core_native_pre_submit_kind(code: &str) -> Option<&'static str> {
-    if code == "status_mismatch" {
-        Some("core_rejected")
-    } else {
-        None
+    match code {
+        "blocked" | "agent_blocked" => Some("agent_blocked"),
+        "status_mismatch" => Some("core_rejected"),
+        _ => None,
     }
 }
 fn submission(

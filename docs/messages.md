@@ -405,13 +405,14 @@ the model on its initial turn.
 before any trigger bytes are written or before the TUI CLI child is spawned
 (including `NotStarted` budget exhaustion, pre-send `terminal.get`/verification/guard
 failures, Core socket connect or 0-byte write errors, and TUI `SpawnError`) or
-the container returns an explicit refusal (`herdr-core` valid JSON-RPC `"error"`
-object with integer `code`, string `message`, and no `result` such as `blocked`
-or `status_mismatch`; or TUI pre-write native refusal `agent_blocked`/`blocked`),
-the sender atomically revokes `<token>.pending` and reports `task not released`
-(`NotStarted` is returned unchanged). If submission becomes ambiguous after
-request bytes were written or after the TUI CLI child was spawned (`herdr-core`
-`terminal.send` partial write error, read timeout/`WouldBlock`/`os error 11`,
+the container returns an explicit proven pre-write refusal (`herdr-core` valid
+JSON-RPC `"error"` with `data.kind` in `blocked` / `agent_blocked` /
+`status_mismatch` and no `result`, or TUI pre-write native refusal
+`agent_blocked`/`blocked`), the sender atomically revokes `<token>.pending` and
+reports `task not released` (`NotStarted` is returned unchanged). If submission
+becomes ambiguous after request bytes were written or after the TUI CLI child
+was spawned (including `herdr-core` non-pre-write RPC errors such as
+`unavailable`, `terminal.send` partial write error, read timeout/`WouldBlock`/`os error 11`,
 EOF, malformed JSON, invalid RPC envelope including `error: null` or both
 `result` and `error`, or missing `turn`; TUI `agent prompt` timeout, stdout
 read/decode failure, non-pre-write-refusal errors such as `unknown`,
