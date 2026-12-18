@@ -118,8 +118,9 @@ fn query_preserves_unconfirmed_receipt_when_correlated_reply_arrives_and_isolate
     };
     assert!(send_stdin(&fixture, bp, &good_reply).status.success());
 
-    // 4. Foreign team with identical message ID must never leak in (even if written to same log).
+    // 4. Foreign team/binding with identical message ID (including same instances, different team) must never leak in.
     inject_foreign_team_reply(&binding_path, "req-74-unc");
+    inject_same_instance_other_team_reply(&binding_path, &fixture.binding(), "req-74-unc");
 
     let after = run_query(&["message", "query", bp, "req-74-unc", "--json"], &bad_tmp);
     assert!(after.status.success());
@@ -239,6 +240,32 @@ fn inject_foreign_team_reply(binding_path: &Path, message_id: &str) {
         .open(message::receipt_log_path(binding_path).unwrap())
         .unwrap();
     orig_log.write_all(&foreign_log).unwrap();
+}
+
+fn inject_same_instance_other_team_reply(
+    binding_path: &Path,
+    binding: &message::Binding,
+    message_id: &str,
+) {
+    use std::io::Write;
+    let record = json!({
+        "recorded_ms": 999_999u64,
+        "team": "other-team-only",
+        "dispatcher_instance": binding.dispatcher.context.instance,
+        "worker_instance": binding.worker.context.instance,
+        "id": "same-inst-other-team-reply",
+        "from": "worker",
+        "to": "dispatcher",
+        "reply_to": message_id,
+        "delivery": "channel_accepted",
+        "transport": "accepted"
+    });
+    let mut orig_log = fs::OpenOptions::new()
+        .append(true)
+        .open(message::receipt_log_path(binding_path).unwrap())
+        .unwrap();
+    let line = format!("{record}\n");
+    orig_log.write_all(line.as_bytes()).unwrap();
 }
 
 #[test]
@@ -425,9 +452,14 @@ fn assert_corrupt_variants_and_fifo(
     let bad_lines: &[&[u8]] = &[
         b"\xff\xfe\n",
         b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"channel_accepted\"}\n",
-        b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"unconfirmed\",\"transport\":\"accepted\"}\n",
-        b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"reply_to\":\"m1\",\"delivery\":\"unconfirmed\"}\n",
-        b"{\"recorded_ms\":1,\"team\":\"\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"unconfirmed\"}\n",
+        b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"channel_accepted\",\"transport\":\"SECRET_RAW_STDERR\"}\n",
+        b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"channel_accepted\",\"transport\":\"rejected\"}\n",
+        b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"unconfirmed\",\"transport\":\"accepted\",\"failure_kind\":\"timeout\"}\n",
+        b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"unconfirmed\",\"failure_kind\":\"SECRET_FAILURE_RAW\"}\n",
+        b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"rejected_before_submit\",\"failure_kind\":\"timeout\"}\n",
+        b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"unconfirmed\",\"failure_kind\":\"role_invalid\"}\n",
+        b"{\"recorded_ms\":1,\"team\":\"t\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"reply_to\":\"m1\",\"delivery\":\"unconfirmed\",\"failure_kind\":\"timeout\"}\n",
+        b"{\"recorded_ms\":1,\"team\":\"\",\"dispatcher_instance\":\"d\",\"worker_instance\":\"w\",\"id\":\"m1\",\"from\":\"dispatcher\",\"to\":\"worker\",\"delivery\":\"unconfirmed\",\"failure_kind\":\"timeout\"}\n",
     ];
     for line in bad_lines {
         let mut data = orig_bytes.to_vec();
@@ -435,7 +467,13 @@ fn assert_corrupt_variants_and_fifo(
         fs::write(log_path, &data).unwrap();
         let out = run_query(&["message", "query", bp, "request-9-1"], bad_tmp);
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("at line 2"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("at line 2"), "{stderr}");
+        assert!(!stdout.contains("SECRET_RAW_STDERR"), "{stdout}");
+        assert!(!stderr.contains("SECRET_RAW_STDERR"), "{stderr}");
+        assert!(!stdout.contains("SECRET_FAILURE_RAW"), "{stdout}");
+        assert!(!stderr.contains("SECRET_FAILURE_RAW"), "{stderr}");
     }
 
     // Unpaired FIFO at receipt log or binding path must fail immediately without blocking.
@@ -475,4 +513,338 @@ fn assert_bad_query_cli_args(bp: &str, bad_tmp: &Path) {
 fn mkfifo(path: &Path) {
     let status = Command::new("mkfifo").arg(path).status().unwrap();
     assert!(status.success(), "mkfifo failed for {}", path.display());
+}
+
+#[test]
+fn query_groups_multi_direction_and_same_direction_retries_without_hiding_unconfirmed() {
+    let fixture = Fixture::new();
+    let (_, binding_path) = write_binding_json(&fixture, "binding-multi.json");
+    let bp = binding_path.to_str().unwrap();
+    let bad_tmp = fixture.dir.path().join("query-no-tmp");
+
+    // 1. M(dispatcher -> worker, unconfirmed) + R(worker -> dispatcher, accepted) + M(dispatcher -> other, rejected).
+    let mut state = json!({
+        "w1:p1": agent("codex", "codex-1", "w1:p1", "term_one"),
+        "w1:p2": agent("claude", "claude-1", "w1:p2", "term_two"),
+        "prompt_failure": true
+    });
+    fixture.state(&state);
+    let m_worker = Message {
+        id: "m-multi-1".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "first attempt".into(),
+    };
+    assert!(!send_stdin(&fixture, bp, &m_worker).status.success());
+
+    state.as_object_mut().unwrap().remove("prompt_failure");
+    fixture.state(&state);
+    let reply = Message {
+        id: "r-multi-1".into(),
+        from: "worker".into(),
+        to: "dispatcher".into(),
+        reply_to: Some("m-multi-1".into()),
+        content: "worker reply".into(),
+    };
+    assert!(send_stdin(&fixture, bp, &reply).status.success());
+
+    let m_other = Message {
+        id: "m-multi-1".into(),
+        from: "dispatcher".into(),
+        to: "other".into(),
+        reply_to: None,
+        content: "misaddressed reuse".into(),
+    };
+    assert!(!send_stdin(&fixture, bp, &m_other).status.success());
+
+    let q1 = run_query(&["message", "query", bp, "m-multi-1"], &bad_tmp);
+    assert!(q1.status.success());
+    let j1: Value = serde_json::from_slice(&q1.stdout).unwrap();
+    assert_eq!(j1["from"], "dispatcher");
+    assert_eq!(j1["to"], "worker");
+    assert_eq!(j1["delivery"]["status"], "unconfirmed");
+    assert_eq!(j1["delivery"]["had_unconfirmed"], true);
+    assert_eq!(j1["reply"]["status"], "found");
+    assert_eq!(j1["reply"]["replies"][0]["id"], "r-multi-1");
+    assert_eq!(j1["directions"].as_array().unwrap().len(), 2);
+
+    let c1 = run_query(
+        &["message", "query", "--compact", bp, "m-multi-1"],
+        &bad_tmp,
+    );
+    let c1_text = String::from_utf8(c1.stdout).unwrap();
+    assert!(c1_text.contains("dispatcher → worker"), "{c1_text}");
+    assert!(c1_text.contains("投递：投递未确认"), "{c1_text}");
+    assert!(
+        c1_text.contains("r-multi-1 (worker → dispatcher)"),
+        "{c1_text}"
+    );
+    assert!(
+        c1_text.contains("其他方向尝试：dispatcher → other"),
+        "{c1_text}"
+    );
+
+    // 2. Same-direction explicit resend after unconfirmed preserves historical unconfirmed in JSON and compact.
+    assert!(send_stdin(&fixture, bp, &m_worker).status.success());
+    let q2 = run_query(&["message", "query", bp, "m-multi-1"], &bad_tmp);
+    let j2: Value = serde_json::from_slice(&q2.stdout).unwrap();
+    assert_eq!(j2["delivery"]["status"], "channel_accepted");
+    assert_eq!(j2["delivery"]["had_unconfirmed"], true);
+    assert_eq!(j2["delivery"]["receipts"].as_array().unwrap().len(), 2);
+    assert_eq!(j2["delivery"]["receipts"][0]["delivery"], "unconfirmed");
+    assert_eq!(
+        j2["delivery"]["receipts"][1]["delivery"],
+        "channel_accepted"
+    );
+    let c2 = run_query(
+        &["message", "query", "--compact", bp, "m-multi-1"],
+        &bad_tmp,
+    );
+    let c2_text = String::from_utf8(c2.stdout).unwrap();
+    assert!(c2_text.contains("历史未确认"), "{c2_text}");
+
+    // 3. Reverse bound direction reusing same ID reports multiple_directions without losing original R.
+    let m_reverse = Message {
+        id: "m-multi-1".into(),
+        from: "worker".into(),
+        to: "dispatcher".into(),
+        reply_to: None,
+        content: "reverse reuse".into(),
+    };
+    assert!(send_stdin(&fixture, bp, &m_reverse).status.success());
+    let q3 = run_query(&["message", "query", bp, "m-multi-1"], &bad_tmp);
+    let j3: Value = serde_json::from_slice(&q3.stdout).unwrap();
+    assert!(j3["from"].is_null());
+    assert!(j3["to"].is_null());
+    assert_eq!(j3["delivery"]["status"], "multiple_directions");
+    assert_eq!(j3["delivery"]["had_unconfirmed"], true);
+    assert_eq!(j3["reply"]["status"], "ambiguous");
+    assert_eq!(
+        j3["directions"][0]["reply"]["replies"][0]["id"],
+        "r-multi-1"
+    );
+    let c3 = run_query(
+        &["message", "query", "--compact", bp, "m-multi-1"],
+        &bad_tmp,
+    );
+    let c3_text = String::from_utf8(c3.stdout).unwrap();
+    assert!(
+        c3_text.contains("方向分组：dispatcher → worker"),
+        "{c3_text}"
+    );
+    assert!(
+        c3_text.contains("方向分组：worker → dispatcher"),
+        "{c3_text}"
+    );
+}
+
+#[test]
+fn query_supports_dash_prefixed_message_ids_via_double_dash_terminator() {
+    let fixture = Fixture::new();
+    let (_, binding_path) = write_binding_json(&fixture, "binding-dash.json");
+    let bp = binding_path.to_str().unwrap();
+    let bad_tmp = fixture.dir.path().join("query-no-tmp");
+
+    for id in ["-req-74", "--json"] {
+        let msg = Message {
+            id: id.into(),
+            from: "dispatcher".into(),
+            to: "worker".into(),
+            reply_to: None,
+            content: "dash-prefixed id".into(),
+        };
+        assert!(send_stdin(&fixture, bp, &msg).status.success());
+    }
+
+    let q_req = run_query(&["message", "query", "--", bp, "-req-74"], &bad_tmp);
+    assert!(
+        q_req.status.success(),
+        "{}",
+        String::from_utf8_lossy(&q_req.stderr)
+    );
+    let j_req: Value = serde_json::from_slice(&q_req.stdout).unwrap();
+    assert_eq!(j_req["message_id"], "-req-74");
+    assert_eq!(j_req["delivery"]["status"], "channel_accepted");
+
+    let q_json = run_query(
+        &["message", "query", "--compact", "--", bp, "--json"],
+        &bad_tmp,
+    );
+    assert!(
+        q_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&q_json.stderr)
+    );
+    let text = String::from_utf8(q_json.stdout).unwrap();
+    assert!(text.contains("消息 --json"), "{text}");
+
+    let q_mid = run_query(&["message", "query", bp, "--", "-req-74"], &bad_tmp);
+    assert!(
+        q_mid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&q_mid.stderr)
+    );
+
+    let extra = run_query(
+        &[
+            "message",
+            "query",
+            "--compact",
+            "--",
+            bp,
+            "-req-74",
+            "extra",
+        ],
+        &bad_tmp,
+    );
+    assert!(!extra.status.success());
+}
+
+struct PromptSpawnErrorTransport;
+impl message::Transport for PromptSpawnErrorTransport {
+    fn call(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+        if args.get(1).map(String::as_str) == Some("prompt") {
+            let mut missing = Command::new("/nonexistent/crewmoor-missing-prompt-bin");
+            crewmoor::transport::output_piped(&mut missing, std::time::Duration::from_secs(1))?;
+        }
+        message::Native.call(config, args)
+    }
+}
+
+#[test]
+fn tui_prompt_spawn_error_records_rejected_before_submit_through_full_send_wrapper() {
+    let fixture = Fixture::new();
+    let (binding, binding_path) = write_binding_json(&fixture, "binding-spawn.json");
+    let msg = Message {
+        id: "req-spawn-74".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "prompt spawn fails before child starts".into(),
+    };
+    let err =
+        message::send_with_receipts(&binding_path, &binding, &msg, &PromptSpawnErrorTransport)
+            .unwrap_err()
+            .to_string();
+    assert!(err.starts_with(message::SUBMISSION_UNCONFIRMED), "{err}");
+    let report = message::query(&binding_path, &binding, "req-spawn-74").unwrap();
+    assert_eq!(report.delivery.status, "rejected_before_submit");
+    assert_eq!(
+        report.delivery.failure_kind.as_deref(),
+        Some("spawn_failed")
+    );
+}
+
+struct AgyPostSubmitTransport {
+    refuse_ticket: bool,
+    prompt_seen: std::sync::atomic::AtomicBool,
+    registry: std::path::PathBuf,
+}
+impl AgyPostSubmitTransport {
+    fn is_post_submit_get(&self, args: &[String]) -> bool {
+        self.prompt_seen.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.refuse_ticket
+            && args.get(1).map(String::as_str) == Some("get")
+    }
+}
+impl message::Transport for AgyPostSubmitTransport {
+    fn claim_window(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(20)
+    }
+    fn call(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+        if args.get(1).map(String::as_str) == Some("prompt") {
+            self.prompt_seen
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.refuse_ticket {
+                mark_pending_tickets_refused(&self.registry);
+            }
+            return message::Native.call(config, args);
+        }
+        if self.is_post_submit_get(args) {
+            return Err("simulated post-submit receiver identity failure".into());
+        }
+        message::Native.call(config, args)
+    }
+}
+
+fn mark_pending_tickets_refused(registry: &Path) {
+    let dir = registry.join(message::antigravity::TICKET_DIRECTORY);
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("pending") {
+            fs::rename(&path, path.with_extension("refused")).unwrap();
+        }
+    }
+}
+
+fn agy_fixture() -> (Fixture, message::Binding, std::path::PathBuf) {
+    let mut fixture = Fixture::new();
+    let worker = super::register(
+        fixture.dir.path(),
+        "worker",
+        crewmoor::config::AgentKind::Antigravity,
+        Some("agy-conv-1"),
+    );
+    fixture.config.worker.instance = worker;
+    fixture.agents =
+        super::agents::Agents::spawn(fixture.dir.path(), &[("w1:p1", "codex"), ("w1:p2", "agy")]);
+    fixture.state(&json!({
+        "w1:p1": agent("codex", "codex-1", "w1:p1", "term_one"),
+        "w1:p2": agent("agy", "agy-conv-1", "w1:p2", "term_two")
+    }));
+    let (binding, path) = write_binding_json(&fixture, "binding-agy-74.json");
+    (fixture, binding, path)
+}
+
+#[test]
+fn antigravity_post_submit_withdrawal_and_hook_refusal_record_unconfirmed() {
+    let (fixture, binding, binding_path) = agy_fixture();
+    let withdraw_transport = AgyPostSubmitTransport {
+        refuse_ticket: false,
+        prompt_seen: std::sync::atomic::AtomicBool::new(false),
+        registry: fixture.dir.path().to_path_buf(),
+    };
+    let msg_withdraw = Message {
+        id: "agy-recheck-74".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "trigger succeeds then recheck withdraws".into(),
+    };
+    let err =
+        message::send_with_receipts(&binding_path, &binding, &msg_withdraw, &withdraw_transport)
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("do not automatically resend"), "{err}");
+    let rep_w = message::query(&binding_path, &binding, "agy-recheck-74").unwrap();
+    assert_eq!(rep_w.delivery.status, "unconfirmed");
+    assert_eq!(
+        rep_w.delivery.failure_kind.as_deref(),
+        Some("post_submit_withdrawn")
+    );
+
+    let refuse_transport = AgyPostSubmitTransport {
+        refuse_ticket: true,
+        prompt_seen: std::sync::atomic::AtomicBool::new(false),
+        registry: fixture.dir.path().to_path_buf(),
+    };
+    let msg_refuse = Message {
+        id: "agy-refused-74".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "trigger succeeds then hook refuses".into(),
+    };
+    let err_r =
+        message::send_with_receipts(&binding_path, &binding, &msg_refuse, &refuse_transport)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err_r.contains("different instance or conversation"),
+        "{err_r}"
+    );
+    let rep_r = message::query(&binding_path, &binding, "agy-refused-74").unwrap();
+    assert_eq!(rep_r.delivery.status, "unconfirmed");
+    assert_eq!(rep_r.delivery.failure_kind.as_deref(), Some("hook_refused"));
 }

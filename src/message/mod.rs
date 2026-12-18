@@ -15,8 +15,8 @@ pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
 pub use format::{format_receipt, format_send_error};
 pub use receipt::{
-    DeliveryFact, DeliveryStatus, QueryReport, ReceiptEntry, ReceiptRecord, ReplyFact,
-    format_query_compact, log_path as receipt_log_path, query, record_outcome,
+    DeliveryFact, DeliveryStatus, DirectionGroup, QueryReport, ReceiptEntry, ReceiptRecord,
+    ReplyFact, format_query_compact, log_path as receipt_log_path, query, record_outcome,
 };
 pub use transport::{Bounded, Native, NotStarted, Transport};
 /// Prefix of every send error raised after the native prompt call was made.
@@ -84,6 +84,7 @@ impl Message {
     }
 }
 /// Submit one envelope with the unchanged business message and current recipient constraints.
+/// Callers needing automatic per-binding receipt persistence should use [`send_with_receipts`].
 pub fn send<'a>(
     binding: &'a Binding,
     message: &'a Message,
@@ -91,6 +92,19 @@ pub fn send<'a>(
 ) -> Result<Receipt<'a>> {
     let recipient = route(binding, message, transport)?;
     do_send(binding, recipient, message, None, false, transport)
+}
+/// Submit one message through [`send`] and best-effort persist its minimal receipt fact beside
+/// `binding_path`. Receipt write failures (such as read-only binding directories) never override
+/// the underlying send outcome.
+pub fn send_with_receipts<'a>(
+    binding_path: &std::path::Path,
+    binding: &'a Binding,
+    message: &'a Message,
+    transport: &impl Transport,
+) -> Result<Receipt<'a>> {
+    let result = send(binding, message, transport);
+    let _ = receipt::record_outcome(binding_path, binding, message, &result);
+    result
 }
 /// Send a halt notification to the dispatcher only.
 /// Skips the sender session check because the worker has a rejected session after `/clear`.
@@ -205,10 +219,14 @@ fn do_send<'a>(
 pub(crate) struct SubmissionError {
     display: String,
     pre_write_refusal: Option<String>,
+    pre_submit_kind: Option<&'static str>,
 }
 impl SubmissionError {
     pub(crate) fn pre_write_refusal(&self) -> Option<&str> {
         self.pre_write_refusal.as_deref()
+    }
+    pub(crate) fn pre_submit_kind(&self) -> Option<&'static str> {
+        self.pre_submit_kind
     }
 }
 impl std::fmt::Display for SubmissionError {
@@ -217,6 +235,27 @@ impl std::fmt::Display for SubmissionError {
     }
 }
 impl std::error::Error for SubmissionError {}
+
+/// Transparent wrapper marking errors raised after a native trigger/prompt was already submitted
+/// (such as Antigravity post-submit recheck withdrawal or Hook refusal) so receipts never classify
+/// them as `rejected_before_submit`.
+#[derive(Debug)]
+pub(crate) struct PostSubmitError(Box<dyn std::error::Error>);
+impl PostSubmitError {
+    pub(crate) fn wrap(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        Box::new(Self(error))
+    }
+}
+impl std::fmt::Display for PostSubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for PostSubmitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
 
 fn validate_terminal_text(text: &str) -> Result<()> {
     if text.contains('\0') {
@@ -318,6 +357,34 @@ fn pre_write_refusal(error: &(dyn std::error::Error + 'static)) -> Option<String
         None
     }
 }
+fn pre_submit_kind(
+    runtime: &crate::config::Runtime,
+    error: &(dyn std::error::Error + 'static),
+    has_pre_write_refusal: bool,
+) -> Option<&'static str> {
+    if has_pre_write_refusal {
+        return Some("agent_blocked");
+    }
+    if error.is::<crate::transport::SpawnError>() {
+        return Some("spawn_failed");
+    }
+    if *runtime == crate::config::Runtime::Core {
+        return core_pre_submit_kind(error);
+    }
+    None
+}
+fn core_pre_submit_kind(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    if error.is::<crate::app::PostWriteError>() {
+        return None;
+    }
+    if error.is::<crate::failure::NativeFailure>() {
+        return Some("core_rejected");
+    }
+    if error.is::<std::io::Error>() {
+        return Some("core_not_submitted");
+    }
+    None
+}
 fn submission(
     binding: &Binding,
     recipient: &Member,
@@ -330,12 +397,13 @@ fn submission(
         Err(error) if error.is::<NotStarted>() => return Err(error),
         Err(error) => {
             let refusal = pre_write_refusal(error.as_ref());
-            return Err(unconfirmed_error(error.as_ref(), refusal));
+            let kind = pre_submit_kind(&binding.config.runtime, error.as_ref(), refusal.is_some());
+            return Err(unconfirmed_error(error.as_ref(), refusal, kind));
         }
         Ok(value) => value,
     };
     verify_submission(binding, recipient, &value, is_halt, transport)
-        .map_err(|error| unconfirmed_error(error.as_ref(), None))
+        .map_err(|error| unconfirmed_error(error.as_ref(), None, None))
 }
 fn verify_submission(
     binding: &Binding,
@@ -353,11 +421,13 @@ fn verify_submission(
 fn unconfirmed_error(
     error: &(dyn std::error::Error + 'static),
     pre_write_refusal: Option<String>,
+    pre_submit_kind: Option<&'static str>,
 ) -> Box<dyn std::error::Error> {
     Box::new(SubmissionError {
         display: format!(
             "{SUBMISSION_UNCONFIRMED}: {error}; outcome may be unknown; do not automatically resend"
         ),
         pre_write_refusal,
+        pre_submit_kind,
     })
 }

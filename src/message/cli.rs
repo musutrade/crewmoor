@@ -2,7 +2,7 @@ use super::{Binding, Message, Native};
 use crate::{Result, feedback::model::write_new};
 use std::{fs, io::Read, path::Path};
 
-const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) | query [--compact|--json] BINDING MESSAGE_ID | source BINDING TEAM_DIR";
+const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) | query [--compact|--json] [--] BINDING MESSAGE_ID | source BINDING TEAM_DIR";
 /// Upper bound on raw stdin JSON bytes; accommodates a worst-case `\uXXXX`-escaped
 /// 16,384-byte UTF-8 `content` plus metadata while preventing unbounded memory reads.
 const MAX_STDIN_MESSAGE_BYTES: usize = 256 * 1024;
@@ -74,8 +74,7 @@ fn bind(config: &str, binding: &str) -> Result<()> {
 fn send(binding_path: &str, message: &str, compact: bool) -> Result<()> {
     let binding: Binding = serde_json::from_slice(&fs::read(binding_path)?)?;
     let message = read_message(message)?;
-    let result = super::send(&binding, &message, &Native);
-    let _ = super::receipt::record_outcome(Path::new(binding_path), &binding, &message, &result);
+    let result = super::send_with_receipts(Path::new(binding_path), &binding, &message, &Native);
     emit_send(&message, result, compact)
 }
 fn query_args(args: &[String]) -> Result<()> {
@@ -85,30 +84,47 @@ fn query_args(args: &[String]) -> Result<()> {
     let report = super::receipt::query(path, &binding, message_id)?;
     emit_query(&report, compact)
 }
-fn parse_query_args(args: &[String]) -> Result<(bool, &str, &str)> {
-    let mut mode = None;
-    let mut positional = Vec::new();
-    for arg in args {
-        parse_query_arg(arg, &mut mode, &mut positional)?;
+struct QueryParser<'a> {
+    mode: Option<bool>,
+    literal: bool,
+    positional: Vec<&'a str>,
+}
+impl<'a> QueryParser<'a> {
+    fn feed(&mut self, arg: &'a str) -> Result<()> {
+        if self.literal {
+            self.positional.push(arg);
+            return Ok(());
+        }
+        if arg == "--" {
+            self.literal = true;
+            return Ok(());
+        }
+        self.feed_option_or_pos(arg)
     }
-    let [binding, message_id] = positional.as_slice() else {
+    fn feed_option_or_pos(&mut self, arg: &'a str) -> Result<()> {
+        if let Some(compact) = send_format_flag(arg) {
+            return set_query_mode(&mut self.mode, compact);
+        }
+        if arg.starts_with('-') {
+            return Err(format!("unknown query option: {arg}").into());
+        }
+        self.positional.push(arg);
+        Ok(())
+    }
+}
+fn parse_query_args(args: &[String]) -> Result<(bool, &str, &str)> {
+    let mut parser = QueryParser {
+        mode: None,
+        literal: false,
+        positional: Vec::new(),
+    };
+    for arg in args {
+        parser.feed(arg)?;
+    }
+    let [binding, message_id] = parser.positional.as_slice() else {
         return Err(USAGE.into());
     };
-    Ok((mode.unwrap_or(false), binding, message_id))
-}
-fn parse_query_arg<'a>(
-    arg: &'a str,
-    mode: &mut Option<bool>,
-    positional: &mut Vec<&'a str>,
-) -> Result<()> {
-    if let Some(compact) = send_format_flag(arg) {
-        return set_query_mode(mode, compact);
-    }
-    if arg.starts_with('-') {
-        return Err(format!("unknown query option: {arg}").into());
-    }
-    positional.push(arg);
-    Ok(())
+    Ok((parser.mode.unwrap_or(false), binding, message_id))
 }
 fn set_query_mode(mode: &mut Option<bool>, compact: bool) -> Result<()> {
     if mode.is_some() {

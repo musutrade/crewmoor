@@ -216,42 +216,64 @@ escaped compact JSON:
 ## Query delivery receipts and correlated replies (`message query`, Issue #74)
 
 ```text
-crewmoor message query [--compact|--json] /absolute/binding.json MESSAGE_ID
+crewmoor message query [--compact|--json] [--] /absolute/binding.json MESSAGE_ID
 ```
 
-Each ordinary `crewmoor message send` attempt records only minimal structured
-metadata (`recorded_ms`, `team`, `dispatcher_instance`, `worker_instance`,
-`id`, `from`, `to`, `reply_to`, `delivery`, `transport` or sanitized static
+Use `--` before positional arguments when querying valid `-`-prefixed message
+IDs (for example `crewmoor message query --compact -- /absolute/binding.json -req-74`
+or `crewmoor message query -- /absolute/binding.json --json`).
+
+Each ordinary `crewmoor message send` CLI call (file or `stdin` `-`) — and any
+Rust library caller using `message::send_with_receipts` (the pathless
+`message::send` API has no binding path and does not automatically write a
+receipt log) — best-effort records only minimal structured metadata
+(`recorded_ms`, `team`, `dispatcher_instance`, `worker_instance`, `id`, `from`,
+`to`, `reply_to`, `delivery`, static `transport` or static sanitized
 `failure_kind`) in a sibling `<binding>.receipts.jsonl` log under a sibling
 advisory lock (`<binding>.receipts.lock`, mode `0600`) with partial-write
 rollback. Message `content` and raw stderr are never written to the receipt
 log. If the binding directory is read-only (for example a restricted `#57`
-audit sender), receipt logging never fails or reverses an already-settled send.
+audit sender) or the log cannot be written, receipt logging never fails or
+reverses an already-settled send; missing records simply report `no_record`.
 
 `crewmoor message query` is strictly **read-only and side-effect-free**: it
 verifies regular files before reading (never blocking on FIFOs), creates no
 lock or temporary files, requires no `TMPDIR`, and never invokes `agent prompt`,
-`hc send` or Hooks. It scopes every record to the binding's exact `team`,
-`dispatcher_instance`, and `worker_instance`, and keeps **delivery facts** and
-**reply facts** strictly separate:
+`hc send` or Hooks. It validates every completed line against strict static
+`transport` and `failure_kind` allowlists (rejecting tampered or mismatched
+lines with exact path, 1-based line number, and zero raw value echo) while
+retaining only matching records in memory. It scopes every record to the
+binding's exact `team`, `dispatcher_instance`, and `worker_instance`, and keeps
+**delivery facts** and **reply facts** strictly separate:
 
 - **Delivery fact (`delivery.status`):**
   - `channel_accepted` — native channel accepted (`accepted`, `ticket-queued`,
     or `hook-injected`; never implies reading, execution, or completion).
-  - `rejected_before_submit` — explicit pre-submit refusal (distinct from
-    missing records; never merged into a vague "not delivered").
-  - `unconfirmed` — post-submit timeout, disconnect, or identity change whose
-    outcome is unknown (never auto-resend).
+  - `rejected_before_submit` — proven pre-submit refusal (including `NotStarted`,
+    pre-spawn `SpawnError`, pre-write `agent_blocked`, and Core pre-write
+    refusals; distinct from missing records and never merged into a vague "not
+    delivered").
+  - `unconfirmed` — any post-submit failure whose outcome is unknown (timeout,
+    disconnect, post-submit identity change, Antigravity post-submit recheck
+    withdrawal or Hook refusal after trigger submission; never auto-resend).
   - `no_record` — no receipt log or no matching record for this ID (e.g.
-    pre-#74 history; never inferred as success or failure).
-- **Correlated reply fact (`reply.status`):** `found` or `not_found`. Only
+    pre-#74 history or unrecorded read-only send; never inferred as success or
+    failure).
+  - `multiple_directions` — same ID reused across multiple distinct bound or
+    unbound directions; each direction's delivery and reply facts are listed
+    separately in `directions` without splicing direction and outcome.
+  - Historical unconfirmed attempts on the same direction are always retained
+    in `delivery.receipts` and surfaced via `delivery.had_unconfirmed: true`
+    (and an explicit line in `--compact`) even after a later manual retry.
+- **Correlated reply fact (`reply.status`):** `found`, `not_found`, or
+  `ambiguous` (when multiple bound directions share the same ID). Only
   `channel_accepted` replies under the **same binding** whose `reply_to` equals
   the queried `MESSAGE_ID` and whose direction is strictly opposite
   (`from == orig.to`, `to == orig.from`) match; unrelated messages, wrong
-  directions, rejected reply attempts, and identical IDs from other teams or
-  bindings are never mixed in. When an original delivery was `unconfirmed` and
-  a matching reply arrives later, **both** facts are preserved (`delivery.status`
-  remains `unconfirmed` alongside `reply.status: found`).
+  directions, unbound-role attempts, rejected reply attempts, and identical IDs
+  from other teams or bindings are never mixed in. When an original delivery was
+  `unconfirmed` and a matching reply arrives later, **both** facts are preserved
+  (`delivery.status` remains `unconfirmed` alongside `reply.status: found`).
 - **Business completion (`business_completion`):** always `unknown` (never
   inferred from delivery or replies). Corrupt completed receipt lines fail with
   the exact file path, 1-based line number, and sanitized error classification

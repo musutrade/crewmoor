@@ -3,7 +3,9 @@
 //! Records only structured delivery facts (never message bodies or raw stderr) in a sibling
 //! JSONL log scoped to the binding's exact team and endpoint instances. Queries are strictly
 //! read-only: zero writes, zero lock files, zero container/Hook calls, and FIFO-safe.
-use super::{Binding, Message, NotStarted, Receipt, SUBMISSION_UNCONFIRMED, SubmissionError};
+use super::{
+    Binding, Message, NotStarted, PostSubmitError, Receipt, SUBMISSION_UNCONFIRMED, SubmissionError,
+};
 use crate::{
     Result, config,
     feedback::{journal, model},
@@ -19,6 +21,28 @@ use std::{
 };
 
 const LOCK_WAIT: Duration = Duration::from_millis(200);
+const ALLOWED_TRANSPORTS: &[&str] = &["accepted", "ticket-queued", "hook-injected"];
+const ALLOWED_UNCONFIRMED_KINDS: &[&str] = &[
+    "timeout",
+    "post_submit_identity_changed",
+    "post_submit_withdrawn",
+    "hook_refused",
+    "submission_unconfirmed",
+];
+const ALLOWED_REFUSAL_KINDS: &[&str] = &[
+    "agent_blocked",
+    "not_started",
+    "spawn_failed",
+    "core_not_submitted",
+    "core_rejected",
+    "journal_corrupt",
+    "session_changed",
+    "socket_changed",
+    "role_invalid",
+    "message_invalid",
+    "process_or_location_mismatch",
+    "rejected_before_submit",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,9 +82,20 @@ pub struct QueryReport {
     pub to: Option<String>,
     pub delivery: DeliveryFact,
     pub reply: ReplyFact,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub directions: Vec<DirectionGroup>,
     pub business_completion: &'static str,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unterminated_trailing_line: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DirectionGroup {
+    pub from: String,
+    pub to: String,
+    pub bound_direction: bool,
+    pub delivery: DeliveryFact,
+    pub reply: ReplyFact,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -75,6 +110,8 @@ pub struct BindingRoles {
 pub struct DeliveryFact {
     pub status: &'static str,
     pub summary: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub had_unconfirmed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,20 +246,34 @@ fn classify_outcome(
 fn classify_error(
     error: &(dyn std::error::Error + 'static),
 ) -> (DeliveryStatus, Option<String>, Option<String>) {
-    if is_pre_write_refusal(error) {
+    if let Some(post) = error.downcast_ref::<PostSubmitError>() {
+        return unconfirmed_tuple(classify_post_submit(&post.to_string()));
+    }
+    if let Some(sub) = error.downcast_ref::<SubmissionError>() {
+        return classify_submission_error(sub);
+    }
+    classify_plain_error(error)
+}
+
+fn classify_submission_error(
+    sub: &SubmissionError,
+) -> (DeliveryStatus, Option<String>, Option<String>) {
+    if let Some(kind) = sub.pre_submit_kind() {
         return (
             DeliveryStatus::RejectedBeforeSubmit,
             None,
-            Some("agent_blocked".into()),
+            Some(kind.into()),
         );
     }
+    unconfirmed_tuple(classify_unconfirmed(&sub.to_string()))
+}
+
+fn classify_plain_error(
+    error: &(dyn std::error::Error + 'static),
+) -> (DeliveryStatus, Option<String>, Option<String>) {
     let text = error.to_string();
-    if text.starts_with(SUBMISSION_UNCONFIRMED) {
-        return (
-            DeliveryStatus::Unconfirmed,
-            None,
-            Some(classify_unconfirmed(&text).into()),
-        );
+    if text.starts_with(SUBMISSION_UNCONFIRMED) || text.contains("do not automatically resend") {
+        return unconfirmed_tuple(classify_unconfirmed(&text));
     }
     (
         DeliveryStatus::RejectedBeforeSubmit,
@@ -231,11 +282,18 @@ fn classify_error(
     )
 }
 
-fn is_pre_write_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
-    error
-        .downcast_ref::<SubmissionError>()
-        .and_then(SubmissionError::pre_write_refusal)
-        .is_some()
+fn unconfirmed_tuple(kind: &'static str) -> (DeliveryStatus, Option<String>, Option<String>) {
+    (DeliveryStatus::Unconfirmed, None, Some(kind.into()))
+}
+
+fn classify_post_submit(text: &str) -> &'static str {
+    if text.contains("different instance or conversation") {
+        return "hook_refused";
+    }
+    if text.starts_with(SUBMISSION_UNCONFIRMED) {
+        return classify_unconfirmed(text);
+    }
+    "post_submit_withdrawn"
 }
 
 const UNCONFIRMED_PATTERNS: &[(&str, &str)] = &[
@@ -410,7 +468,7 @@ pub fn load_binding_readonly(binding_path: &Path) -> Result<Binding> {
 pub fn query(binding_path: &Path, binding: &Binding, message_id: &str) -> Result<QueryReport> {
     model::identifier(message_id)?;
     let path = log_path(binding_path)?;
-    let (records, unterminated) = scan_receipt_log(&path, binding)?;
+    let (records, unterminated) = scan_receipt_log(&path, binding, message_id)?;
     Ok(build_report(binding, message_id, records, unterminated))
 }
 
@@ -434,19 +492,32 @@ fn require_regular_meta(meta: &fs::Metadata, path: &Path, label: &str) -> Result
     Ok(())
 }
 
-fn scan_receipt_log(path: &Path, binding: &Binding) -> Result<(Vec<ReceiptRecord>, bool)> {
+/// Validate every completed line in `path` while retaining only records for `binding` and `message_id`.
+fn scan_receipt_log(
+    path: &Path,
+    binding: &Binding,
+    message_id: &str,
+) -> Result<(Vec<ReceiptRecord>, bool)> {
     if !ensure_regular_if_present(path, "message receipt log")? {
         return Ok((Vec::new(), false));
     }
     let mut records = Vec::new();
     let unterminated = journal::scan_completed_lines(path, |line_no, raw| {
         let record = parse_receipt_line(path, line_no, raw)?;
-        if matches_binding(&record, binding) {
+        if matches_query_scope(&record, binding, message_id) {
             records.push(record);
         }
         Ok(())
     })?;
     Ok((records, unterminated))
+}
+
+fn matches_query_scope(record: &ReceiptRecord, binding: &Binding, message_id: &str) -> bool {
+    matches_binding(record, binding) && is_relevant_message(record, message_id)
+}
+
+fn is_relevant_message(record: &ReceiptRecord, message_id: &str) -> bool {
+    record.id == message_id || record.reply_to.as_deref() == Some(message_id)
 }
 
 fn parse_receipt_line(path: &Path, line_no: usize, raw: &[u8]) -> Result<ReceiptRecord> {
@@ -505,18 +576,34 @@ fn validate_receipt_reply(record: &ReceiptRecord) -> std::result::Result<(), &'s
 fn validate_receipt_delivery(record: &ReceiptRecord) -> std::result::Result<(), &'static str> {
     match record.delivery {
         DeliveryStatus::ChannelAccepted => validate_accepted_delivery(record),
-        DeliveryStatus::RejectedBeforeSubmit | DeliveryStatus::Unconfirmed => {
-            if record.transport.is_some() {
-                return Err("non-accepted receipt record must not carry transport");
-            }
-            Ok(())
+        DeliveryStatus::RejectedBeforeSubmit => {
+            validate_failed_delivery(record, ALLOWED_REFUSAL_KINDS)
         }
+        DeliveryStatus::Unconfirmed => validate_failed_delivery(record, ALLOWED_UNCONFIRMED_KINDS),
     }
 }
 
 fn validate_accepted_delivery(record: &ReceiptRecord) -> std::result::Result<(), &'static str> {
-    if record.transport.as_deref().is_none_or(str::is_empty) || record.failure_kind.is_some() {
-        return Err("channel_accepted record must carry non-empty transport without failure_kind");
+    let valid_transport = record
+        .transport
+        .as_deref()
+        .is_some_and(|t| ALLOWED_TRANSPORTS.contains(&t));
+    if !valid_transport || record.failure_kind.is_some() {
+        return Err("channel_accepted record has invalid transport or unexpected failure_kind");
+    }
+    Ok(())
+}
+
+fn validate_failed_delivery(
+    record: &ReceiptRecord,
+    allowed_kinds: &[&str],
+) -> std::result::Result<(), &'static str> {
+    let valid_kind = record
+        .failure_kind
+        .as_deref()
+        .is_some_and(|k| allowed_kinds.contains(&k));
+    if record.transport.is_some() || !valid_kind {
+        return Err("failed receipt record has unexpected transport or invalid failure_kind");
     }
     Ok(())
 }
@@ -533,45 +620,173 @@ fn build_report(
     records: Vec<ReceiptRecord>,
     unterminated_trailing_line: bool,
 ) -> QueryReport {
-    let origin: Vec<ReceiptEntry> = records
+    let origin: Vec<ReceiptRecord> = records
         .iter()
         .filter(|r| r.id == message_id)
         .cloned()
-        .map(ReceiptEntry::from)
         .collect();
-    let direction = origin_direction(&origin, binding);
-    let replies: Vec<ReceiptEntry> = records
-        .into_iter()
-        .filter(|r| is_correlated_reply(r, message_id, direction.as_ref()))
-        .map(ReceiptEntry::from)
-        .collect();
-    let (from, to) = split_direction(direction);
+    let directions = build_direction_groups(binding, message_id, &origin, &records);
+    let (from, to, delivery, reply) = summarize_directions(&origin, &directions);
     QueryReport {
         team: binding.team.clone(),
         binding: binding_roles(binding),
         message_id: message_id.into(),
         from,
         to,
-        delivery: build_delivery_fact(origin),
-        reply: build_reply_fact(replies),
+        delivery,
+        reply,
+        directions,
         business_completion: "unknown",
         unterminated_trailing_line,
     }
 }
 
-fn origin_direction(origin: &[ReceiptEntry], binding: &Binding) -> Option<(String, String)> {
-    let chosen = origin
-        .iter()
-        .rev()
-        .find(|entry| is_bound_pair(entry, binding))
-        .or_else(|| origin.last())?;
-    Some((chosen.from.clone(), chosen.to.clone()))
+fn build_direction_groups(
+    binding: &Binding,
+    message_id: &str,
+    origin: &[ReceiptRecord],
+    all_records: &[ReceiptRecord],
+) -> Vec<DirectionGroup> {
+    let keys = distinct_directions(origin);
+    keys.into_iter()
+        .map(|(from, to)| build_one_direction(binding, message_id, from, to, origin, all_records))
+        .collect()
 }
 
-fn is_bound_pair(entry: &ReceiptEntry, binding: &Binding) -> bool {
+fn distinct_directions(origin: &[ReceiptRecord]) -> Vec<(String, String)> {
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for record in origin {
+        let key = (record.from.clone(), record.to.clone());
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+fn build_one_direction(
+    binding: &Binding,
+    message_id: &str,
+    from: String,
+    to: String,
+    origin: &[ReceiptRecord],
+    all_records: &[ReceiptRecord],
+) -> DirectionGroup {
+    let bound_direction = is_bound_pair(&from, &to, binding);
+    let receipts: Vec<ReceiptEntry> = origin
+        .iter()
+        .filter(|r| r.from == from && r.to == to)
+        .cloned()
+        .map(ReceiptEntry::from)
+        .collect();
+    let replies = collect_direction_replies(bound_direction, message_id, &from, &to, all_records);
+    DirectionGroup {
+        from,
+        to,
+        bound_direction,
+        delivery: build_delivery_fact(receipts),
+        reply: build_reply_fact(replies),
+    }
+}
+
+fn collect_direction_replies(
+    bound_direction: bool,
+    message_id: &str,
+    from: &str,
+    to: &str,
+    records: &[ReceiptRecord],
+) -> Vec<ReceiptEntry> {
+    if !bound_direction {
+        return Vec::new();
+    }
+    records
+        .iter()
+        .filter(|r| is_correlated_reply(r, message_id, from, to))
+        .cloned()
+        .map(ReceiptEntry::from)
+        .collect()
+}
+
+fn summarize_directions(
+    origin: &[ReceiptRecord],
+    directions: &[DirectionGroup],
+) -> (Option<String>, Option<String>, DeliveryFact, ReplyFact) {
+    if directions.is_empty() {
+        return (
+            None,
+            None,
+            build_delivery_fact(Vec::new()),
+            build_reply_fact(Vec::new()),
+        );
+    }
+    if let Some(primary) = unique_primary_direction(directions) {
+        return (
+            Some(primary.from.clone()),
+            Some(primary.to.clone()),
+            primary.delivery.clone(),
+            primary.reply.clone(),
+        );
+    }
+    summarize_multiple_directions(origin, directions)
+}
+
+fn unique_primary_direction(directions: &[DirectionGroup]) -> Option<&DirectionGroup> {
+    if directions.len() == 1 {
+        return directions.first();
+    }
+    let mut bound = directions.iter().filter(|g| g.bound_direction);
+    let first = bound.next()?;
+    if bound.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+fn summarize_multiple_directions(
+    origin: &[ReceiptRecord],
+    directions: &[DirectionGroup],
+) -> (Option<String>, Option<String>, DeliveryFact, ReplyFact) {
+    let receipts: Vec<ReceiptEntry> = origin.iter().cloned().map(ReceiptEntry::from).collect();
+    let had_unconfirmed = directions.iter().any(|g| g.delivery.had_unconfirmed);
+    let delivery = DeliveryFact {
+        status: "multiple_directions",
+        summary: "同 ID 存在多个不同方向尝试，请按 directions 分组核对（切勿猜测或自动重发）",
+        had_unconfirmed,
+        transport: None,
+        failure_kind: None,
+        recorded_ms: receipts.last().map(|r| r.recorded_ms),
+        receipts,
+    };
+    let reply = aggregate_ambiguous_replies(directions);
+    (None, None, delivery, reply)
+}
+
+fn aggregate_ambiguous_replies(directions: &[DirectionGroup]) -> ReplyFact {
+    let replies: Vec<ReceiptEntry> = directions
+        .iter()
+        .flat_map(|g| g.reply.replies.iter().cloned())
+        .collect();
+    let count = replies.len();
+    let (status, summary) = if count > 0 {
+        (
+            "ambiguous",
+            "同 ID 存在多个方向，关联回复已按各方向分别列出（不按时间猜测归属）",
+        )
+    } else {
+        ("not_found", "未找到关联回复")
+    };
+    ReplyFact {
+        status,
+        summary,
+        count,
+        replies,
+    }
+}
+
+fn is_bound_pair(from: &str, to: &str, binding: &Binding) -> bool {
     let disp = &binding.dispatcher.context.registration.role;
     let work = &binding.worker.context.registration.role;
-    (entry.from == *disp && entry.to == *work) || (entry.from == *work && entry.to == *disp)
+    (from == disp && to == work) || (from == work && to == disp)
 }
 
 fn binding_roles(binding: &Binding) -> BindingRoles {
@@ -583,22 +798,8 @@ fn binding_roles(binding: &Binding) -> BindingRoles {
     }
 }
 
-fn split_direction(direction: Option<(String, String)>) -> (Option<String>, Option<String>) {
-    match direction {
-        Some((from, to)) => (Some(from), Some(to)),
-        None => (None, None),
-    }
-}
-
-fn is_correlated_reply(
-    record: &ReceiptRecord,
-    message_id: &str,
-    direction: Option<&(String, String)>,
-) -> bool {
-    let Some((orig_from, orig_to)) = direction else {
-        return false;
-    };
-    is_reply_id_match(record, message_id) && is_opposite_direction(record, orig_from, orig_to)
+fn is_correlated_reply(record: &ReceiptRecord, message_id: &str, from: &str, to: &str) -> bool {
+    is_reply_id_match(record, message_id) && is_opposite_direction(record, from, to)
 }
 
 fn is_opposite_direction(record: &ReceiptRecord, orig_from: &str, orig_to: &str) -> bool {
@@ -616,16 +817,21 @@ fn build_delivery_fact(receipts: Vec<ReceiptEntry>) -> DeliveryFact {
         return DeliveryFact {
             status: "no_record",
             summary: "无可用记录（不推断成功或失败）",
+            had_unconfirmed: false,
             transport: None,
             failure_kind: None,
             recorded_ms: None,
             receipts,
         };
     };
-    let (status, summary) = delivery_labels(latest.delivery);
+    let had_unconfirmed = receipts
+        .iter()
+        .any(|r| r.delivery == DeliveryStatus::Unconfirmed);
+    let (status, summary) = delivery_labels(latest.delivery, had_unconfirmed);
     DeliveryFact {
         status,
         summary,
+        had_unconfirmed,
         transport: latest.transport.clone(),
         failure_kind: latest.failure_kind.clone(),
         recorded_ms: Some(latest.recorded_ms),
@@ -633,17 +839,32 @@ fn build_delivery_fact(receipts: Vec<ReceiptEntry>) -> DeliveryFact {
     }
 }
 
-fn delivery_labels(delivery: DeliveryStatus) -> (&'static str, &'static str) {
+fn delivery_labels(
+    delivery: DeliveryStatus,
+    had_unconfirmed: bool,
+) -> (&'static str, &'static str) {
     match delivery {
-        DeliveryStatus::ChannelAccepted => (
-            "channel_accepted",
-            "原生通道已接收（不代表已读、执行或完成）",
-        ),
-        DeliveryStatus::RejectedBeforeSubmit => (
-            "rejected_before_submit",
-            "提交前明确拒绝（未提交至原生通道）",
-        ),
+        DeliveryStatus::ChannelAccepted => ("channel_accepted", accepted_summary(had_unconfirmed)),
+        DeliveryStatus::RejectedBeforeSubmit => {
+            ("rejected_before_submit", refused_summary(had_unconfirmed))
+        }
         DeliveryStatus::Unconfirmed => ("unconfirmed", "投递未确认（结果未知，切勿自动重发）"),
+    }
+}
+
+fn accepted_summary(had_unconfirmed: bool) -> &'static str {
+    if had_unconfirmed {
+        "原生通道已接收（不代表已读、执行或完成；同 ID 存在历史投递未确认记录，原回执已保留）"
+    } else {
+        "原生通道已接收（不代表已读、执行或完成）"
+    }
+}
+
+fn refused_summary(had_unconfirmed: bool) -> &'static str {
+    if had_unconfirmed {
+        "提交前明确拒绝（未提交至原生通道；同 ID 存在历史投递未确认记录，原回执已保留）"
+    } else {
+        "提交前明确拒绝（未提交至原生通道）"
     }
 }
 
@@ -672,16 +893,65 @@ pub fn format_query_compact(report: &QueryReport) -> String {
             format_direction(report)
         ),
         format_delivery_line(&report.delivery),
-        format_reply_line(&report.reply),
-        format!(
-            "业务完成：{}（不从投递或回复推断）",
-            report.business_completion
-        ),
     ];
+    append_unconfirmed_history_line(&mut lines, &report.delivery);
+    lines.push(format_reply_line(&report.reply));
+    append_extra_directions(&mut lines, report);
+    lines.push(format!(
+        "业务完成：{}（不从投递或回复推断）",
+        report.business_completion
+    ));
     if report.unterminated_trailing_line {
         lines.push("提示：回执日志末尾存在未换行写入中片段，未纳入本次查询".into());
     }
     lines.join("\n")
+}
+
+fn append_unconfirmed_history_line(lines: &mut Vec<String>, delivery: &DeliveryFact) {
+    if !delivery.had_unconfirmed || delivery.status == "unconfirmed" {
+        return;
+    }
+    let count = delivery
+        .receipts
+        .iter()
+        .filter(|r| r.delivery == DeliveryStatus::Unconfirmed)
+        .count();
+    lines.push(format!(
+        "历史未确认：共 {} 次尝试，含 {count} 次投递未确认（原回执已保留）",
+        delivery.receipts.len()
+    ));
+}
+
+fn append_extra_directions(lines: &mut Vec<String>, report: &QueryReport) {
+    if report.directions.len() <= 1 {
+        return;
+    }
+    for group in &report.directions {
+        if is_top_level_direction(report, group) {
+            continue;
+        }
+        lines.push(format_direction_group(group));
+    }
+}
+
+fn is_top_level_direction(report: &QueryReport, group: &DirectionGroup) -> bool {
+    report.from.as_deref() == Some(group.from.as_str())
+        && report.to.as_deref() == Some(group.to.as_str())
+}
+
+fn format_direction_group(group: &DirectionGroup) -> String {
+    let label = if group.bound_direction {
+        "方向分组"
+    } else {
+        "其他方向尝试"
+    };
+    format!(
+        "{label}：{} → {} · {} · {}",
+        group.from,
+        group.to,
+        format_delivery_line(&group.delivery),
+        format_reply_line(&group.reply)
+    )
 }
 
 fn format_direction(report: &QueryReport) -> String {
@@ -757,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_helpers_cover_not_started_spawn_and_unconfirmed_variants() {
+    fn classify_helpers_cover_post_submit_not_started_spawn_and_unconfirmed_variants() {
         let not_started: Box<dyn std::error::Error> = NotStarted.into();
         assert_eq!(classify_refusal(not_started.as_ref(), ""), "not_started");
         let spawn = crate::transport::output_piped(
@@ -772,5 +1042,29 @@ mod tests {
             "post_submit_identity_changed"
         );
         assert_eq!(classify_unconfirmed("eof"), "submission_unconfirmed");
+        let post = PostSubmitError::wrap(
+            "Antigravity Hook reported a different instance or conversation; task not released"
+                .into(),
+        );
+        assert_eq!(
+            classify_error(post.as_ref()),
+            (
+                DeliveryStatus::Unconfirmed,
+                None,
+                Some("hook_refused".into())
+            )
+        );
+        let withdrawn = PostSubmitError::wrap(
+            "changed; Antigravity ticket revoked; task not released; do not automatically resend"
+                .into(),
+        );
+        assert_eq!(
+            classify_error(withdrawn.as_ref()),
+            (
+                DeliveryStatus::Unconfirmed,
+                None,
+                Some("post_submit_withdrawn".into())
+            )
+        );
     }
 }
