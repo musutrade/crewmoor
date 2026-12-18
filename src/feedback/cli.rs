@@ -2,7 +2,7 @@ use super::{INSTANCE_ENV, event, model};
 use crate::{Result, config::AgentKind};
 use std::{fs, io::Read, path::Path, time::Duration};
 
-const USAGE: &str = "usage: crewmoor feedback register REGISTRY CONFIG | hook AGENT REGISTRY [--stop|--deliver] | show REGISTRY INSTANCE | report REGISTRY INSTANCE SESSION agent|skill TYPE SUMMARY | hooks plan|apply|rollback ...";
+const USAGE: &str = "usage: crewmoor feedback register REGISTRY CONFIG | hook AGENT REGISTRY [--stop|--deliver] | show REGISTRY INSTANCE | repair REGISTRY INSTANCE | report REGISTRY INSTANCE SESSION agent|skill TYPE SUMMARY | hooks plan|apply|rollback ...";
 
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
@@ -19,6 +19,7 @@ fn records(args: &[String]) -> Result<()> {
         "register" => register(rest),
         "hook" => receive_command(rest),
         "show" => show(rest),
+        "repair" => repair(rest),
         "report" => report(rest),
         _ => Err("unknown feedback command".into()),
     }
@@ -50,6 +51,12 @@ fn show(args: &[String]) -> Result<()> {
         return Err("usage: feedback show REGISTRY INSTANCE".into());
     };
     print(&super::show(Path::new(registry), instance)?)
+}
+fn repair(args: &[String]) -> Result<()> {
+    let [registry, instance] = args else {
+        return Err("usage: feedback repair REGISTRY INSTANCE".into());
+    };
+    print(&super::repair(Path::new(registry), instance)?)
 }
 fn report(args: &[String]) -> Result<()> {
     match args {

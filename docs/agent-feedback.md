@@ -131,7 +131,37 @@ Agents and skills report only facts they can substantiate; an explicit `complete
 crewmoor feedback report /absolute/registry INSTANCE NATIVE_SESSION agent progress "Implementation complete; validation pending"
 crewmoor feedback report /absolute/registry INSTANCE NATIVE_SESSION skill complete "Requested change validated and handed off"
 crewmoor feedback show /absolute/registry INSTANCE
+crewmoor feedback repair /absolute/registry INSTANCE
 ```
+
+### Partial-append boundary protection and explicit repair (Issue #61)
+
+Under `operation.lock`, each journal append rolls back any partial bytes written
+when the write fails (for example on `ENOSPC`) and still returns the I/O error
+visibly. If a prior crash left an unterminated trailing fragment in
+`events.jsonl`, the next normal append quarantines those raw bytes under
+`instances/<instance>/quarantine/partial-tail-*.raw` (mode `0600`, synced) and
+truncates back to the last complete newline boundary before writing the new
+event, preventing a new Hook event from being spliced onto a half-written line.
+
+Regular readers (`feedback show`, `require_unchanged`, `message send`) never
+silently skip completed malformed lines—`session-rejected` is a halt safety
+boundary. When a corrupt line is encountered, CrewMoor fails closed before any
+native message submission and reports the exact `events.jsonl` path, 1-based
+line number, `session state unknown`, and the explicit repair command:
+
+```text
+crewmoor feedback repair /absolute/registry INSTANCE
+```
+
+`feedback repair` acquires `operation.lock`, backs up the original
+`events.jsonl` and every unrecoverable fragment under
+`instances/<instance>/quarantine/repair-<ms>-<id>/`, preserves all intact lines
+byte-for-byte, recovers verbatim complete `Event` JSON tails spliced onto an
+incomplete prefix (including any complete `session-rejected` record) without
+fabricating missing fields, and atomically replaces and `fsync`s `events.jsonl`.
+It never modifies `context.json`, `native-session.json`, `session-rejected.flag`,
+or `binding.json`, and never resends messages or rebinds sessions.
 
 Allowed report types are `ready`, `progress`, `complete`, `blocked`; sources are `agent` or `skill`. Unknown/mismatched session, unsupported native event or missing evidence does not become successful business completion. Registration distinguishes operator-declared `synthetic` and `native` evidence; a declaration alone does not prove a real model ran. Audit/acceptance must identify the actual native invocation and authored report separately. No queue, continuous monitoring, workflow state machine, container-specific semantic state or automatic task retry is involved.
 

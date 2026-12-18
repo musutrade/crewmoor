@@ -713,3 +713,61 @@ fn compact_cli_distinguishes_tui_agent_blocked_from_unconfirmed_errors() {
     assert!(other_err.contains("结果未确认"), "{other_err}");
     assert!(other_err.contains("切勿自动重发"), "{other_err}");
 }
+
+#[test]
+fn corrupt_journal_blocks_message_send_before_submission_and_repair_restores_same_binding() {
+    use std::io::Write;
+    let fixture = Fixture::new();
+    let binding = fixture.binding();
+    let binding_bytes = serde_json::to_vec(&binding).unwrap();
+    let registry = &binding.config.feedback_registry;
+    let inst = &binding.dispatcher.context.instance;
+    let root = registry.join("instances").join(inst);
+    let journal = root.join("events.jsonl");
+    let start = json!({"session_id":"codex-1","cwd":fixture.dir.path(),"hook_event_name":"SessionStart","source":"startup"});
+    feedback::ingest(
+        registry,
+        inst,
+        &AgentKind::Codex,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let ctx_before = fs::read(root.join("context.json")).unwrap();
+    let sess_before = fs::read(root.join("native-session.json")).unwrap();
+
+    let partial = br#"{"received_ms":1793976171960,"source":"native-hook","event":"UserPromptSubmit","native_session_id":"codex-1","native":{"turn_id":""#;
+    let stop = br#"{"received_ms":1793976363677,"source":"native-hook","event":"Stop","native_session_id":"codex-1","native":{"stop_hook_active":false,"turn_id":"t1"},"summary":null}"#;
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&journal).unwrap();
+        f.write_all(partial).unwrap();
+        f.write_all(stop).unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+
+    // Before repair: send fails BEFORE calling native prompt (not misreported as accepted).
+    let err = message::send(&binding, &request(), &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&journal.display().to_string()), "{err}");
+    assert!(err.contains("at line 2"), "{err}");
+    assert!(err.contains("session state unknown"), "{err}");
+    assert!(err.contains("crewmoor feedback repair"), "{err}");
+    fixture.no_submission();
+
+    // Explicit repair restores journal without modifying binding, context, or native session.
+    let repaired = feedback::repair(registry, inst).unwrap();
+    assert_eq!(repaired["repaired"], true);
+    assert_eq!(repaired["recovered_records"], 1);
+    assert_eq!(serde_json::to_vec(&binding).unwrap(), binding_bytes);
+    assert_eq!(fs::read(root.join("context.json")).unwrap(), ctx_before);
+    assert_eq!(
+        fs::read(root.join("native-session.json")).unwrap(),
+        sess_before
+    );
+
+    // Same original binding now delivers a fresh message cleanly.
+    let req = request();
+    let receipt = message::send(&binding, &req, &Native).unwrap();
+    assert_eq!(receipt.transport, "accepted");
+    assert_eq!(fixture.submitted()["args"][3], "w1:p2");
+}

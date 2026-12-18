@@ -1,12 +1,12 @@
 use super::{Context, model};
 use crate::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -31,6 +31,83 @@ pub enum Appended {
     /// Input was refused; this sanitized notice establishes no session and is not a halt.
     Refused,
 }
+
+pub(crate) fn journal_path(root: &Path) -> PathBuf {
+    root.join("events.jsonl")
+}
+
+pub(crate) fn strip_line_ending(bytes: &[u8]) -> &[u8] {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    bytes.strip_suffix(b"\r").unwrap_or(bytes)
+}
+
+pub(crate) fn corrupt_line_error(path: &Path, line_no: usize, detail: &str) -> String {
+    format!(
+        "corrupt feedback journal {} at line {line_no}: {detail}; session state unknown; run `crewmoor feedback repair REGISTRY INSTANCE` to quarantine/recover",
+        path.display()
+    )
+}
+
+pub(crate) fn utf8_journal_line<'a>(path: &Path, line_no: usize, raw: &'a [u8]) -> Result<&'a str> {
+    std::str::from_utf8(raw)
+        .map_err(|error| corrupt_line_error(path, line_no, &error.to_string()).into())
+}
+
+pub(crate) fn parse_journal_line<T: DeserializeOwned>(
+    path: &Path,
+    line_no: usize,
+    raw: &[u8],
+) -> Result<T> {
+    let text = utf8_journal_line(path, line_no, raw)?;
+    serde_json::from_str(text)
+        .map_err(|error| corrupt_line_error(path, line_no, &error.to_string()).into())
+}
+
+/// Stream completed (`\n`-terminated) lines from `path` without taking any lock.
+/// Returns `Ok(true)` if an unterminated trailing fragment exists at EOF.
+pub(crate) fn scan_completed_lines(
+    path: &Path,
+    mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<bool> {
+    let Some(file) = open_optional_read(path)? else {
+        return Ok(false);
+    };
+    scan_reader(BufReader::new(file), &mut visit)
+}
+
+fn open_optional_read(path: &Path) -> Result<Option<fs::File>> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn scan_reader(
+    mut reader: impl BufRead,
+    visit: &mut impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<bool> {
+    let mut buf = Vec::new();
+    let mut line_no = 0usize;
+    while let Some(terminated) = read_next_line(&mut reader, &mut buf)? {
+        if !terminated {
+            return Ok(true);
+        }
+        line_no += 1;
+        visit(line_no, strip_line_ending(&buf))?;
+    }
+    Ok(false)
+}
+
+fn read_next_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<Option<bool>> {
+    buf.clear();
+    let read = reader.read_until(b'\n', buf)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    Ok(Some(buf.ends_with(b"\n")))
+}
+
 pub fn append(registry: &Path, context: &Context, event: &Event, enroll: bool) -> Result<()> {
     match record(registry, context, event, enroll)? {
         Appended::Recorded(_) => Ok(()),
@@ -40,29 +117,68 @@ pub fn append(registry: &Path, context: &Context, event: &Event, enroll: bool) -
         Appended::Refused => Err("native Hook refused; rejection recorded".into()),
     }
 }
+
 pub fn record(registry: &Path, context: &Context, event: &Event, enroll: bool) -> Result<Appended> {
+    record_with_writer(registry, context, event, enroll, &mut |file, bytes| {
+        file.write_all(bytes)
+    })
+}
+
+/// Record one event with a caller-supplied write step (for bounded short-write/ENOSPC testing).
+pub fn record_with_writer(
+    registry: &Path,
+    context: &Context,
+    event: &Event,
+    enroll: bool,
+    write_fn: &mut impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<Appended> {
     let root = model::instance_dir(registry, &context.instance)?;
     let _lock = crate::record::Lock::acquire(&root, std::time::Duration::from_millis(100))?;
+    record_locked(&root, context, event, enroll, write_fn)
+}
+
+fn record_locked(
+    root: &Path,
+    context: &Context,
+    event: &Event,
+    enroll: bool,
+    write_fn: &mut impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<Appended> {
     model::identifier(&event.native_session_id)?;
-    if let Some(expected) = differing(&root, context, &event.native_session_id)? {
-        return record_rejection(&root, event, &expected);
+    if let Some(expected) = differing(root, context, &event.native_session_id)? {
+        return record_rejection_with(root, event, &expected, write_fn);
     }
-    bind(&root, context, &event.native_session_id, enroll)?;
-    write_event(&root, event)?;
+    write_associated(root, context, event, enroll, write_fn)
+}
+
+fn write_associated(
+    root: &Path,
+    context: &Context,
+    event: &Event,
+    enroll: bool,
+    write_fn: &mut impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<Appended> {
+    bind(root, context, &event.native_session_id, enroll)?;
+    write_event_with(root, event, write_fn)?;
     Ok(Appended::Recorded(event.clone()))
 }
-fn record_rejection(root: &Path, event: &Event, expected: &str) -> Result<Appended> {
-    // Team halts: record only the minimal notice fact, never adopt the new session.
+
+fn record_rejection_with(
+    root: &Path,
+    event: &Event,
+    expected: &str,
+    write_fn: &mut impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<Appended> {
+    // Team halts: persist the halt marker before writing so ENOSPC cannot leave dispatch open.
     let notice = rejection(event, expected)?;
-    write_event(root, &notice)?;
     if event.source == "native-hook" {
-        let _ = model::write_new(&root.join(REJECTED_MARKER), b"1");
+        let _ = ensure_rejected_marker(root);
     }
+    write_event_with(root, &notice, write_fn)?;
     Ok(Appended::Rejected(notice))
 }
-/// Mark the instance halted via `session-rejected.flag` without needing the journal lock.
-pub(crate) fn mark_rejected(registry: &Path, context: &Context) -> Result<()> {
-    let root = model::instance_dir(registry, &context.instance)?;
+
+fn ensure_rejected_marker(root: &Path) -> Result<()> {
     let flag = root.join(REJECTED_MARKER);
     if let Err(error) = model::write_new(&flag, b"1")
         && !flag.exists()
@@ -71,12 +187,20 @@ pub(crate) fn mark_rejected(registry: &Path, context: &Context) -> Result<()> {
     }
     Ok(())
 }
+
+/// Mark the instance halted via `session-rejected.flag` without needing the journal lock.
+pub(crate) fn mark_rejected(registry: &Path, context: &Context) -> Result<()> {
+    let root = model::instance_dir(registry, &context.instance)?;
+    ensure_rejected_marker(&root)
+}
+
 /// Append a fact about this callback's own forward, outside any session association.
 pub fn note(registry: &Path, instance: &str, event: &Event) -> Result<()> {
     let root = model::instance_dir(registry, instance)?;
     let _lock = crate::record::Lock::acquire(&root, std::time::Duration::from_millis(100))?;
     write_event(&root, event)
 }
+
 pub fn refuse(registry: &Path, instance: &str, event: &str, reason: &str) -> Result<Appended> {
     let notice = Event {
         received_ms: now()?,
@@ -89,22 +213,114 @@ pub fn refuse(registry: &Path, instance: &str, event: &str, reason: &str) -> Res
     note(registry, instance, &notice)?;
     Ok(Appended::Refused)
 }
+
 fn write_event(root: &Path, event: &Event) -> Result<()> {
+    write_event_with(root, event, &mut |file, bytes| file.write_all(bytes))
+}
+
+fn write_event_with(
+    root: &Path,
+    event: &Event,
+    write_fn: &mut impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
     let mut bytes = serde_json::to_vec(event)?;
     bytes.push(b'\n');
-    fs::OpenOptions::new()
-        .append(true)
+    let path = journal_path(root);
+    if is_non_regular_existing(&path) {
+        return append_stream(&path, &bytes, write_fn);
+    }
+    let mut file = open_journal_rw(&path)?;
+    let start_len = reconcile_unterminated_tail(root, &mut file)?;
+    commit_bytes(&mut file, start_len, &bytes, write_fn)
+}
+
+fn is_non_regular_existing(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| !meta.is_file())
+}
+
+fn append_stream(
+    path: &Path,
+    bytes: &[u8],
+    write_fn: &mut impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
+    let mut file = fs::OpenOptions::new().append(true).open(path)?;
+    write_fn(&mut file, bytes).map_err(|e| format!("feedback journal append failed: {e}").into())
+}
+
+fn open_journal_rw(path: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
-        .open(root.join("events.jsonl"))?
-        .write_all(&bytes)?;
+        .open(path)?)
+}
+
+fn reconcile_unterminated_tail(root: &Path, file: &mut fs::File) -> Result<u64> {
+    let len = file.metadata()?.len();
+    if len == 0 || ends_with_newline(file, len)? {
+        return Ok(len);
+    }
+    quarantine_unterminated_tail(root, file)
+}
+
+fn ends_with_newline(file: &mut fs::File, len: u64) -> Result<bool> {
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte)?;
+    Ok(byte[0] == b'\n')
+}
+
+fn quarantine_unterminated_tail(root: &Path, file: &mut fs::File) -> Result<u64> {
+    let (complete_len, tail) = read_unterminated_tail(file)?;
+    super::repair::quarantine_partial_tail(root, &tail)?;
+    file.set_len(complete_len)?;
+    file.sync_all()?;
+    Ok(complete_len)
+}
+
+fn read_unterminated_tail(file: &mut fs::File) -> Result<(u64, Vec<u8>)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut all = Vec::new();
+    file.read_to_end(&mut all)?;
+    let complete = last_newline_end(&all);
+    Ok((complete as u64, all[complete..].to_vec()))
+}
+
+fn last_newline_end(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |end| end + 1)
+}
+
+fn commit_bytes(
+    file: &mut fs::File,
+    start_len: u64,
+    bytes: &[u8],
+    write_fn: &mut impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
+    file.seek(SeekFrom::Start(start_len))?;
+    if let Err(error) = write_fn(file, bytes) {
+        rollback_partial_write(file, start_len);
+        return Err(format!("feedback journal append failed: {error}").into());
+    }
     Ok(())
 }
+
+fn rollback_partial_write(file: &mut fs::File, start_len: u64) {
+    if file.metadata().is_ok_and(|meta| meta.len() > start_len) {
+        let _ = file.set_len(start_len);
+    }
+}
+
 /// The already associated session when the incoming one differs from it.
 fn differing(root: &Path, context: &Context, session: &str) -> Result<Option<String>> {
     let known = stored(root)?.or_else(|| context.registration.native_session_id.clone());
     Ok(known.filter(|expected| expected != session))
 }
+
 fn rejection(event: &Event, expected: &str) -> Result<Event> {
     Ok(Event {
         received_ms: now()?,
@@ -116,6 +332,7 @@ fn rejection(event: &Event, expected: &str) -> Result<Event> {
         summary: None,
     })
 }
+
 fn stored(root: &Path) -> Result<Option<String>> {
     match fs::read(root.join("native-session.json")) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
@@ -123,11 +340,13 @@ fn stored(root: &Path) -> Result<Option<String>> {
         Err(e) => Err(e.into()),
     }
 }
+
 /// Session established by the Agent's own SessionStart, or the explicit registration.
 pub fn registered_session(registry: &Path, context: &Context) -> Result<Option<String>> {
     let root = model::instance_dir(registry, &context.instance)?;
     Ok(stored(&root)?.or_else(|| context.registration.native_session_id.clone()))
 }
+
 /// Refuse when the Agent's own Hook already reported a different session for this
 /// instance. Read-only: the association is kept and the new session is never adopted.
 /// Takes no lock, so a concurrent Hook append is never refused because of this check.
@@ -141,21 +360,25 @@ struct LineCheck {
 struct NativeFrom {
     from: Option<String>,
 }
+
 pub fn require_unchanged(registry: &Path, context: &Context) -> Result<()> {
     let root = model::instance_dir(registry, &context.instance)?;
-    if root.join(REJECTED_MARKER).exists() || has_hook_rejection(&completed_bytes(&root)?)? {
+    if root.join(REJECTED_MARKER).exists() || has_hook_rejection(&journal_path(&root))? {
         return Err("Hook reported a changed native session; team halted, binding kept".into());
     }
     Ok(())
 }
-fn has_hook_rejection(bytes: &[u8]) -> Result<bool> {
+
+fn has_hook_rejection(path: &Path) -> Result<bool> {
     let mut changed = false;
-    for line in std::str::from_utf8(bytes)?.lines() {
-        let entry: LineCheck = serde_json::from_str(line)?;
+    scan_completed_lines(path, |line_no, raw| {
+        let entry: LineCheck = parse_journal_line(path, line_no, raw)?;
         changed |= entry.source == REJECTED && entry.native.from.as_deref() == Some("native-hook");
-    }
+        Ok(())
+    })?;
     Ok(changed)
 }
+
 fn bind(root: &Path, context: &Context, session: &str, enroll: bool) -> Result<()> {
     let path = root.join("native-session.json");
     if path.exists() {
@@ -163,12 +386,14 @@ fn bind(root: &Path, context: &Context, session: &str, enroll: bool) -> Result<(
     }
     enroll_session(&path, context, session, enroll)
 }
+
 fn check_session(expected: &str, actual: &str) -> Result<()> {
     if expected != actual {
         return Err("native session differs; feedback not associated".into());
     }
     Ok(())
 }
+
 fn enroll_session(path: &Path, context: &Context, session: &str, enroll: bool) -> Result<()> {
     if let Some(expected) = &context.registration.native_session_id {
         check_session(expected, session)?;
@@ -177,65 +402,90 @@ fn enroll_session(path: &Path, context: &Context, session: &str, enroll: bool) -
     }
     model::write_new(path, &serde_json::to_vec(session)?)
 }
+
 /// Latest native Hook event the Agent reported for `session`.
 pub(crate) fn latest_native_event(
     registry: &Path,
     instance: &str,
     session: &str,
 ) -> Result<Option<Event>> {
-    let root = model::instance_dir(registry, instance)?;
-    let bytes = completed_bytes(&root)?;
-    find_latest_native(std::str::from_utf8(&bytes)?, session)
-}
-fn find_latest_native(text: &str, session: &str) -> Result<Option<Event>> {
-    for line in text.lines().rev() {
-        if let Some(event) = parse_native_for_session(line, session)? {
-            return Ok(Some(event));
+    let path = journal_path(&model::instance_dir(registry, instance)?);
+    let mut latest = None;
+    scan_completed_lines(&path, |line_no, raw| {
+        if let Some(event) = parse_native_for_session(&path, line_no, raw, session)? {
+            latest = Some(event);
         }
-    }
-    Ok(None)
+        Ok(())
+    })?;
+    Ok(latest)
 }
-fn parse_native_for_session(line: &str, session: &str) -> Result<Option<Event>> {
-    if !line.contains("\"native-hook\"") || !line.contains(session) {
+
+fn parse_native_for_session(
+    path: &Path,
+    line_no: usize,
+    raw: &[u8],
+    session: &str,
+) -> Result<Option<Event>> {
+    let text = utf8_journal_line(path, line_no, raw)?;
+    if !is_native_session_candidate(text, session) {
         return Ok(None);
     }
-    let event: Event = serde_json::from_str(line)?;
-    Ok((event.source == "native-hook" && event.native_session_id == session).then_some(event))
+    let event: Event = parse_journal_line(path, line_no, raw)?;
+    Ok(matches_native_session(&event, session).then_some(event))
 }
+
+fn is_native_session_candidate(line: &str, session: &str) -> bool {
+    line.contains("\"native-hook\"") && line.contains(session)
+}
+
+fn matches_native_session(event: &Event, session: &str) -> bool {
+    event.source == "native-hook" && event.native_session_id == session
+}
+
 /// Time of the latest completed idle native Hook `Stop` the Agent reported for `session`.
 pub(crate) fn latest_idle_stop(
     registry: &Path,
     instance: &str,
     session: &str,
 ) -> Result<Option<u64>> {
-    let root = model::instance_dir(registry, instance)?;
-    let bytes = completed_bytes(&root)?;
-    for line in std::str::from_utf8(&bytes)?.lines().rev() {
-        if !is_stop_candidate(line, session) {
-            continue;
+    let path = journal_path(&model::instance_dir(registry, instance)?);
+    let mut latest = None;
+    scan_completed_lines(&path, |line_no, raw| {
+        if let Some(ms) = parse_idle_stop(&path, line_no, raw, session)? {
+            latest = Some(ms);
         }
-        let event: Event = serde_json::from_str(line)?;
-        if is_idle_native_stop(&event, session) {
-            return Ok(Some(event.received_ms));
-        }
-    }
-    Ok(None)
+        Ok(())
+    })?;
+    Ok(latest)
 }
+
+fn parse_idle_stop(path: &Path, line_no: usize, raw: &[u8], session: &str) -> Result<Option<u64>> {
+    let text = utf8_journal_line(path, line_no, raw)?;
+    if !is_stop_candidate(text, session) {
+        return Ok(None);
+    }
+    let event: Event = parse_journal_line(path, line_no, raw)?;
+    Ok(is_idle_native_stop(&event, session).then_some(event.received_ms))
+}
+
 fn is_stop_candidate(line: &str, session: &str) -> bool {
     line.contains("\"native-hook\"") && line.contains("\"Stop\"") && line.contains(session)
 }
+
 fn is_idle_native_stop(event: &Event, session: &str) -> bool {
     event.source == "native-hook"
         && event.event == "Stop"
         && event.native_session_id == session
         && !super::is_non_idle_stop(event)
 }
+
 pub fn now() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)?
         .as_millis()
         .try_into()?)
 }
+
 pub fn show(registry: &Path, instance: &str) -> Result<Value> {
     let context = model::load(registry, instance)?;
     let root = model::instance_dir(registry, instance)?;
@@ -256,28 +506,18 @@ pub fn show(registry: &Path, instance: &str) -> Result<Value> {
         "latest_hook_rejection":hook_rejected,"events":events}),
     )
 }
-/// Snapshot of fully appended bytes: an unterminated last line is an append still in
-/// progress and is left for the next read.
-fn completed_bytes(root: &Path) -> Result<Vec<u8>> {
-    let mut bytes = match fs::read(root.join("events.jsonl")) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let complete = bytes
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |end| end + 1);
-    bytes.truncate(complete);
-    Ok(bytes)
-}
+
 fn read_events(root: &Path) -> Result<Vec<Event>> {
-    match fs::read_to_string(root.join("events.jsonl")) {
-        Ok(text) => text
-            .lines()
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.into()),
+    let path = journal_path(root);
+    let mut events = Vec::new();
+    let mut count = 0usize;
+    let has_tail = scan_completed_lines(&path, |line_no, raw| {
+        count = line_no;
+        events.push(parse_journal_line(&path, line_no, raw)?);
+        Ok(())
+    })?;
+    if has_tail {
+        return Err(corrupt_line_error(&path, count + 1, "unterminated trailing line").into());
     }
+    Ok(events)
 }

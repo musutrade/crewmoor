@@ -5,17 +5,21 @@ mod forward;
 pub mod install;
 pub(crate) mod journal;
 pub(crate) mod model;
+mod repair;
 pub(crate) use cli::antigravity_forward_budget;
 pub use cli::cli;
 pub use event::{ingest, report};
-pub use journal::{HOOK_REJECTED, REJECTED, registered_session, require_unchanged, show};
+pub use journal::{
+    Appended, Event, HOOK_REJECTED, REJECTED, record_with_writer, registered_session,
+    require_unchanged, show,
+};
 pub use model::{
     BindingRef, Context, Evidence, Registration, load_binding_ref, register, write_binding_ref,
 };
+pub use repair::repair;
 pub const INSTANCE_ENV: &str = "CREWMOOR_FEEDBACK_INSTANCE";
 
 use crate::{Result, message::Transport};
-use journal::{Appended, Event};
 use std::path::Path;
 
 /// Journal source of a note that forwarding a recorded Hook event was not confirmed.

@@ -9,10 +9,19 @@ use std::{
 
 /// Atomically create a brand-new `0o600` file so unlocked readers never observe partial bytes.
 pub(crate) fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new_atomic_opt(path, bytes, false)
+}
+
+/// Atomically create and `sync_all` a brand-new `0o600` file (used for quarantine evidence).
+pub(crate) fn write_new_atomic_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new_atomic_opt(path, bytes, true)
+}
+
+fn write_new_atomic_opt(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let parent = path.parent().ok_or("target file has no parent directory")?;
     let name = file_name(path)?;
     let staged = parent.join(format!(".{name}.{}", uuid::Uuid::new_v4().simple()));
-    let written = write_staged(&staged, bytes, 0o600, false);
+    let written = write_staged(&staged, bytes, 0o600, sync);
     if let Err(error) = written {
         let _ = fs::remove_file(&staged);
         return Err(error);

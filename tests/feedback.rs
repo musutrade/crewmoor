@@ -699,3 +699,344 @@ fn registration_agent_version_is_optional_omitted_when_none_and_keeps_legacy_and
     bad.agent_version = Some("bad\nversion".into());
     assert!(feedback::register(dir.path(), bad).is_err());
 }
+
+const ISSUE61_PARTIAL_PREFIX: &[u8] = br#"{"received_ms":1793976171960,"source":"native-hook","event":"UserPromptSubmit","native_session_id":"01a1ae81-dde1-7ca1-8322-adf726df2b80","native":{"turn_id":""#;
+const ISSUE61_COMPLETE_STOP: &[u8] = br#"{"received_ms":1793976363677,"source":"native-hook","event":"Stop","native_session_id":"01a1ae81-dde1-7ca1-8322-adf726df2b80","native":{"stop_hook_active":false,"turn_id":"01a1b14e-d011-7673-8354-249775fed91d"},"summary":null}"#;
+
+fn instance_root(registry: &std::path::Path, instance: &str) -> std::path::PathBuf {
+    registry.join("instances").join(instance)
+}
+
+#[test]
+fn short_write_enospc_rolls_back_partial_bytes_and_surfaces_error() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let context = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let journal = instance_root(dir.path(), &context.instance).join("events.jsonl");
+    let before = std::fs::read(&journal).unwrap();
+
+    let stop_event = feedback::Event {
+        received_ms: 1_793_976_171_960,
+        source: "native-hook".into(),
+        event: "UserPromptSubmit".into(),
+        native_session_id: "claude-native-1".into(),
+        native: json!({"turn_id": "turn-1"}),
+        summary: None,
+    };
+    let err = feedback::record_with_writer(
+        dir.path(),
+        &context,
+        &stop_event,
+        false,
+        &mut |file, bytes| {
+            file.write_all(&bytes[..40])?;
+            Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        },
+    )
+    .err()
+    .expect("short write must fail")
+    .to_string();
+    assert!(err.contains("feedback journal append failed"), "{err}");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+
+    // Subsequent normal Hook append succeeds cleanly on line 2.
+    let stop = payload(dir.path(), "Stop");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap();
+    let view = feedback::show(dir.path(), &context.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn preexisting_unterminated_partial_tail_is_quarantined_before_next_append() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let context = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let root = instance_root(dir.path(), &context.instance);
+    let journal = root.join("events.jsonl");
+    let ctx_before = std::fs::read(root.join("context.json")).unwrap();
+    let sess_before = std::fs::read(root.join("native-session.json")).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(ISSUE61_PARTIAL_PREFIX)
+        .unwrap();
+
+    // Locked `show` surfaces exact file path, line 2, and repair command instead of silently skipping.
+    let show_err = feedback::show(dir.path(), &context.instance)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        show_err.contains(&journal.display().to_string()),
+        "{show_err}"
+    );
+    assert!(show_err.contains("at line 2"), "{show_err}");
+    assert!(show_err.contains("crewmoor feedback repair"), "{show_err}");
+
+    // Next normal Hook append quarantines the 159-byte half-line and writes on a clean new line.
+    let stop = payload(dir.path(), "Stop");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&stop).unwrap(),
+    )
+    .unwrap();
+    let view = feedback::show(dir.path(), &context.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 2);
+    assert_eq!(view["latest_native_event"]["event"], "Stop");
+    let qfiles: Vec<_> = std::fs::read_dir(root.join("quarantine"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(qfiles.len(), 1);
+    assert_eq!(std::fs::read(&qfiles[0]).unwrap(), ISSUE61_PARTIAL_PREFIX);
+    assert_eq!(
+        std::fs::read(root.join("context.json")).unwrap(),
+        ctx_before
+    );
+    assert_eq!(
+        std::fs::read(root.join("native-session.json")).unwrap(),
+        sess_before
+    );
+}
+
+#[test]
+fn spliced_issue61_bad_line_diagnoses_with_path_and_line_and_repairs_with_quarantine() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let context = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    for ev in ["SessionStart", "UserPromptSubmit"] {
+        let input = payload(dir.path(), ev);
+        feedback::ingest(
+            dir.path(),
+            &context.instance,
+            &AgentKind::Claude,
+            &serde_json::to_vec(&input).unwrap(),
+        )
+        .unwrap();
+    }
+    let root = instance_root(dir.path(), &context.instance);
+    let journal = root.join("events.jsonl");
+    let clean_prefix = std::fs::read(&journal).unwrap();
+    let ctx_before = std::fs::read(root.join("context.json")).unwrap();
+    let sess_before = std::fs::read(root.join("native-session.json")).unwrap();
+
+    // Line 3: exact 159-byte partial prefix + 226-byte complete Stop + '\n' (386 bytes total);
+    // line 4: garbage; line 5: unterminated tail.
+    let mut spliced = Vec::new();
+    spliced.extend_from_slice(ISSUE61_PARTIAL_PREFIX);
+    spliced.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    assert_eq!(ISSUE61_PARTIAL_PREFIX.len(), 159);
+    assert_eq!(ISSUE61_COMPLETE_STOP.len(), 226);
+    assert_eq!(spliced.len() + 1, 386);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        f.write_all(&spliced).unwrap();
+        f.write_all(b"\ncorrupt-garbage-line\n{\"received_ms\":9")
+            .unwrap();
+    }
+    let original_bytes = std::fs::read(&journal).unwrap();
+
+    // Both `show` and `require_unchanged` fail closed with file path, line 3, and repair guidance.
+    for err in [
+        feedback::show(dir.path(), &context.instance)
+            .unwrap_err()
+            .to_string(),
+        feedback::require_unchanged(dir.path(), &context)
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(err.contains(&journal.display().to_string()), "{err}");
+        assert!(err.contains("at line 3"), "{err}");
+        assert!(err.contains("session state unknown"), "{err}");
+        assert!(err.contains("crewmoor feedback repair"), "{err}");
+    }
+
+    // Explicit CLI repair quarantines bad bytes, recovers verbatim Stop, keeps intact lines verbatim.
+    let output = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["feedback", "repair"])
+        .arg(dir.path())
+        .arg(&context.instance)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["unchanged_records"], 2);
+    assert_eq!(report["recovered_records"], 1);
+    assert_eq!(report["original_bytes"], original_bytes.len());
+    let backup = std::path::Path::new(report["original_backup"].as_str().unwrap());
+    assert_eq!(std::fs::read(backup).unwrap(), original_bytes);
+    let frags = report["quarantined_fragments"].as_array().unwrap();
+    assert_eq!(frags.len(), 3);
+    assert_eq!(frags[0]["line"], 3);
+    assert_eq!(frags[0]["kind"], "spliced-prefix");
+    assert_eq!(frags[0]["raw_bytes"], 159);
+    assert_eq!(frags[0]["recovered_bytes"], 226);
+    assert_eq!(frags[0]["recovered_event"], "Stop");
+    assert_eq!(
+        std::fs::read(frags[0]["raw_file"].as_str().unwrap()).unwrap(),
+        ISSUE61_PARTIAL_PREFIX
+    );
+    assert_eq!(frags[1]["line"], 4);
+    assert_eq!(frags[1]["kind"], "corrupt-line");
+    assert_eq!(
+        std::fs::read(frags[1]["raw_file"].as_str().unwrap()).unwrap(),
+        b"corrupt-garbage-line"
+    );
+    assert_eq!(frags[2]["line"], 5);
+    assert_eq!(frags[2]["kind"], "unterminated-tail");
+    assert_eq!(
+        std::fs::read(frags[2]["raw_file"].as_str().unwrap()).unwrap(),
+        br#"{"received_ms":9"#
+    );
+
+    let mut expected_repaired = clean_prefix;
+    expected_repaired.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    expected_repaired.push(b'\n');
+    assert_eq!(std::fs::read(&journal).unwrap(), expected_repaired);
+    assert_eq!(
+        std::fs::read(root.join("context.json")).unwrap(),
+        ctx_before
+    );
+    assert_eq!(
+        std::fs::read(root.join("native-session.json")).unwrap(),
+        sess_before
+    );
+
+    let view = feedback::show(dir.path(), &context.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 3);
+    assert_eq!(view["latest_native_event"]["event"], "Stop");
+    assert!(view["latest_session_rejection"].is_null());
+
+    // Second repair on clean journal is a zero-write no-op; missing journal also succeeds cleanly.
+    let second = feedback::repair(dir.path(), &context.instance).unwrap();
+    assert_eq!(second["repaired"], false);
+    assert_eq!(second["unchanged_records"], 3);
+    assert!(second["quarantine_dir"].is_null());
+
+    let fresh = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let empty = feedback::repair(dir.path(), &fresh.instance).unwrap();
+    assert_eq!(empty["repaired"], false);
+    assert_eq!(empty["unchanged_records"], 0);
+    assert!(feedback::cli(&["repair".into()]).is_err());
+}
+
+#[test]
+fn spliced_session_rejected_and_non_utf8_preserve_halt_and_diagnostics() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let context = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let start = payload(dir.path(), "SessionStart");
+    feedback::ingest(
+        dir.path(),
+        &context.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let root = instance_root(dir.path(), &context.instance);
+    let journal = root.join("events.jsonl");
+
+    let rejection_json = serde_json::to_vec(&feedback::Event {
+        received_ms: 1_793_976_500_000,
+        source: feedback::REJECTED.into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-other-2".into(),
+        native: json!({"source":"clear","from":"native-hook","associated_session":"claude-native-1"}),
+        summary: None,
+    })
+    .unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        f.write_all(ISSUE61_PARTIAL_PREFIX).unwrap();
+        f.write_all(&rejection_json).unwrap();
+        f.write_all(b"\n\xff\xfe\n").unwrap();
+    }
+    let err = feedback::require_unchanged(dir.path(), &context)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("at line 2"), "{err}");
+    assert!(err.contains("session state unknown"), "{err}");
+
+    let report = feedback::repair(dir.path(), &context.instance).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["recovered_records"], 1);
+    assert_eq!(report["quarantined_fragments"][1]["line"], 3);
+    assert_eq!(
+        std::fs::read(
+            report["quarantined_fragments"][1]["raw_file"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        b"\xff\xfe"
+    );
+
+    // Recovered session-rejected MUST remain enforced after repair.
+    let halt = feedback::require_unchanged(dir.path(), &context)
+        .unwrap_err()
+        .to_string();
+    assert!(halt.contains("team halted"), "{halt}");
+
+    // Even if ENOSPC fails appending a native-hook rejection, session-rejected.flag still halts.
+    let ctx2 = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    feedback::ingest(
+        dir.path(),
+        &ctx2.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let foreign = feedback::Event {
+        received_ms: 1_793_976_600_000,
+        source: "native-hook".into(),
+        event: "SessionStart".into(),
+        native_session_id: "claude-foreign-3".into(),
+        native: json!({"source":"clear"}),
+        summary: None,
+    };
+    assert!(
+        feedback::record_with_writer(dir.path(), &ctx2, &foreign, true, &mut |_, _| {
+            Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .is_err()
+    );
+    let flag_halt = feedback::require_unchanged(dir.path(), &ctx2)
+        .unwrap_err()
+        .to_string();
+    assert!(flag_halt.contains("team halted"), "{flag_halt}");
+}
