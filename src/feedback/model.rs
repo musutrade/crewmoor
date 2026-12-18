@@ -21,7 +21,8 @@ pub struct Registration {
     pub task: String,
     pub cwd: PathBuf,
     pub agent: AgentKind,
-    pub agent_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
     pub evidence: Evidence,
     pub native_session_id: Option<String>,
 }
@@ -32,17 +33,24 @@ pub struct Context {
 }
 impl Registration {
     fn validate(&mut self) -> Result<()> {
+        self.validate_fields()?;
+        crate::config::absolute(&self.cwd)?;
+        self.cwd = self.cwd.canonicalize()?;
+        Ok(())
+    }
+    fn validate_fields(&self) -> Result<()> {
         crate::config::name(&self.team)?;
         crate::config::name(&self.role)?;
         identifier(&self.task)?;
-        identifier(&self.agent_version)?;
-        crate::config::absolute(&self.cwd)?;
-        self.cwd = self.cwd.canonicalize()?;
-        if let Some(session) = &self.native_session_id {
-            identifier(session)?;
-        }
-        Ok(())
+        optional_identifier(self.agent_version.as_deref())?;
+        optional_identifier(self.native_session_id.as_deref())
     }
+}
+fn optional_identifier(value: Option<&str>) -> Result<()> {
+    if let Some(value) = value {
+        identifier(value)?;
+    }
+    Ok(())
 }
 pub fn identifier(value: &str) -> Result<()> {
     if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {

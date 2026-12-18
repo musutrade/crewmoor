@@ -17,7 +17,7 @@ fn register(root: &Path, cwd: &Path, agent: AgentKind, session: Option<&str>) ->
             task: "issue-39".into(),
             cwd: cwd.into(),
             agent,
-            agent_version: "installed".into(),
+            agent_version: Some("installed".into()),
             evidence: Evidence::Synthetic,
             native_session_id: session.map(String::from),
         },

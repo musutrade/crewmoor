@@ -9,11 +9,27 @@ use crate::{
 };
 use std::{fs, path::Path};
 
-pub fn launch(mut config: Config, root: &Path, runner: &impl Runner) -> Result<Record> {
-    config.resolve_target()?;
-    let mut record = Record::prepare(config, root)?;
+pub fn launch(config: Config, root: &Path, runner: &impl Runner) -> Result<Record> {
+    launch_with_observed(config, root, runner, None)
+}
+pub fn launch_with_observed(
+    config: Config,
+    root: &Path,
+    runner: &impl Runner,
+    observed_agent_cli_version: Option<String>,
+) -> Result<Record> {
+    let mut record = prepare_record(config, root, observed_agent_cli_version)?;
     crate::opencode::prepare::prepare(&record)?;
     start_prepared(&mut record, runner)?;
+    Ok(record)
+}
+fn prepare_record(mut config: Config, root: &Path, observed: Option<String>) -> Result<Record> {
+    config.resolve_target()?;
+    let mut record = Record::prepare(config, root)?;
+    if observed.is_some() {
+        record.observed_agent_cli_version = observed;
+        record.save()?;
+    }
     Ok(record)
 }
 /// Finish launching a `Record` whose OpenCode launcher alias is already prepared.
@@ -193,11 +209,23 @@ pub fn read_config(path: &Path) -> Result<Config> {
     Ok(toml::from_str(&fs::read_to_string(path)?)?)
 }
 pub fn launch_native(mut config: Config, root: &Path) -> Result<Record> {
+    prepare_native_config(&mut config)?;
+    let observed = crate::native::observe_agent_version(&config.agent_executable);
+    launch_with_observed(config, root, &Native, observed)
+}
+pub(crate) fn launch_native_observed(
+    mut config: Config,
+    root: &Path,
+    observed_agent_cli_version: Option<String>,
+) -> Result<Record> {
+    prepare_native_config(&mut config)?;
+    launch_with_observed(config, root, &Native, observed_agent_cli_version)
+}
+fn prepare_native_config(config: &mut Config) -> Result<()> {
     config.resolve_target()?;
     config.validate()?;
     config.agent_executable = config.agent_executable.canonicalize()?;
-    crate::native::versions_config(&config)?;
-    launch(config, root, &Native)
+    crate::native::versions_config(config)
 }
 pub fn operate(command: &str, root: &Path) -> Result<Record> {
     let mut record = Record::load(root)?;

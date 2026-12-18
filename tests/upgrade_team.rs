@@ -415,81 +415,65 @@ fn upgraded_team_still_refuses_session_change_and_a_restarted_agent() {
 }
 
 #[test]
-fn version_drift_after_generate_refuses_before_any_team_directory_or_resource() {
+fn runtime_drift_and_missing_agent_path_refuse_before_writes_while_agent_version_drift_passes() {
     let setup = Setup::new(Upgrade::RenameOld);
-    let mut team = setup.team();
-    team.roles[1].agent_version = "fixture 0".into();
+    let mut drifted = setup.team();
+    drifted.roles[1].agent_version = Some("fixture 0".into());
+    drifted.roles[0].agent_version = None;
     let mut asked = Vec::new();
-    let error = team::preflight(&team, &mut |path: &Path| {
+    team::preflight(&drifted, &mut |path: &Path| {
         asked.push(path.to_path_buf());
-        Ok(if path == Path::new(FIXTURE) {
-            "herdr 0.9.5"
-        } else {
-            "fixture 1"
-        }
-        .into())
+        Ok("herdr 0.9.5".into())
     })
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("role worker Agent version changed since team generate"));
-    assert!(
-        error.contains("configured fixture 0, actual fixture 1"),
-        "{error}"
-    );
-    assert_eq!(asked.len(), 3);
+    .unwrap();
+    assert_eq!(asked, vec![PathBuf::from(FIXTURE)]);
+
     let mut runtime = setup.team();
     runtime.runtime_version = "herdr 0.9.4".into();
-    let error = team::preflight(&runtime, &mut |_: &Path| Ok("herdr 0.9.5".into()));
-    assert!(
-        error
-            .unwrap_err()
-            .to_string()
-            .contains("runtime version changed")
-    );
-    let missing = team::preflight(&setup.team(), &mut |path: &Path| {
-        if path.ends_with("codex") {
-            return Err("gone".into());
-        }
-        Ok(if path.ends_with("claude") {
-            "fixture 1"
-        } else {
-            "herdr 0.9.5"
-        }
-        .into())
-    });
-    assert!(
-        missing
-            .unwrap_err()
-            .to_string()
-            .contains("role worker Agent version unavailable")
-    );
-    // The real CLI asks each configured binary before creating `<state>/teams`.
-    let config = setup.dir.path().join("drift.toml");
+    let error = team::preflight(&runtime, &mut |_: &Path| Ok("herdr 0.9.5".into()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("runtime version changed"), "{error}");
+
+    // Explicit deleted historical path fails preflight before any write and never falls back to PATH.
+    let mut broken = setup.team();
+    let dead_path = setup.base().join("versions/deleted/codex");
+    broken.roles[1].agent_executable = dead_path.clone();
+    let error = team::preflight(&broken, &mut |_: &Path| Ok("herdr 0.9.5".into()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("role worker"), "{error}");
+    assert!(error.contains(&dead_path.display().to_string()), "{error}");
+
+    assert_cli_rejects_broken_explicit_path_without_path_fallback(&setup, &dead_path);
+}
+
+fn assert_cli_rejects_broken_explicit_path_without_path_fallback(setup: &Setup, dead_path: &Path) {
+    let config = setup.dir.path().join("broken-path.toml");
     let text = fs::read_to_string(setup.dir.path().join("team.toml")).unwrap();
-    let text = text.replace(
-        "runtime_version = \"herdr 0.9.5\"",
-        "runtime_version = \"fixture 1\"",
-    );
-    fs::write(
-        &config,
-        text.replacen(
-            "agent_version = \"fixture 1\"",
-            "agent_version = \"fixture 0\"",
-            1,
-        ),
-    )
-    .unwrap();
+    let text = text
+        .replace(
+            "runtime_version = \"herdr 0.9.5\"",
+            "runtime_version = \"fixture 1\"",
+        )
+        .replace(
+            &setup.installs[1].configured.display().to_string(),
+            &dead_path.display().to_string(),
+        );
+    fs::write(&config, text).unwrap();
     let state = setup.dir.path().join("state");
     let output = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
         .args(["team", "start"])
         .arg(&config)
         .arg(&state)
+        .env("PATH", setup.base().join("bin"))
         .output()
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("role worker"), "{stderr}");
     assert!(
-        stderr.contains("role lead Agent version changed"),
+        stderr.contains(&dead_path.display().to_string()),
         "{stderr}"
     );
     assert!(!state.exists());
@@ -543,4 +527,349 @@ fn records_saved_before_issue_78_keep_the_exact_path_rule() {
         error.contains("Agent process replaced; refusing adoption"),
         "{error}"
     );
+}
+
+#[test]
+fn symlink_upgrade_between_generate_and_start_launches_new_version_for_ordinary_and_opencode() {
+    let dir = common::directory();
+    let base = dir.path().canonicalize().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let bin = base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let herdr = setup_discovery_herdr(&bin, &socket);
+    let claude = Install::new(&base, "claude", Upgrade::Symlink);
+    let codex = Install::new(&base, "codex", Upgrade::Symlink);
+    let opencode = install_opencode_symlink(&base);
+
+    let generated_path = base.join("generated.toml");
+    generate_symlink_team(
+        &base,
+        &socket,
+        &herdr,
+        &claude.configured,
+        &codex.configured,
+        &opencode.configured,
+        &generated_path,
+    );
+    let generated = team::read(&generated_path).unwrap();
+    assert_eq!(generated.roles[0].agent_executable, claude.configured);
+    assert_eq!(generated.roles[1].agent_executable, codex.configured);
+    assert_eq!(generated.roles[2].agent_executable, opencode.configured);
+    assert!(generated.roles.iter().all(|r| r.agent_version.is_none()));
+
+    // Upgrade every symlink from version 1 to version 2 and remove version 1 completely.
+    claude.upgrade(Upgrade::Symlink);
+    codex.upgrade(Upgrade::Symlink);
+    upgrade_opencode_symlink(&opencode);
+    let expected_claude = process::Executable::capture(&claude.configured).unwrap();
+    let expected_codex = process::Executable::capture(&codex.configured).unwrap();
+    let expected_opencode = process::Executable::capture(&opencode.configured).unwrap();
+    assert!(!claude.target.exists());
+    assert!(!codex.target.exists());
+    assert!(!opencode.target.exists());
+
+    let fakes: Vec<_> = (0..3)
+        .map(|index| {
+            let mut fake = common::Fake::default();
+            fake.index = index;
+            fake
+        })
+        .collect();
+    *fakes[2].no_agent.borrow_mut() = true;
+    let mut shell = Command::new("/bin/sh")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut next = 0;
+    let started = team::start(generated, dir.path(), &mut no_layout, &mut |cfg, root| {
+        let idx = next;
+        next += 1;
+        if cfg.agent == AgentKind::OpenCode {
+            let runner = ShellFake {
+                fake: &fakes[idx],
+                shell_pid: shell.id(),
+            };
+            engine::launch(cfg, root, &runner)
+        } else {
+            let runner = Installed::of(&fakes[idx]);
+            engine::launch(cfg, root, &runner)
+        }
+    })
+    .unwrap();
+    drop(shell.stdin.take());
+    let _ = shell.wait();
+    let team_dir = PathBuf::from(started["team_dir"].as_str().unwrap());
+    let lead_rec = Record::load(&team::launch_root(&team_dir, "lead")).unwrap();
+    let worker_rec = Record::load(&team::launch_root(&team_dir, "worker")).unwrap();
+    let oc_rec = Record::load(&team::launch_root(&team_dir, "oc")).unwrap();
+    assert_eq!(lead_rec.agent_image.as_ref(), Some(&expected_claude));
+    assert_eq!(worker_rec.agent_image.as_ref(), Some(&expected_codex));
+    assert_eq!(oc_rec.native_image.as_ref(), Some(&expected_opencode));
+    assert_ne!(oc_rec.agent_image.as_ref(), Some(&expected_opencode));
+}
+
+struct ShellFake<'a> {
+    fake: &'a common::Fake,
+    shell_pid: u32,
+}
+impl Runner for ShellFake<'_> {
+    fn boot(&self, r: &Record) -> Result<process::Identity> {
+        self.fake.boot(r)
+    }
+    fn call(&self, r: &Record, args: &[String]) -> Result<Value> {
+        let mut value = self.fake.call(r, args)?;
+        if args.len() >= 2 && args[0] == "pane" && args[1] == "process-info" {
+            value["process_info"]["shell_pid"] = json!(self.shell_pid);
+        }
+        Ok(value)
+    }
+}
+
+fn setup_discovery_herdr(bin: &Path, socket: &Path) -> PathBuf {
+    let herdr = bin.join("herdr");
+    fs::copy(FIXTURE, &herdr).unwrap();
+    fs::write(
+        herdr.with_extension("discovery.json"),
+        serde_json::to_vec(&json!({
+            "version": "herdr 0.9.5",
+            "status": {
+                "status": "running",
+                "running": true,
+                "version": "0.9.5",
+                "socket": socket,
+                "session": null
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    herdr
+}
+
+fn install_opencode_symlink(base: &Path) -> Install {
+    let configured = base.join("bin/opencode");
+    let target = base.join("versions/1/opencode");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_opencode-fixture"), &target).unwrap();
+    symlink(&target, &configured).unwrap();
+    Install { configured, target }
+}
+
+fn upgrade_opencode_symlink(install: &Install) {
+    let next = install
+        .target
+        .parent()
+        .unwrap()
+        .with_file_name("2")
+        .join("opencode");
+    fs::create_dir_all(next.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_opencode-fixture"), &next).unwrap();
+    fs::remove_file(&install.configured).unwrap();
+    symlink(&next, &install.configured).unwrap();
+    fs::remove_file(&install.target).unwrap();
+}
+
+fn generate_symlink_team(
+    base: &Path,
+    socket: &Path,
+    herdr: &Path,
+    claude: &Path,
+    codex: &Path,
+    opencode: &Path,
+    output_path: &Path,
+) {
+    let template = base.join("template.toml");
+    let doc = json!({
+        "team": "symlink-upgrade",
+        "task": "issue-124",
+        "runtime": "tui",
+        "runtime_binary": herdr,
+        "host": {"socket": socket},
+        "feedback_registry": base.join("registry"),
+        "evidence": "synthetic",
+        "dispatcher": "lead",
+        "roles": [
+            {"role": "lead", "cwd": base, "agent": "claude", "agent_executable": claude},
+            {"role": "worker", "cwd": base, "agent": "codex", "agent_executable": codex},
+            {"role": "oc", "cwd": base, "agent": "opencode", "agent_executable": opencode}
+        ]
+    });
+    fs::write(&template, toml::to_string(&doc).unwrap()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .args(["team", "generate"])
+        .arg(&template)
+        .args(["--output", output_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pre_launch_version_observation_deduplicates_handles_errors_and_never_backfills_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let setup = Setup::new(Upgrade::RenameOld);
+    let base = setup.base();
+
+    // Two different symlinks to the same real binary are probed only once.
+    let shared_target = base.join("shared-bin");
+    fs::copy(FIXTURE, &shared_target).unwrap();
+    let link_a = base.join("link-a");
+    let link_b = base.join("link-b");
+    symlink(&shared_target, &link_a).unwrap();
+    symlink(&shared_target, &link_b).unwrap();
+    let mut team = setup.team();
+    team.roles[0].agent_executable = link_a;
+    team.roles[1].agent_executable = link_b;
+    let mut calls = Vec::new();
+    let observed = team::observe_agent_versions(&team, &mut |path| {
+        calls.push(path.to_path_buf());
+        Some("observed 2.0".into())
+    });
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        observed.get(&shared_target.canonicalize().unwrap()),
+        Some(&Some("observed 2.0".into()))
+    );
+    let mut missing_team = setup.team();
+    missing_team.roles[0].agent_executable = base.join("absent-agent");
+    assert_eq!(
+        team::observe_agent_versions(&missing_team, &mut |_| Some("v".into())).len(),
+        1
+    );
+
+    // Single-instance launch records observed_agent_cli_version without rewriting caller Registration.
+    assert_single_launch_preserves_caller_registration(&base);
+
+    // Timeout, non-zero exit, empty output, and control characters all resolve to None.
+    let scripts = [
+        ("slow", "#!/bin/sh\nsleep 1\necho slow\n"),
+        ("fail", "#!/bin/sh\nexit 1\n"),
+        ("empty", "#!/bin/sh\nprintf '   \\n'\n"),
+        ("ctrl", "#!/bin/sh\nprintf 'line1\\nline2\\n'\n"),
+    ];
+    for (name, body) in scripts {
+        let path = base.join(format!("probe-{name}.sh"));
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            crewmoor::native::observe_agent_version_within(
+                &path,
+                std::time::Duration::from_millis(50),
+            ),
+            None,
+            "{name} must observe None without blocking"
+        );
+    }
+
+    // Starting a team with a failing --version binary and legacy role.agent_version succeeds,
+    // preserves historical config untouched, and records None in context.json and record.json.
+    *setup.fakes[1].no_agent.borrow_mut() = true;
+    let mut start_team = setup.team();
+    start_team.roles[0].agent_version = Some("legacy 0.1".into());
+    start_team.roles[1].agent_executable = base.join("probe-fail.sh");
+    start_team.roles[1].agent_version = Some("legacy 0.2".into());
+    let mut next = 0;
+    let started = team::start(
+        start_team,
+        setup.dir.path(),
+        &mut no_layout,
+        &mut |cfg, root| {
+            let idx = next;
+            next += 1;
+            if idx == 0 {
+                let runner = Installed::of(&setup.fakes[idx]);
+                engine::launch(cfg, root, &runner)
+            } else {
+                engine::launch(cfg, root, &setup.fakes[idx])
+            }
+        },
+    )
+    .unwrap();
+    let team_dir = PathBuf::from(started["team_dir"].as_str().unwrap());
+    let saved_team: team::Team =
+        serde_json::from_slice(&fs::read(team_dir.join("team.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved_team.roles[0].agent_version.as_deref(),
+        Some("legacy 0.1")
+    );
+    assert_eq!(
+        saved_team.roles[1].agent_version.as_deref(),
+        Some("legacy 0.2")
+    );
+    let lead_ctx: feedback::Context =
+        serde_json::from_slice(&fs::read(team_dir.join("roles/lead/context.json")).unwrap())
+            .unwrap();
+    let worker_ctx: feedback::Context =
+        serde_json::from_slice(&fs::read(team_dir.join("roles/worker/context.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        lead_ctx.registration.agent_version.as_deref(),
+        Some("fixture 1")
+    );
+    assert_eq!(worker_ctx.registration.agent_version, None);
+    let lead_rec = Record::load(&team::launch_root(&team_dir, "lead")).unwrap();
+    let worker_rec = Record::load(&team::launch_root(&team_dir, "worker")).unwrap();
+    assert_eq!(lead_rec.config.agent_version.as_deref(), Some("legacy 0.1"));
+    assert_eq!(
+        lead_rec.observed_agent_cli_version.as_deref(),
+        Some("fixture 1")
+    );
+    assert_eq!(
+        worker_rec.config.agent_version.as_deref(),
+        Some("legacy 0.2")
+    );
+    assert_eq!(worker_rec.observed_agent_cli_version, None);
+}
+
+fn assert_single_launch_preserves_caller_registration(base: &Path) {
+    let registry = base.join("single-registry");
+    let ctx = feedback::register(
+        &registry,
+        feedback::Registration {
+            team: "single".into(),
+            role: "probe".into(),
+            task: "issue-124".into(),
+            cwd: base.to_path_buf(),
+            agent: AgentKind::Codex,
+            agent_version: Some("caller-pinned 0.1".into()),
+            evidence: feedback::Evidence::Synthetic,
+            native_session_id: None,
+        },
+    )
+    .unwrap();
+    let ctx_path = registry
+        .join("instances")
+        .join(&ctx.instance)
+        .join("context.json");
+    let before = fs::read(&ctx_path).unwrap();
+    let (dir, mut cfg, fake) = common::setup(Runtime::Tui);
+    cfg.feedback_registry = Some(registry);
+    cfg.feedback_instance = Some(ctx.instance);
+    cfg.agent_version = Some("legacy-cfg 0.1".into());
+    let record = engine::launch_with_observed(
+        cfg,
+        &dir.path().join("single"),
+        &fake,
+        Some("observed 3.0".into()),
+    )
+    .unwrap();
+    assert_eq!(
+        record.observed_agent_cli_version.as_deref(),
+        Some("observed 3.0")
+    );
+    assert_eq!(
+        record.config.agent_version.as_deref(),
+        Some("legacy-cfg 0.1")
+    );
+    assert_eq!(fs::read(&ctx_path).unwrap(), before);
+    let mut bad_native = common::config(dir.path(), Runtime::Tui);
+    bad_native.runtime_version = "wrong-runtime".into();
+    assert!(engine::launch_native(bad_native, &dir.path().join("bad-native")).is_err());
 }

@@ -38,7 +38,12 @@ fn every_example_file_deserializes_with_current_schema_and_has_no_personal_paths
         let mut config: Config =
             toml::from_str(&fs::read_to_string(dir.join(name)).unwrap()).unwrap();
         assert!(config.cwd.is_absolute(), "{name} cwd must be absolute");
+        assert!(
+            config.agent_executable.is_absolute(),
+            "{name} agent_executable must be absolute"
+        );
         config.cwd = dir.clone();
+        config.agent_executable = std::path::PathBuf::from("/bin/true");
         config.validate().unwrap();
         assert!(seen.remove(name), "missing {name}");
     }

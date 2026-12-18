@@ -46,7 +46,8 @@ pub struct Config {
     pub runtime_version: String,
     pub agent: AgentKind,
     pub agent_executable: PathBuf,
-    pub agent_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
     #[serde(default)]
     pub agent_args: Vec<String>,
     pub app: Option<crate::app::Binding>,
@@ -182,12 +183,17 @@ impl Config {
         self.validate_agent_options()
     }
     fn validate_agent_options(&self) -> Result<()> {
+        validate_optional_version(self.agent_version.as_deref())?;
         self.validate_tool_guard()?;
         validate_args(&self.agent, &self.agent_args)?;
+        self.validate_optional_trust()?;
+        initial_prompt(&self.agent, self.initial_prompt.as_deref())
+    }
+    fn validate_optional_trust(&self) -> Result<()> {
         if self.trust_cwd {
             validate_trust_cwd(&self.agent, &self.agent_args, &self.cwd)?;
         }
-        initial_prompt(&self.agent, self.initial_prompt.as_deref())
+        Ok(())
     }
     fn validate_tool_guard(&self) -> Result<()> {
         let Some(guard) = &self.tool_guard else {
@@ -289,15 +295,11 @@ impl Config {
         crate::feedback::model::instance_dir(std::path::Path::new("/"), instance).map(|_| ())
     }
     fn validate_paths(&self) -> Result<()> {
-        absolute(&self.cwd)?;
+        validate_cwd(&self.cwd)?;
         absolute(&self.store)?;
         validate_endpoint(self.endpoint_dir.as_deref())?;
         absolute(&self.runtime_binary)?;
-        absolute(&self.agent_executable)?;
-        if !self.cwd.is_dir() {
-            return Err("cwd is not a directory".into());
-        }
-        Ok(())
+        validate_agent_executable(&self.agent_executable)
     }
     pub fn argv(&self) -> Vec<String> {
         let mut args = vec![self.agent_executable.display().to_string()];
@@ -370,6 +372,30 @@ impl Config {
         }
         Ok(())
     }
+}
+fn validate_optional_version(version: Option<&str>) -> Result<()> {
+    if let Some(version) = version {
+        crate::feedback::model::identifier(version)?;
+    }
+    Ok(())
+}
+fn validate_cwd(path: &std::path::Path) -> Result<()> {
+    absolute(path)?;
+    if !path.is_dir() {
+        return Err("cwd is not a directory".into());
+    }
+    Ok(())
+}
+fn validate_agent_executable(path: &std::path::Path) -> Result<()> {
+    absolute(path)?;
+    if !crate::fs_util::is_executable(path) {
+        return Err(format!(
+            "agent executable is missing or not executable: {}",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
 }
 fn validate_endpoint(path: Option<&std::path::Path>) -> Result<()> {
     if let Some(path) = path {

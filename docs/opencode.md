@@ -15,17 +15,20 @@ submission is not automatically repeated. Codex/Claude keep their existing paths
 ## Configuration
 
 Select `agent = "opencode"` explicitly in a role or launch config. Generation
-discovers the installed executable/version, while task choices stay in the input.
-The native Linux npm entry resolves to `opencode.exe`; retain that canonical
-executable for process identity. OpenCode v1 is not supported.
+discovers the installed stable absolute executable path (without canonicalizing
+symlinks) and omits `agent_version`, while task choices stay in the input. At
+launch time CrewMoor resolves the target executable and captures its kernel image
+`(st_dev, st_ino)` in `native_image`. OpenCode v1 is not supported: v2 support is
+enforced empirically through the native `serve --stdio` handshake, `/api/info` PID
+and image verification, `POST /api/session`, and SSE endpoints rather than a
+static `"2."` version-string prefix check.
 
 ```toml
 [[roles]]
 role = "dev"
 cwd = "/absolute/project"
 agent = "opencode"
-agent_executable = "/absolute/opencode.exe"
-agent_version = "opencode v2.2.5"
+agent_executable = "/absolute/bin/opencode"
 initial_prompt = "Read the supplied team instructions and wait for assignment."
 
 [roles.opencode]
@@ -57,8 +60,14 @@ Standalone `launch` configs supply `feedback_registry` and a pre-registered
 A foreground Rust launch holds the official stdin ownership lease of
 `opencode.exe serve --stdio --port 0 --hostname 127.0.0.1`. It reads the native
 readiness URL once, authenticates with a temporary child-only password, checks
-server.info PID/version, creates and GETs the actual main session, and starts
+`/api/info` PID and server process image/cwd (recording the optional self-reported
+server version if present, without rejecting on missing or changed version text),
+creates and GETs the actual main session, and starts
 `opencode --server URL --session ID` with the same private authentication.
+Saved private `Endpoint` and fixed `Bound` records still require exact equality
+(including the recorded optional `version` field) to reject local binding tampering,
+while `Endpoint::verify` enforces PID, `start_ticks`, kernel image, URL/auth, and
+`session_id` without rejecting solely on `/api/info` version-string drift.
 The original config/HOME/tool/proxy paths and OPENCODE_DB (including unset) are
 restored in these children. OpenCode v2 stores credentials and sessions in the
 same native database; forcing an empty DB hides the user's configured providers.

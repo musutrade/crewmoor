@@ -177,7 +177,7 @@ fn sample_role_config(
         runtime_version: "hc 0.1.23".into(),
         agent,
         agent_executable: FIXTURE.into(),
-        agent_version: "1.5.31".into(),
+        agent_version: Some("1.5.31".into()),
         agent_args: Vec::new(),
         app: Some(app::Binding {
             session: "default".into(),

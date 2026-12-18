@@ -16,6 +16,36 @@ use std::{
 
 const DEFAULT_ANTIGRAVITY_START_STAGGER_MS: u64 = 2_000;
 
+/// Pre-launch CLI `--version` observations keyed by canonical Agent binary path.
+pub type ObservedVersions = std::collections::BTreeMap<PathBuf, Option<String>>;
+
+pub(super) struct StartOptions<'a> {
+    pub(super) pacing: AntigravityPacing,
+    pub(super) observed: Option<&'a ObservedVersions>,
+}
+
+/// Observe each distinct resolved Agent binary's `--version` once before launch.
+pub fn observe_agent_versions(
+    team: &Team,
+    probe: &mut impl FnMut(&Path) -> Option<String>,
+) -> ObservedVersions {
+    let mut observed = ObservedVersions::new();
+    for role in team.ordered() {
+        let Ok(resolved) = role.agent_executable.canonicalize() else {
+            continue;
+        };
+        observed
+            .entry(resolved.clone())
+            .or_insert_with(|| probe(&resolved));
+    }
+    observed
+}
+
+pub(super) fn observed_for(observed: &ObservedVersions, executable: &Path) -> Option<String> {
+    let resolved = executable.canonicalize().ok()?;
+    observed.get(&resolved).cloned().flatten()
+}
+
 /// Create `<state>/teams/<team>/` and start every role once, dispatcher first.
 /// `layout` reads the App document for explicit-space placement before any launch.
 pub fn start(
@@ -66,9 +96,80 @@ where
     N: FnMut() -> Instant,
     P: FnMut(Duration),
 {
+    start_with_observed(
+        team,
+        state,
+        StartOptions {
+            pacing,
+            observed: None,
+        },
+        clock,
+        layout,
+        launch,
+        send_prompt,
+    )
+}
+pub(super) fn start_with_observed<N, P>(
+    team: Team,
+    state: &Path,
+    options: StartOptions<'_>,
+    clock: &mut Clock<N, P>,
+    layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
+    launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
+    send_prompt: &mut impl FnMut(&Record, &str) -> Result<()>,
+) -> Result<Value>
+where
+    N: FnMut() -> Instant,
+    P: FnMut(Duration),
+{
+    let dir = prepare_team_dir(&team, state, layout)?;
+    let observed = resolve_observed(&team, options.observed);
+    let (mut roles, deferred) =
+        launch_all_roles(&team, &dir, options.pacing, &observed, clock, launch)?;
+    prompt::deliver_all(
+        &dir,
+        deferred,
+        &mut roles,
+        options.pacing.prompt_delay,
+        &mut clock.now,
+        &mut clock.pause,
+        send_prompt,
+    )?;
+    Ok(json!({"team_dir":dir,"roles":roles}))
+}
+fn prepare_team_dir(
+    team: &Team,
+    state: &Path,
+    layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
+) -> Result<PathBuf> {
     team.validate_for_launch()?;
     team.check_placement(layout)?;
-    let dir = create(&team, state)?;
+    create(team, state)
+}
+fn resolve_observed<'a>(
+    team: &Team,
+    observed: Option<&'a ObservedVersions>,
+) -> std::borrow::Cow<'a, ObservedVersions> {
+    match observed {
+        Some(observed) => std::borrow::Cow::Borrowed(observed),
+        None => std::borrow::Cow::Owned(observe_agent_versions(
+            team,
+            &mut crate::native::observe_agent_version,
+        )),
+    }
+}
+fn launch_all_roles<N, P>(
+    team: &Team,
+    dir: &Path,
+    pacing: AntigravityPacing,
+    observed_map: &ObservedVersions,
+    clock: &mut Clock<N, P>,
+    launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
+) -> Result<(Vec<Value>, Vec<prompt::Deferred>)>
+where
+    N: FnMut() -> Instant,
+    P: FnMut(Duration),
+{
     let mut roles = Vec::new();
     let mut deferred = Vec::new();
     let mut shared = Shared::default();
@@ -85,22 +186,14 @@ where
             role.initial_prompt.as_deref(),
             pacing.prompt_delay,
         );
-        let (summary, record) = start_member(&team, role, &dir, &mut shared, defer, launch)
-            .map_err(|e| start_error(&dir, &role.role, &roles, e))?;
+        let observed = observed_for(observed_map, &role.agent_executable);
+        let (summary, record) = start_member(team, role, dir, &mut shared, observed, defer, launch)
+            .map_err(|e| start_error(dir, &role.role, &roles, e))?;
         let index = roles.len();
         roles.push(summary);
         queue_deferred(&mut deferred, index, role, record, defer, &mut clock.now);
     }
-    prompt::deliver_all(
-        &dir,
-        deferred,
-        &mut roles,
-        pacing.prompt_delay,
-        &mut clock.now,
-        &mut clock.pause,
-        send_prompt,
-    )?;
-    Ok(json!({"team_dir":dir,"roles":roles}))
+    Ok((roles, deferred))
 }
 fn start_error(
     dir: &Path,
@@ -162,10 +255,19 @@ fn start_member(
     role: &Role,
     dir: &Path,
     shared: &mut Shared,
+    observed: Option<String>,
     defer_initial_prompt: bool,
     launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
 ) -> Result<(Value, Record)> {
-    let record = start_role(team, role, dir, shared, defer_initial_prompt, launch)?;
+    let record = start_role(
+        team,
+        role,
+        dir,
+        shared,
+        observed,
+        defer_initial_prompt,
+        launch,
+    )?;
     if role.role == team.dispatcher {
         *shared = team.shared(&record)?;
     }
@@ -192,31 +294,68 @@ fn start_role(
     role: &Role,
     dir: &Path,
     shared: &Shared,
+    observed: Option<String>,
     defer_initial_prompt: bool,
     launch: &mut impl FnMut(Config, &Path) -> Result<Record>,
 ) -> Result<Record> {
     let root = role_dir(dir, &role.role);
-    new_dir(&root)?;
-    let context = feedback::register(&team.feedback_registry, team.registration(role))?;
-    model::write_new(
-        &root.join("context.json"),
-        &serde_json::to_vec_pretty(&context)?,
+    let context = register_role(team, role, &root, observed.clone())?;
+    let config = role_launch_config(
+        team,
+        role,
+        dir,
+        &root,
+        &context,
+        shared,
+        defer_initial_prompt,
     )?;
+    let mut record = launch(config, &launch_root(dir, &role.role))?;
+    record_observed_version(&mut record, observed)?;
+    Ok(record)
+}
+fn register_role(
+    team: &Team,
+    role: &Role,
+    root: &Path,
+    observed: Option<String>,
+) -> Result<feedback::Context> {
+    new_dir(root)?;
+    let context = feedback::register(&team.feedback_registry, team.registration(role, observed))?;
+    let bytes = serde_json::to_vec_pretty(&context)?;
+    model::write_new(&root.join("context.json"), &bytes)?;
+    Ok(context)
+}
+fn role_launch_config(
+    team: &Team,
+    role: &Role,
+    dir: &Path,
+    root: &Path,
+    context: &feedback::Context,
+    shared: &Shared,
+    defer_initial_prompt: bool,
+) -> Result<Config> {
     let mut config = team.launch_config(role, dir, Some(&context.instance), shared)?;
     config.defer_initial_prompt = defer_initial_prompt;
     if let Some(policy) = &role.tool_policy {
-        config.tool_guard = Some(crate::tool_policy::prepare(
-            &config, policy, &root, &context,
-        )?);
+        config.tool_guard = Some(crate::tool_policy::prepare(&config, policy, root, context)?);
     }
-    launch(config, &launch_root(dir, &role.role))
+    Ok(config)
 }
-/// Re-check every role's static launch config and configured versions before any team directory
-/// or container resource exists, so edited configs or disk upgrades never half-start a team.
+fn record_observed_version(record: &mut Record, observed: Option<String>) -> Result<()> {
+    if record.observed_agent_cli_version.is_none()
+        && let Some(version) = observed
+    {
+        let _lock = record.lock()?;
+        record.observed_agent_cli_version = Some(version);
+        record.save()?;
+    }
+    Ok(())
+}
+/// Re-check every role's static launch config and configured runtime version before any team
+/// directory or container resource exists, so edited configs or runtime upgrades never half-start.
 pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>) -> Result<()> {
     team.validate_for_launch()?;
-    let mut cache = std::collections::BTreeMap::<PathBuf, String>::new();
-    let runtime = cached_version(&mut cache, &team.runtime_binary, version)?;
+    let runtime = version(&team.runtime_binary)?;
     if runtime != team.runtime_version {
         return Err(format!(
             "runtime version changed since team generate: configured {}, actual {runtime}; nothing started",
@@ -224,34 +363,7 @@ pub fn preflight(team: &Team, version: &mut impl FnMut(&Path) -> Result<String>)
         )
         .into());
     }
-    for role in team.ordered() {
-        let actual = cached_version(&mut cache, &role.agent_executable, version).map_err(|e| {
-            format!(
-                "role {} Agent version unavailable: {e}; nothing started",
-                role.role
-            )
-        })?;
-        if actual != role.agent_version {
-            return Err(format!(
-                "role {} Agent version changed since team generate: configured {}, actual {actual}; nothing started",
-                role.role, role.agent_version
-            )
-            .into());
-        }
-    }
     Ok(())
-}
-fn cached_version(
-    cache: &mut std::collections::BTreeMap<PathBuf, String>,
-    binary: &Path,
-    version: &mut impl FnMut(&Path) -> Result<String>,
-) -> Result<String> {
-    if let Some(found) = cache.get(binary) {
-        return Ok(found.clone());
-    }
-    let actual = version(binary)?;
-    cache.insert(binary.to_path_buf(), actual.clone());
-    Ok(actual)
 }
 
 #[cfg(test)]

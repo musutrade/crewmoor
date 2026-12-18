@@ -121,7 +121,7 @@ fn peer(cwd: &std::path::Path, role: &str, handle: &str, agent: AgentKind) -> Pe
             task: "issue-11".into(),
             cwd: cwd.into(),
             agent,
-            agent_version: "synthetic".into(),
+            agent_version: Some("synthetic".into()),
             evidence: Evidence::Synthetic,
             native_session_id: Some(format!("native-{role}")),
         },

@@ -65,7 +65,7 @@ fn context(registry: &Path, cwd: &Path, role: &str, session: Option<&str>) -> Co
             task: "synthetic-wire".into(),
             cwd: cwd.into(),
             agent: AgentKind::OpenCode,
-            agent_version: "opencode v2.2.5".into(),
+            agent_version: Some("opencode v2.2.5".into()),
             evidence: Evidence::Synthetic,
             native_session_id: session.map(str::to_owned),
         },
@@ -84,7 +84,7 @@ fn private_endpoint(
         session_id: session.into(),
         url: server.url.clone(),
         password: "unit-private".into(),
-        version: "2.2.5".into(),
+        version: Some("2.2.5".into()),
         launcher: current.clone(),
         server: process::identity(server.child.id()).unwrap(),
         tui: current,
@@ -534,4 +534,126 @@ fn opencode_binding_survives_native_executable_delete_and_refuses_wrong_image() 
     );
     let _ = tui_child.kill();
     let _ = tui_child.wait();
+}
+
+#[test]
+fn opencode_launch_and_binding_allow_omitted_info_version_and_reject_tampered_endpoint_version() {
+    let root = tempfile::Builder::new()
+        .prefix("cmocv")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let registry = root.path().join("registry");
+    let ctx = feedback::register(
+        &registry,
+        Registration {
+            team: "opencode-unit".into(),
+            role: "probe".into(),
+            task: "synthetic-wire".into(),
+            cwd: root.path().into(),
+            agent: AgentKind::OpenCode,
+            agent_version: None,
+            evidence: Evidence::Synthetic,
+            native_session_id: None,
+        },
+    )
+    .unwrap();
+    let mut cfg = config(root.path(), &ctx);
+    cfg.agent_version = None;
+    let record = Record::prepare(cfg, &root.path().join("launch")).unwrap();
+    prepare::prepare(&record).unwrap();
+    fs::remove_file(prepare::alias(&record)).unwrap();
+    symlink(env!("CARGO_BIN_EXE_crewmoor"), prepare::alias(&record)).unwrap();
+    let directory = registry.join("instances").join(&ctx.instance);
+    let ready = watch(&directory);
+    let mut child = Command::new(prepare::alias(&record))
+        .args(prepare::tui_arguments(&record.config))
+        .env(prepare::LAUNCH_ENV, prepare::launch_file(&record))
+        .env("CM_OPENCODE_TEST_INFO_VERSION", "omit")
+        .current_dir(root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let observed = ready.recv_timeout(Duration::from_secs(10));
+    let loaded = observed
+        .as_ref()
+        .ok()
+        .and_then(|_| crewmoor::opencode::endpoint::load(&registry, &ctx).ok());
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(observed.unwrap().is_ok());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.version, None);
+    let bound = crewmoor::opencode::binding::Bound::from(&loaded);
+    assert_eq!(bound.version, None);
+
+    // Endpoint vs Bound anti-tampering check still rejects mutated version field in endpoint.
+    assert_tampered_endpoint_version_rejected();
+}
+
+fn assert_tampered_endpoint_version_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = root.path().join("registry");
+    let cwd = std::env::current_dir().unwrap();
+    let server = Server::new(root.path());
+    let receiver = context(&registry, &cwd, "receiver", Some("ses_A"));
+    let sender = context(&registry, &cwd, "sender", Some("ses_D"));
+    let mut endpoint = private_endpoint(&registry, &receiver, &server, "ses_A");
+    let mut sender_endpoint = private_endpoint(&registry, &sender, &server, "ses_D");
+    for (ctx, ep) in [(&receiver, &mut endpoint), (&sender, &mut sender_endpoint)] {
+        ep.version = None;
+        ep.tui = ep.server.clone();
+        fs::write(
+            crewmoor::opencode::endpoint::path(&registry, &ctx.instance).unwrap(),
+            serde_json::to_vec(ep).unwrap(),
+        )
+        .unwrap();
+    }
+    let socket = root.path().join("container.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let mut cfg = message::Config {
+        team_config: None,
+        worker_constraint: None,
+        runtime: Runtime::Tui,
+        core_id: None,
+        core_version: None,
+        runtime_binary: "/unused/herdr".into(),
+        socket,
+        feedback_registry: registry.clone(),
+        dispatcher: native_peer(&sender, "pD"),
+        worker: native_peer(&receiver, "pA"),
+    };
+    running_team::configure(&mut cfg, "opencode-unit", "sender", "receiver");
+    let container = Container {
+        calls: RefCell::new(Vec::new()),
+    };
+    let binding = Binding::bind(cfg, &container).unwrap();
+    assert_eq!(binding.worker.opencode.as_ref().unwrap().version, None);
+    let msg = Message {
+        id: "tamper-check-1".into(),
+        from: "sender".into(),
+        to: "receiver".into(),
+        reply_to: None,
+        content: "before tamper".into(),
+    };
+    message::send(&binding, &msg, &container).unwrap();
+    endpoint.version = Some("tampered-version".into());
+    fs::write(
+        crewmoor::opencode::endpoint::path(&registry, &receiver.instance).unwrap(),
+        serde_json::to_vec(&endpoint).unwrap(),
+    )
+    .unwrap();
+    let err = message::send(&binding, &msg, &container)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("bound OpenCode endpoint/session identity changed"),
+        "{err}"
+    );
 }

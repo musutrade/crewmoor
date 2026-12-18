@@ -169,7 +169,7 @@ mod tests {
                 task: "unit".into(),
                 cwd: root.path().into(),
                 agent: crate::config::AgentKind::OpenCode,
-                agent_version: "opencode v2.2.5".into(),
+                agent_version: Some("opencode v2.2.5".into()),
                 evidence: Evidence::Synthetic,
                 native_session_id: Some("ses_A".into()),
             },

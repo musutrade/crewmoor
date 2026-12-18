@@ -55,7 +55,8 @@ pub struct Role {
     pub cwd: PathBuf,
     pub agent: AgentKind,
     pub agent_executable: PathBuf,
-    pub agent_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
     #[serde(default)]
     pub agent_args: Vec<String>,
     pub initial_prompt: Option<String>,
@@ -101,8 +102,6 @@ impl Team {
     fn validate_role_launch(&self, role: &Role) -> Result<()> {
         // A validation-only copy: no instance is invented and no store is created.
         // The future team-start STATE is not a generation input; only absoluteness matters here.
-        model::identifier(&role.agent_version)?;
-        crate::opencode::prepare::check_version(&role.agent, &role.agent_version)?;
         let mut config =
             self.launch_config(role, &self.feedback_registry, None, &Shared::default())?;
         config.resolve_target()?;
@@ -317,14 +316,18 @@ impl Team {
         }
         Ok(shared)
     }
-    pub(super) fn registration(&self, role: &Role) -> Registration {
+    pub(super) fn registration(
+        &self,
+        role: &Role,
+        observed_agent_version: Option<String>,
+    ) -> Registration {
         Registration {
             team: self.team.clone(),
             role: role.role.clone(),
             task: self.task.clone(),
             cwd: role.cwd.clone(),
             agent: role.agent.clone(),
-            agent_version: role.agent_version.clone(),
+            agent_version: observed_agent_version,
             evidence: self.evidence.clone(),
             native_session_id: None,
         }

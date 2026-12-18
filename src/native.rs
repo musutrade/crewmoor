@@ -68,29 +68,39 @@ pub fn endpoint_command(binary: &std::path::Path, socket: &std::path::Path) -> C
     cmd.env("HERDR_SOCKET_PATH", socket);
     cmd
 }
+const AGENT_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub fn version(binary: &std::path::Path) -> Result<String> {
+    version_within(binary, Duration::from_secs(10))
+}
+pub fn version_within(binary: &std::path::Path, limit: Duration) -> Result<String> {
     let mut cmd = Command::new(binary);
     sanitize(&mut cmd);
-    let output = crate::transport::output(cmd.arg("--version"), Duration::from_secs(10))?;
+    let output = crate::transport::output(cmd.arg("--version"), limit)?;
     if !output.status.success() {
         return Err("version query failed".into());
     }
     Ok(String::from_utf8(output.stdout)?.trim().into())
 }
+/// Best-effort pre-launch CLI `--version` observation; never fails or blocks launch.
+pub fn observe_agent_version(binary: &std::path::Path) -> Option<String> {
+    observe_agent_version_within(binary, AGENT_VERSION_TIMEOUT)
+}
+pub fn observe_agent_version_within(binary: &std::path::Path, limit: Duration) -> Option<String> {
+    sanitize_observed_version(version_within(binary, limit))
+}
+pub fn sanitize_observed_version(raw: Result<String>) -> Option<String> {
+    let text = raw.ok()?;
+    crate::feedback::model::identifier(&text).ok()?;
+    Some(text)
+}
 pub fn versions_config(config: &crate::config::Config) -> Result<()> {
     let actual = version(&config.runtime_binary)?;
-    check_runtime_version(config, &actual)?;
-    agent_version(config)
+    check_runtime_version(config, &actual)
 }
 pub fn check_runtime_version(config: &crate::config::Config, actual: &str) -> Result<()> {
     if actual != config.runtime_version {
         return Err(format!("runtime version mismatch: {actual}").into());
-    }
-    Ok(())
-}
-fn agent_version(config: &crate::config::Config) -> Result<()> {
-    if version(&config.agent_executable)? != config.agent_version {
-        return Err("Agent version mismatch".into());
     }
     Ok(())
 }

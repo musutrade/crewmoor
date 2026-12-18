@@ -82,20 +82,27 @@ fn compact_cli(args: &[String]) -> Result<Value> {
 fn start_native(config: &str, state: &str) -> Result<Value> {
     let team = read(Path::new(config))?;
     preflight(&team, &mut crate::native::version)?;
+    let observed = start::observe_agent_versions(&team, &mut crate::native::observe_agent_version);
     let mut clock = Clock {
         now: Instant::now,
         pause: std::thread::sleep,
     };
-    start::start_with_pacing(
+    start::start_with_observed(
         team,
         Path::new(state),
-        AntigravityPacing {
-            start_stagger: start::antigravity_stagger(),
-            prompt_delay: prompt::delay(),
+        start::StartOptions {
+            pacing: AntigravityPacing {
+                start_stagger: start::antigravity_stagger(),
+                prompt_delay: prompt::delay(),
+            },
+            observed: Some(&observed),
         },
         &mut clock,
         &mut crate::app::layout,
-        &mut crate::engine::launch_native,
+        &mut |cfg, root| {
+            let version = start::observed_for(&observed, &cfg.agent_executable);
+            crate::engine::launch_native_observed(cfg, root, version)
+        },
         &mut prompt::deliver_native,
     )
 }

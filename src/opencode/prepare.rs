@@ -77,26 +77,11 @@ fn native_path(root: &Path) -> Result<Option<std::ffi::OsString>> {
         .transpose()?)
 }
 
-pub(crate) fn check_version(agent: &AgentKind, version: &str) -> Result<()> {
-    if *agent != AgentKind::OpenCode {
-        return Ok(());
-    }
-    if !version
-        .trim_start_matches("opencode ")
-        .trim_start_matches('v')
-        .starts_with("2.")
-    {
-        return Err("only OpenCode v2 is supported".into());
-    }
-    Ok(())
-}
-
 pub fn prepare(record: &Record) -> Result<()> {
     if record.config.agent != AgentKind::OpenCode {
         return Ok(());
     }
     let config = &record.config;
-    check_version(&config.agent, &config.agent_version)?;
     let registry = config
         .feedback_registry
         .as_ref()

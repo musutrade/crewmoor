@@ -1538,7 +1538,15 @@ fn team_preflight_and_start_reject_invalid_worker_static_config_before_any_write
         "role worker",
         "invalid feedback identifier",
         |_, team| {
-            team.roles[0].agent_version = "bad\nversion".into();
+            team.roles[0].agent_version = Some("bad\nversion".into());
+        },
+    );
+    assert_static_rejection(
+        "missing-agent-executable",
+        "role worker",
+        "missing or not executable",
+        |setup, team| {
+            team.roles[0].agent_executable = setup.dir.path().join("missing-codex");
         },
     );
     assert_static_rejection(
@@ -1548,16 +1556,6 @@ fn team_preflight_and_start_reject_invalid_worker_static_config_before_any_write
         |_, team| {
             team.roles[0].opencode =
                 Some(serde_json::from_value(json!({"agent": "build"})).unwrap());
-        },
-    );
-    assert_static_rejection(
-        "non-v2-opencode",
-        "role worker",
-        "only OpenCode v2 is supported",
-        |_, team| {
-            team.roles[0].agent = AgentKind::OpenCode;
-            team.roles[0].agent_args.clear();
-            team.roles[0].agent_version = "1.2.3".into();
         },
     );
     assert_static_rejection(
@@ -1599,13 +1597,13 @@ fn team_preflight_and_start_reject_invalid_worker_static_config_before_any_write
     same_version.runtime_version = "fixture 1".into();
     team::preflight(&same_version, &mut |_| Ok("fixture 1".into())).unwrap();
 
-    // Valid OpenCode v2 passes preflight with matching version.
+    // Valid OpenCode passes preflight without static version prefix gate (omitted or legacy string).
     let mut opencode_v2 = setup.team();
     opencode_v2.runtime_version = "opencode v2.2.5".into();
     opencode_v2.roles[0].agent = AgentKind::OpenCode;
     opencode_v2.roles[0].agent_args.clear();
-    opencode_v2.roles[0].agent_version = "opencode v2.2.5".into();
-    opencode_v2.roles[1].agent_version = "opencode v2.2.5".into();
+    opencode_v2.roles[0].agent_version = None;
+    opencode_v2.roles[1].agent_version = Some("1.2.3".into());
     team::preflight(&opencode_v2, &mut |_| Ok("opencode v2.2.5".into())).unwrap();
 
     let mut order = Vec::new();
@@ -2228,7 +2226,7 @@ fn team_compact_tui_rejects_unknown_working_halted_pending_opencode_and_missing_
     let oc_setup = Setup::new();
     let mut oc_team = oc_setup.team();
     oc_team.roles[0].agent = AgentKind::OpenCode;
-    oc_team.roles[0].agent_version = "opencode v2.2.5".into();
+    oc_team.roles[0].agent_version = Some("opencode v2.2.5".into());
     oc_team.roles[0].agent_args.clear();
     fs::create_dir_all(oc_setup.team_dir()).unwrap();
     fs::write(

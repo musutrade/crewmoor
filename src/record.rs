@@ -62,6 +62,9 @@ pub struct Record {
     /// Native Agent executable image when distinct from `agent_image` (OpenCode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_image: Option<crate::process::Executable>,
+    /// Pre-launch read-only CLI `--version` observation (not a running-process self-report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_agent_cli_version: Option<String>,
     pub terminal_process: Option<Identity>,
     pub core_holders: Option<Vec<crate::holders::Holder>>,
     pub ending_process: Option<Identity>,
@@ -108,6 +111,7 @@ impl Record {
             agent_process: None,
             agent_image: None,
             native_image: None,
+            observed_agent_cli_version: None,
             terminal_process: None,
             core_holders: None,
             ending_process: None,

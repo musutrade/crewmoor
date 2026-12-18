@@ -122,7 +122,7 @@ fn start(setup: &Setup, tui: &Tui<'_>) -> Result<Value> {
         .find(|role| role.role == "worker")
         .unwrap();
     worker.agent = AgentKind::OpenCode;
-    worker.agent_version = "opencode v2.2.5".into();
+    worker.agent_version = Some("opencode v2.2.5".into());
     worker.agent_executable = env!("CARGO_BIN_EXE_opencode-fixture").into();
     worker.agent_args.clear();
     worker.initial_prompt = Some(PROMPT.into());

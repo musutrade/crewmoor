@@ -95,7 +95,7 @@ fn register(path: &std::path::Path, role: &str, kind: AgentKind, session: Option
             task: "issue-9".into(),
             cwd: path.into(),
             agent: kind,
-            agent_version: "synthetic 1".into(),
+            agent_version: Some("synthetic 1".into()),
             evidence: Evidence::Synthetic,
             native_session_id: session.map(Into::into),
         },

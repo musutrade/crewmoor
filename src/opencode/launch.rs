@@ -219,12 +219,8 @@ fn check_server(
     info: &Value,
     image: &process::Executable,
 ) -> Result<()> {
-    let expected = config
-        .agent_version
-        .trim_start_matches("opencode ")
-        .trim_start_matches('v');
-    if info["version"] != expected || info["pid"].as_u64() != Some(u64::from(server.id())) {
-        return Err("private native server returned a different version/PID".into());
+    if info["pid"].as_u64() != Some(u64::from(server.id())) {
+        return Err("private native server returned a different PID".into());
     }
     process::agent_identity(server.id(), process::Expected::Image(image), &config.cwd)?;
     Ok(())
@@ -253,7 +249,7 @@ fn endpoint(
         session_id: connected.session.clone(),
         url: connected.url.clone(),
         password: connected.password.clone(),
-        version: crate::native::text(&connected.info, "/version")?,
+        version: super::endpoint::reported_version(&connected.info),
         launcher: process::identity(std::process::id())?,
         server: process::identity(server.id())?,
         tui: process::identity(tui.id())?,
