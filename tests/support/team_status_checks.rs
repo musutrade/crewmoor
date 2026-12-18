@@ -387,20 +387,30 @@ pub fn core_four_agents_antigravity_tickets_and_opencode_events() {
 }
 
 fn launch_core_role(
-    mut cfg: crewmoor::config::Config,
+    cfg: crewmoor::config::Config,
     root: &Path,
     host: &CoreHost<'_>,
 ) -> crewmoor::Result<Record> {
+    let mut record = prepare_core_record(cfg, root)?;
+    replace_opencode_alias(&record)?;
+    engine::start_prepared(&mut record, host)?;
+    Ok(record)
+}
+
+fn prepare_core_record(mut cfg: crewmoor::config::Config, root: &Path) -> crewmoor::Result<Record> {
     cfg.resolve_target()?;
-    let mut record = Record::prepare(cfg, root)?;
+    let record = Record::prepare(cfg, root)?;
     crewmoor::opencode::prepare::prepare(&record)?;
+    Ok(record)
+}
+
+fn replace_opencode_alias(record: &Record) -> crewmoor::Result<()> {
     if record.config.agent == AgentKind::OpenCode {
-        let alias = crewmoor::opencode::prepare::alias(&record);
+        let alias = crewmoor::opencode::prepare::alias(record);
         fs::remove_file(&alias)?;
         std::os::unix::fs::symlink(FIXTURE, alias)?;
     }
-    engine::start_prepared(&mut record, host)?;
-    Ok(record)
+    Ok(())
 }
 
 fn make_core_fakes(count: usize) -> Vec<common::Fake> {
@@ -548,6 +558,8 @@ fn assert_four_agent_status(team_dir: &Path, registry: &Path) {
 }
 
 fn assert_malformed_pending_ticket_marks_incomplete(team_dir: &Path, registry: &Path) {
+    // Isolate from valid tok1.pending so outcome does not depend on read_dir enumeration order.
+    let _ = fs::remove_file(registry.join("agy-tickets/tok1.pending"));
     fs::write(registry.join("agy-tickets/bad.pending"), b"not-json").unwrap();
     let out = run_status_cli(&[team_dir.to_str().unwrap()], None);
     assert!(!out.status.success());
@@ -562,6 +574,28 @@ fn assert_malformed_pending_ticket_marks_incomplete(team_dir: &Path, registry: &
         doc["roles"][3]["feedback"]["latest_native_event"]["event"],
         "session.idle"
     );
+
+    // Unpaired FIFO `.pending` must fail without blocking and still deliver other roles' facts.
+    fs::remove_file(registry.join("agy-tickets/bad.pending")).unwrap();
+    let fifo = registry.join("agy-tickets/fifo.pending");
+    make_fifo(&fifo);
+    let out_fifo = run_status_cli(&[team_dir.to_str().unwrap()], None);
+    assert!(!out_fifo.status.success());
+    let doc_fifo: Value = serde_json::from_slice(&out_fifo.stdout).unwrap();
+    assert_eq!(doc_fifo["incomplete"], true);
+    assert_eq!(
+        doc_fifo["roles"][0]["antigravity_pending_tickets"]["status"],
+        "error"
+    );
+    assert_eq!(
+        doc_fifo["roles"][3]["feedback"]["latest_native_event"]["event"],
+        "session.idle"
+    );
+}
+
+fn make_fifo(path: &Path) {
+    let status = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success(), "mkfifo failed for {}", path.display());
 }
 
 pub fn binding_states_partial_conflict_unreadable() {
@@ -816,7 +850,7 @@ if mode == "unbound":
     sys.stderr.write("session is unbound\n")
     sys.exit(1)
 if mode == "fail":
-    sys.stderr.write("store unreadable\n")
+    sys.stderr.write("SECRET_CHECKER_ERR\n")
     sys.exit(1)
 req = json.loads(sys.stdin.read())
 print(json.dumps({{"scope": req["scope"], "session": req["session"], "revision": state["revision"], "ended": state["ended"], "rules": None}}))
@@ -910,9 +944,18 @@ fn assert_trusted_store_states(
     );
 
     fs::write(state_file, r#"{"mode":"ok","revision":3,"ended":false}"#).unwrap();
-    let snap_bound = team::status_with_trusted_checker(&setup.team_dir(), Some(checker)).unwrap();
-    assert_eq!(snap_bound.roles[1].session_store.status, "bound");
-    assert_eq!(snap_bound.roles[1].session_store.revision, Some(3));
+    // Trusted query via verified open fd + OS pipes must succeed even with unusable TMPDIR.
+    let mut cmd_no_tmp = Command::new(CREWMOOR);
+    cmd_no_tmp
+        .args(["team", "status", dir_str, "--json"])
+        .env("TOOL_RULE_HOOK_EXECUTABLE", checker)
+        .env("TMPDIR", "/nonexistent-crewmoor-tmpdir-must-not-be-used");
+    let out_bound = cmd_no_tmp.output().unwrap();
+    let bound_err = String::from_utf8_lossy(&out_bound.stderr);
+    assert!(out_bound.status.success(), "{bound_err}");
+    let doc_bound: Value = serde_json::from_slice(&out_bound.stdout).unwrap();
+    assert_eq!(doc_bound["roles"][1]["session_store"]["status"], "bound");
+    assert_eq!(doc_bound["roles"][1]["session_store"]["revision"], 3);
 
     fs::write(state_file, r#"{"mode":"ok","revision":4,"ended":true}"#).unwrap();
     let snap_ended = team::status_with_trusted_checker(&setup.team_dir(), Some(checker)).unwrap();
@@ -922,6 +965,10 @@ fn assert_trusted_store_states(
     fs::write(state_file, r#"{"mode":"fail"}"#).unwrap();
     let out_fail = run_status_cli(&[dir_str], Some(checker));
     assert!(!out_fail.status.success());
+    let fail_stdout = String::from_utf8_lossy(&out_fail.stdout);
+    let fail_stderr = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(!fail_stdout.contains("SECRET_CHECKER_ERR"), "{fail_stdout}");
+    assert!(!fail_stderr.contains("SECRET_CHECKER_ERR"), "{fail_stderr}");
     let doc_fail: Value = serde_json::from_slice(&out_fail.stdout).unwrap();
     assert_eq!(doc_fail["incomplete"], true);
     assert_eq!(
@@ -974,4 +1021,189 @@ fn assert_opencode_trusted_store_and_config_mismatch(
     let snap_bad = team::status_with_trusted_checker(&setup.team_dir(), Some(checker)).unwrap();
     assert!(snap_bad.incomplete);
     assert_eq!(snap_bad.roles[1].session_store.status, "config_mismatch");
+}
+
+pub fn failure_paths_sanitize_record_and_journal_secrets() {
+    let setup = TuiTeam::new();
+    setup.start();
+    setup.ingest_hook("lead", &AgentKind::Claude, "lead-ses-1", "SessionStart");
+    setup.ingest_hook("worker", &AgentKind::Codex, "worker-ses-1", "SessionStart");
+
+    // (a) Malformed launch/record.json with wrong-type agent_args string must not echo secret.
+    let record_path = team::launch_root(&setup.team_dir(), "worker").join("record.json");
+    let orig_record = fs::read(&record_path).unwrap();
+    let mut bad_record: Value = serde_json::from_slice(&orig_record).unwrap();
+    bad_record["config"]["agent_args"] = json!("SECRET_ARG_MARKER");
+    fs::write(
+        &record_path,
+        serde_json::to_vec_pretty(&bad_record).unwrap(),
+    )
+    .unwrap();
+
+    let team_dir = setup.team_dir();
+    let dir_str = team_dir.to_str().unwrap();
+    let out_rec = run_status_cli(&[dir_str], None);
+    assert!(!out_rec.status.success());
+    assert_output_excludes(&out_rec, "SECRET_ARG_MARKER");
+    let doc_rec: Value = serde_json::from_slice(&out_rec.stdout).unwrap();
+    assert_eq!(doc_rec["incomplete"], true);
+    assert_eq!(doc_rec["roles"][0]["launch"]["phase"], "observed");
+    assert_eq!(doc_rec["roles"][1]["errors"][0]["stage"], "launch");
+    fs::write(&record_path, &orig_record).unwrap();
+
+    // (b) Corrupt events.jsonl line with wrong-type received_ms must not echo secret in stdout/stderr.
+    let worker_inst = setup.instance("worker");
+    let journal = setup
+        .registry()
+        .join(format!("instances/{worker_inst}/events.jsonl"));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(
+            b"{\"received_ms\":\"SECRET_JOURNAL_TOKEN\",\"source\":\"native-hook\",\"event\":\"Stop\",\"native_session_id\":\"worker-ses-1\",\"native\":{}}\n",
+        )
+        .unwrap();
+
+    let out_j = run_status_cli(&[dir_str], None);
+    assert!(!out_j.status.success());
+    assert_output_excludes(&out_j, "SECRET_JOURNAL_TOKEN");
+    let doc_j: Value = serde_json::from_slice(&out_j.stdout).unwrap();
+    assert_eq!(doc_j["incomplete"], true);
+    assert_eq!(doc_j["roles"][1]["feedback"]["journal"]["corrupt_line"], 2);
+}
+
+fn assert_output_excludes(out: &std::process::Output, marker: &str) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout.contains(marker), "stdout leaked {marker}: {stdout}");
+    assert!(!stderr.contains(marker), "stderr leaked {marker}: {stderr}");
+}
+
+pub fn opencode_binding_local_identity_verified() {
+    let setup = TuiTeam::new();
+    setup.start();
+    setup.ingest_hook("lead", &AgentKind::Claude, "lead-ses-1", "SessionStart");
+    setup.ingest_hook("worker", &AgentKind::Codex, "worker-ses-1", "SessionStart");
+    setup.write_native_state("lead-ses-1", "worker-ses-1");
+    team::bind(&setup.team_dir(), "worker", &Native).unwrap();
+
+    let (binding_path, valid_binding) = convert_worker_to_bound_opencode(&setup);
+    let snap_ok = team::status_with_trusted_checker(&setup.team_dir(), None).unwrap();
+    assert!(!snap_ok.incomplete);
+    assert_eq!(snap_ok.roles[1].binding.status, "consistent");
+
+    // Tamper opencode.instance -> conflict.
+    let mut bad_inst: Binding = serde_json::from_slice(&valid_binding).unwrap();
+    bad_inst.worker.opencode.as_mut().unwrap().instance = "00000000000000000000000000000000".into();
+    fs::write(&binding_path, serde_json::to_vec(&bad_inst).unwrap()).unwrap();
+    let snap_inst = team::status_with_trusted_checker(&setup.team_dir(), None).unwrap();
+    assert_eq!(snap_inst.roles[1].binding.status, "conflict");
+
+    // Tamper opencode.session_id -> conflict.
+    let mut bad_ses: Binding = serde_json::from_slice(&valid_binding).unwrap();
+    bad_ses.worker.opencode.as_mut().unwrap().session_id = "oc-foreign-ses".into();
+    fs::write(&binding_path, serde_json::to_vec(&bad_ses).unwrap()).unwrap();
+    let snap_ses = team::status_with_trusted_checker(&setup.team_dir(), None).unwrap();
+    assert_eq!(snap_ses.roles[1].binding.status, "conflict");
+
+    // Missing opencode block on OpenCode worker -> conflict.
+    let mut missing_oc: Binding = serde_json::from_slice(&valid_binding).unwrap();
+    missing_oc.worker.opencode = None;
+    fs::write(&binding_path, serde_json::to_vec(&missing_oc).unwrap()).unwrap();
+    let snap_missing = team::status_with_trusted_checker(&setup.team_dir(), None).unwrap();
+    assert_eq!(snap_missing.roles[1].binding.status, "conflict");
+}
+
+fn convert_worker_to_bound_opencode(setup: &TuiTeam) -> (PathBuf, Vec<u8>) {
+    let team_path = setup.team_dir().join("team.json");
+    let mut team_doc: team::Team = serde_json::from_slice(&fs::read(&team_path).unwrap()).unwrap();
+    team_doc.roles[0].agent = AgentKind::OpenCode;
+    fs::write(&team_path, serde_json::to_vec_pretty(&team_doc).unwrap()).unwrap();
+
+    let launch = team::launch_root(&setup.team_dir(), "worker");
+    let mut record = Record::load(&launch).unwrap();
+    record.config.agent = AgentKind::OpenCode;
+    record.save().unwrap();
+
+    let ctx_path = setup.team_dir().join("roles/worker/context.json");
+    let mut ctx: feedback::Context = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+    ctx.registration.agent = AgentKind::OpenCode;
+    fs::write(&ctx_path, serde_json::to_vec(&ctx).unwrap()).unwrap();
+    let reg_ctx = setup
+        .registry()
+        .join(format!("instances/{}/context.json", ctx.instance));
+    fs::write(&reg_ctx, serde_json::to_vec(&ctx).unwrap()).unwrap();
+
+    let binding_path = setup.team_dir().join("roles/worker/binding.json");
+    let mut binding: Binding = serde_json::from_slice(&fs::read(&binding_path).unwrap()).unwrap();
+    binding.worker.context = ctx.clone();
+    let id = dummy_identity();
+    binding.worker.opencode = Some(crewmoor::opencode::binding::Bound {
+        instance: ctx.instance,
+        session_id: "worker-ses-1".into(),
+        url: "http://127.0.0.1:1".into(),
+        version: None,
+        launcher: id.clone(),
+        server: id.clone(),
+        tui: id,
+    });
+    let bytes = serde_json::to_vec(&binding).unwrap();
+    fs::write(&binding_path, &bytes).unwrap();
+    (binding_path, bytes)
+}
+
+fn dummy_identity() -> process::Identity {
+    process::Identity {
+        pid: 1,
+        start_ticks: "1".into(),
+        executable: PathBuf::from(FIXTURE),
+        exe_dev: None,
+        exe_ino: None,
+    }
+}
+
+pub fn unpaired_fifos_do_not_block_team_status() {
+    let setup = TuiTeam::new();
+    setup.start();
+    setup.ingest_hook("lead", &AgentKind::Claude, "lead-ses-1", "SessionStart");
+    setup.ingest_hook("worker", &AgentKind::Codex, "worker-ses-1", "SessionStart");
+
+    let team_dir = setup.team_dir();
+    let dir_str = team_dir.to_str().unwrap();
+    let worker_inst = setup.instance("worker");
+
+    // 1. Unpaired FIFO at registry instances/<id>/context.json must not block.
+    let reg_ctx = setup
+        .registry()
+        .join(format!("instances/{worker_inst}/context.json"));
+    let orig_reg_ctx = fs::read(&reg_ctx).unwrap();
+    fs::remove_file(&reg_ctx).unwrap();
+    make_fifo(&reg_ctx);
+
+    let out_ctx = run_status_cli(&[dir_str], None);
+    assert!(!out_ctx.status.success());
+    let doc_ctx: Value = serde_json::from_slice(&out_ctx.stdout).unwrap();
+    assert_eq!(doc_ctx["incomplete"], true);
+    assert_eq!(doc_ctx["roles"][0]["launch"]["phase"], "observed");
+    assert_eq!(doc_ctx["roles"][1]["errors"][0]["stage"], "context");
+
+    fs::remove_file(&reg_ctx).unwrap();
+    fs::write(&reg_ctx, &orig_reg_ctx).unwrap();
+
+    // 2. Unpaired FIFO at active launch ownership binding file must not block.
+    let owner_binding = team_dir.join("status-tui.worker.json");
+    let orig_owner = fs::read(&owner_binding).unwrap();
+    fs::remove_file(&owner_binding).unwrap();
+    make_fifo(&owner_binding);
+
+    let out_own = run_status_cli(&[dir_str], None);
+    assert!(!out_own.status.success());
+    let doc_own: Value = serde_json::from_slice(&out_own.stdout).unwrap();
+    assert_eq!(doc_own["incomplete"], true);
+    assert_eq!(doc_own["roles"][0]["launch"]["phase"], "observed");
+    assert_eq!(doc_own["roles"][1]["errors"][0]["stage"], "launch");
+
+    fs::remove_file(&owner_binding).unwrap();
+    fs::write(&owner_binding, &orig_owner).unwrap();
 }

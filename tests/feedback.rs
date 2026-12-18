@@ -1958,11 +1958,23 @@ fn assert_summary_corrupt_line_unknown_vs_preserved_halt(registry: &std::path::P
         .append(true)
         .open(root.join("events.jsonl"))
         .unwrap()
-        .write_all(b"{\"broken\":true}\n")
+        .write_all(
+            b"{\"received_ms\":\"SECRET_JOURNAL_TOKEN\",\"source\":\"native-hook\",\"event\":\"Stop\",\"native_session_id\":\"claude-native-1\",\"native\":{}}\n",
+        )
         .unwrap();
 
     let out_unknown = run_feedback_show_cli(registry, &ctx.instance, &["--summary"]);
     assert!(!out_unknown.status.success());
+    let stdout_text = String::from_utf8_lossy(&out_unknown.stdout);
+    let stderr_text = String::from_utf8_lossy(&out_unknown.stderr);
+    assert!(
+        !stdout_text.contains("SECRET_JOURNAL_TOKEN"),
+        "{stdout_text}"
+    );
+    assert!(
+        !stderr_text.contains("SECRET_JOURNAL_TOKEN"),
+        "{stderr_text}"
+    );
     let doc_unknown: Value = serde_json::from_slice(&out_unknown.stdout).unwrap();
     assert_eq!(doc_unknown["incomplete"], true);
     assert_eq!(doc_unknown["journal"]["corrupt_line"], 2);

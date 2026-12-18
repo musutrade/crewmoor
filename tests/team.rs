@@ -2929,3 +2929,18 @@ fn team_status_partial_launch_ownership_refusal_cross_team_and_corrupt_journal()
 fn team_status_checker_trust_boundary_and_session_store_states() {
     team_status_checks::checker_trust_boundary_and_session_store_states();
 }
+
+#[test]
+fn team_status_failure_paths_sanitize_record_and_journal_secrets() {
+    team_status_checks::failure_paths_sanitize_record_and_journal_secrets();
+}
+
+#[test]
+fn team_status_opencode_binding_local_identity_verified() {
+    team_status_checks::opencode_binding_local_identity_verified();
+}
+
+#[test]
+fn team_status_unpaired_fifos_do_not_block_team_status() {
+    team_status_checks::unpaired_fifos_do_not_block_team_status();
+}

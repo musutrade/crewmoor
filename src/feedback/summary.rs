@@ -100,9 +100,21 @@ struct ScanState {
 /// Produce a strictly read-only, lock-free streaming summary for one feedback instance.
 pub fn show_summary(registry: &Path, instance: &str) -> Result<FeedbackSummary> {
     let root = model::instance_dir(registry, instance)?;
-    require_regular_file(&root.join("context.json"), "feedback context")?;
-    let context = model::load(registry, instance)?;
+    let context = load_sanitized_context(&root, instance)?;
     Ok(summarize_context(registry, &root, &context))
+}
+
+pub(crate) fn load_sanitized_context(root: &Path, instance: &str) -> Result<Context> {
+    let path = root.join("context.json");
+    require_regular_file(&path, "feedback context")?;
+    let bytes =
+        fs::read(&path).map_err(|error| format_io_error("feedback context", &path, &error))?;
+    let context: Context = serde_json::from_slice(&bytes)
+        .map_err(|error| format_json_error("feedback context", &path, &error))?;
+    if context.instance != instance {
+        return Err("feedback context changed".into());
+    }
+    Ok(context)
 }
 
 pub(crate) fn summarize_context(
@@ -117,8 +129,32 @@ pub(crate) fn summarize_context(
     build_summary(context, native_session, flag, scan, errors)
 }
 
+pub(crate) fn serde_error_kind(category: serde_json::error::Category) -> &'static str {
+    match category {
+        serde_json::error::Category::Io => "JSON I/O error",
+        serde_json::error::Category::Syntax => "invalid JSON syntax",
+        serde_json::error::Category::Data => "invalid JSON schema or type",
+        serde_json::error::Category::Eof => "unexpected EOF in JSON",
+    }
+}
+
+pub(crate) fn format_json_error(label: &str, path: &Path, error: &serde_json::Error) -> String {
+    let kind = serde_error_kind(error.classify());
+    let line = error.line();
+    let column = error.column();
+    format!(
+        "{label} {} invalid JSON ({kind} at line {line} column {column})",
+        path.display()
+    )
+}
+
+pub(crate) fn format_io_error(label: &str, path: &Path, error: &std::io::Error) -> String {
+    let kind = error.kind();
+    format!("{label} {} unreadable ({kind:?})", path.display())
+}
+
 fn require_regular_file(path: &Path, label: &str) -> Result<()> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::metadata(path).map_err(|error| format_io_error(label, path, &error))?;
     require_file_meta(&meta, path, label)
 }
 
@@ -133,7 +169,7 @@ fn ensure_regular_if_present(path: &Path, label: &str) -> Result<bool> {
     match fs::metadata(path) {
         Ok(meta) => require_file_meta(&meta, path, label).map(|()| true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(format_io_error(label, path, &error).into()),
     }
 }
 
@@ -145,13 +181,16 @@ fn read_session(
 ) -> Option<String> {
     let session_path = root.join("native-session.json");
     if let Err(error) = ensure_regular_if_present(&session_path, "native-session") {
-        errors.push(format!("native-session: {error}"));
+        errors.push(error.to_string());
         return None;
     }
     match journal::registered_session(registry, context) {
         Ok(session) => session,
-        Err(error) => {
-            errors.push(format!("native-session: {error}"));
+        Err(_) => {
+            errors.push(format!(
+                "native-session {} unreadable or invalid JSON",
+                session_path.display()
+            ));
             None
         }
     }
@@ -163,7 +202,7 @@ fn read_rejected_flag(root: &Path, errors: &mut Vec<String>) -> Option<bool> {
         Ok(_) => Some(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Some(false),
         Err(error) => {
-            errors.push(format!("session-rejected.flag unreadable: {error}"));
+            errors.push(format_io_error("session-rejected.flag", &path, &error));
             None
         }
     }
@@ -195,17 +234,21 @@ fn stream_journal(path: &Path, session: Option<&str>, errors: &mut Vec<String>) 
         state.visit_line(path, line_no, raw, session);
         Ok(())
     });
-    finish_scan(&mut state, scanned, errors);
+    finish_scan(path, &mut state, scanned, errors);
     state
 }
 
-fn finish_scan(state: &mut ScanState, scanned: Result<bool>, errors: &mut Vec<String>) {
+fn finish_scan(
+    path: &Path,
+    state: &mut ScanState,
+    scanned: Result<bool>,
+    errors: &mut Vec<String>,
+) {
     match scanned {
         Ok(has_tail) => state.unterminated_trailing_line = has_tail,
-        Err(error) => {
-            let message = error.to_string();
+        Err(_) => {
             if state.error.is_none() {
-                state.error = Some(message);
+                state.error = Some(format!("feedback journal {} unreadable", path.display()));
             }
         }
     }
@@ -214,12 +257,33 @@ fn finish_scan(state: &mut ScanState, scanned: Result<bool>, errors: &mut Vec<St
     }
 }
 
+fn parse_summary_event(
+    path: &Path,
+    line_no: usize,
+    raw: &[u8],
+) -> std::result::Result<journal::Event, String> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| journal::corrupt_line_error(path, line_no, "invalid UTF-8"))?;
+    let event: journal::Event = serde_json::from_str(text)
+        .map_err(|error| sanitized_journal_parse_error(path, line_no, &error))?;
+    journal::validate_event_shape(&event)
+        .map_err(|detail| journal::corrupt_line_error(path, line_no, detail))?;
+    Ok(event)
+}
+
+fn sanitized_journal_parse_error(path: &Path, line_no: usize, error: &serde_json::Error) -> String {
+    let kind = serde_error_kind(error.classify());
+    let column = error.column();
+    let detail = format!("{kind} at column {column}");
+    journal::corrupt_line_error(path, line_no, &detail)
+}
+
 impl ScanState {
     fn visit_line(&mut self, path: &Path, line_no: usize, raw: &[u8], session: Option<&str>) {
         self.completed_lines += 1;
-        match journal::parse_validated_event(path, line_no, raw) {
+        match parse_summary_event(path, line_no, raw) {
             Ok(event) => self.observe_event(&event, session),
-            Err(error) => self.record_corrupt(line_no, error.to_string()),
+            Err(detail) => self.record_corrupt(line_no, detail),
         }
     }
 

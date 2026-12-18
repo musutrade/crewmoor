@@ -1,12 +1,15 @@
 //! Zero-write, lock-free read-only team status snapshot (`crewmoor team status`).
 use super::{
-    Role, Team, launch_root, load, role_dir,
+    Role, Team, launch_root, role_dir,
     status_checks::{PeerSnapshot, inspect_binding, inspect_session_store},
 };
 use crate::{
     Result,
     config::{AgentKind, Runtime},
-    feedback::{self, Context, FeedbackSummary},
+    feedback::{
+        self, Context, FeedbackSummary,
+        summary::{format_io_error, format_json_error, load_sanitized_context, summarize_context},
+    },
     record::{Phase, Record},
 };
 use serde::Serialize;
@@ -342,9 +345,18 @@ pub fn status_with_trusted_checker(
 
 fn load_owned_team(dir: &Path) -> Result<(PathBuf, Team)> {
     let canonical = canonical_team_dir(dir)?;
-    let team = load(&canonical)?;
+    let team = load_sanitized_team(&canonical)?;
     verify_team_dir_ownership(&canonical, &team)?;
     Ok((canonical, team))
+}
+
+fn load_sanitized_team(dir: &Path) -> Result<Team> {
+    let path = dir.join("team.json");
+    let bytes = fs::read(&path).map_err(|error| format_io_error("team.json", &path, &error))?;
+    let team: Team = serde_json::from_slice(&bytes)
+        .map_err(|error| format_json_error("team.json", &path, &error))?;
+    team.validate_schema()?;
+    Ok(team)
 }
 
 fn canonical_team_dir(dir: &Path) -> Result<PathBuf> {
@@ -470,9 +482,9 @@ fn load_role_context(
     errors: &mut Vec<RoleFailure>,
 ) -> (Option<Context>, bool) {
     let path = role_dir(dir, &role.role).join("context.json");
-    match read_optional_regular(&path) {
+    match read_optional_regular(&path, "role context") {
         Ok(None) => (None, false),
-        Ok(Some(bytes)) => validate_role_context(team, role, &bytes, errors),
+        Ok(Some(bytes)) => validate_role_context(team, role, &path, &bytes, errors),
         Err(error) => {
             errors.push(RoleFailure {
                 stage: "context",
@@ -486,10 +498,11 @@ fn load_role_context(
 fn validate_role_context(
     team: &Team,
     role: &Role,
+    path: &Path,
     bytes: &[u8],
     errors: &mut Vec<RoleFailure>,
 ) -> (Option<Context>, bool) {
-    match parse_and_verify_context(team, role, bytes) {
+    match parse_and_verify_context(team, role, path, bytes) {
         Ok(context) => (Some(context), false),
         Err(error) => {
             errors.push(RoleFailure {
@@ -501,14 +514,26 @@ fn validate_role_context(
     }
 }
 
-fn parse_and_verify_context(team: &Team, role: &Role, bytes: &[u8]) -> Result<Context> {
-    let context: Context = serde_json::from_slice(bytes)?;
+fn parse_and_verify_context(
+    team: &Team,
+    role: &Role,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Context> {
+    let context: Context = serde_json::from_slice(bytes)
+        .map_err(|error| format_json_error("role context", path, &error))?;
     verify_context_team(team, role, &context)?;
-    let registered = feedback::model::load(&team.feedback_registry, &context.instance)?;
-    if registered != context {
+    verify_registered_context(team, &context)?;
+    Ok(context)
+}
+
+fn verify_registered_context(team: &Team, context: &Context) -> Result<()> {
+    let root = feedback::model::instance_dir(&team.feedback_registry, &context.instance)?;
+    let registered = load_sanitized_context(&root, &context.instance)?;
+    if registered != *context {
         return Err("role context disagrees with feedback registry registration".into());
     }
-    Ok(context)
+    Ok(())
 }
 
 fn verify_context_team(team: &Team, role: &Role, context: &Context) -> Result<()> {
@@ -534,7 +559,7 @@ fn load_role_launch(
 ) -> (LaunchSummary, Option<Record>) {
     let root = launch_root(dir, &role.role);
     let record_path = root.join("record.json");
-    match exists_as_regular_file(&record_path) {
+    match exists_as_regular_file(&record_path, "launch record") {
         Ok(false) => (LaunchSummary::not_launched(), None),
         Ok(true) => read_verified_record(team, &root, role, context, context_failed, errors),
         Err(error) => {
@@ -574,16 +599,30 @@ fn load_and_verify_record(
     context: Option<&Context>,
     context_failed: bool,
 ) -> Result<Record> {
-    let record = Record::load(root)?;
+    let record = load_sanitized_record(root)?;
     verify_record_team(team, role, &record)?;
     verify_record_instance(&record, context, context_failed)?;
     verify_active_binding(&record)?;
     Ok(record)
 }
 
+fn load_sanitized_record(root: &Path) -> Result<Record> {
+    let path = root.join("record.json");
+    let bytes = fs::read(&path).map_err(|error| format_io_error("launch record", &path, &error))?;
+    let record: Record = serde_json::from_slice(&bytes)
+        .map_err(|error| format_json_error("launch record", &path, &error))?;
+    let canonical = root
+        .canonicalize()
+        .map_err(|error| format_io_error("launch root", root, &error))?;
+    if record.root != canonical {
+        return Err("state root mismatch".into());
+    }
+    Ok(record)
+}
+
 fn verify_active_binding(record: &Record) -> Result<()> {
     if !record.phase.is_stopped() {
-        record.binding()?;
+        record.verify_binding_readonly()?;
     }
     Ok(())
 }
@@ -640,24 +679,24 @@ fn load_role_feedback(
     errors: &mut Vec<RoleFailure>,
 ) -> Option<FeedbackSummary> {
     let context = context?;
-    match feedback::show_summary(&team.feedback_registry, &context.instance) {
-        Ok(summary) => {
-            if summary.incomplete {
-                errors.push(RoleFailure {
-                    stage: "feedback",
-                    error: summary.errors.join("; "),
-                });
-            }
-            Some(summary)
-        }
-        Err(error) => {
+    let root = match feedback::model::instance_dir(&team.feedback_registry, &context.instance) {
+        Ok(root) => root,
+        Err(_) => {
             errors.push(RoleFailure {
                 stage: "feedback",
-                error: error.to_string(),
+                error: "invalid feedback instance identifier".into(),
             });
-            None
+            return None;
         }
+    };
+    let summary = summarize_context(&team.feedback_registry, &root, context);
+    if summary.incomplete {
+        errors.push(RoleFailure {
+            stage: "feedback",
+            error: summary.errors.join("; "),
+        });
     }
+    Some(summary)
 }
 
 fn inspect_antigravity_tickets(
@@ -686,8 +725,8 @@ fn check_antigravity_tickets(
 ) -> PendingTicketsSummary {
     match crate::message::antigravity::has_pending_tickets(registry, instance) {
         Ok(has_pending) => PendingTicketsSummary::known(has_pending),
-        Err(error) => {
-            let detail = error.to_string();
+        Err(_) => {
+            let detail = "antigravity pending ticket unreadable or invalid".to_owned();
             errors.push(RoleFailure {
                 stage: "antigravity_tickets",
                 error: detail.clone(),
@@ -697,24 +736,25 @@ fn check_antigravity_tickets(
     }
 }
 
-fn read_optional_regular(path: &Path) -> Result<Option<Vec<u8>>> {
-    if !exists_as_regular_file(path)? {
+fn read_optional_regular(path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
+    if !exists_as_regular_file(path, label)? {
         return Ok(None);
     }
-    Ok(Some(fs::read(path)?))
+    let bytes = fs::read(path).map_err(|error| format_io_error(label, path, &error))?;
+    Ok(Some(bytes))
 }
 
-fn exists_as_regular_file(path: &Path) -> Result<bool> {
+fn exists_as_regular_file(path: &Path, label: &str) -> Result<bool> {
     match fs::metadata(path) {
-        Ok(meta) => require_file_meta(&meta, path).map(|()| true),
+        Ok(meta) => require_file_meta(&meta, path, label).map(|()| true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(format_io_error(label, path, &error).into()),
     }
 }
 
-fn require_file_meta(meta: &fs::Metadata, path: &Path) -> Result<()> {
+fn require_file_meta(meta: &fs::Metadata, path: &Path, label: &str) -> Result<()> {
     if !meta.is_file() {
-        return Err(format!("not a regular file: {}", path.display()).into());
+        return Err(format!("{label} is not a regular file: {}", path.display()).into());
     }
     Ok(())
 }

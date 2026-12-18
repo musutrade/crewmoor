@@ -260,11 +260,33 @@ fn is_instance_pending(path: &Path, instance: &str) -> Result<bool> {
     {
         return Ok(false);
     }
+    if !pending_is_regular(path)? {
+        return Ok(false);
+    }
+    open_pending_match(path, instance)
+}
+
+fn open_pending_match(path: &Path, instance: &str) -> Result<bool> {
     match fs::File::open(path) {
         Ok(file) => parse_pending_match(file, instance),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+fn pending_is_regular(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => require_pending_regular(&meta),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn require_pending_regular(meta: &fs::Metadata) -> Result<bool> {
+    if !meta.is_file() {
+        return Err("Antigravity pending ticket is not a regular file".into());
+    }
+    Ok(true)
 }
 
 fn parse_pending_match(file: fs::File, instance: &str) -> Result<bool> {

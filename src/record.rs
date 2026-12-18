@@ -228,11 +228,39 @@ impl Record {
         }
         Ok(())
     }
+    /// Non-blocking, sanitized read-only check of the launch ownership binding file.
+    pub(crate) fn verify_binding_readonly(&self) -> std::result::Result<(), &'static str> {
+        let path = self.binding_path();
+        check_binding_regular(&path)?;
+        let actual = fs::read(&path).map_err(|_| "launch ownership binding unreadable")?;
+        let expected = self
+            .binding_bytes()
+            .map_err(|_| "launch ownership binding encoding failed")?;
+        if actual != expected {
+            return Err("team is bound to another container");
+        }
+        Ok(())
+    }
     pub fn release(&self) -> Result<()> {
         self.binding()?;
         fs::remove_file(self.binding_path())?;
         Ok(())
     }
+}
+fn check_binding_regular(path: &Path) -> std::result::Result<(), &'static str> {
+    match fs::metadata(path) {
+        Ok(meta) => require_binding_file(&meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err("launch ownership binding missing")
+        }
+        Err(_) => Err("launch ownership binding unreadable"),
+    }
+}
+fn require_binding_file(meta: &fs::Metadata) -> std::result::Result<(), &'static str> {
+    if !meta.is_file() {
+        return Err("launch ownership binding is not a regular file");
+    }
+    Ok(())
 }
 /// Private sockets live under the state root; an external host's or App core's socket does not.
 fn root_length(config: &Config, root: &Path) -> Result<()> {

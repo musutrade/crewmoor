@@ -4,18 +4,24 @@ use super::{
     status::{BindingSummary, RoleFailure, SessionStoreSummary},
 };
 use crate::{
-    Result,
     config::AgentKind,
-    feedback::{BindingRef, Context, model},
+    feedback::{
+        BindingRef, Context, model,
+        summary::{format_io_error, format_json_error},
+    },
     message::Binding,
-    process::Executable,
+    opencode::binding::Bound,
     record::Record,
     tool_policy::{self, Guard, Policy, SessionState},
 };
 use serde::de::DeserializeOwned;
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
     io::ErrorKind,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+    },
     path::{Path, PathBuf},
 };
 
@@ -37,6 +43,15 @@ enum OptionalFile<T> {
     Missing,
     Present(T),
     Unreadable(String),
+}
+
+impl<T> OptionalFile<T> {
+    fn into_option(self) -> Option<T> {
+        match self {
+            Self::Present(value) => Some(value),
+            Self::Missing | Self::Unreadable(_) => None,
+        }
+    }
 }
 
 pub(super) fn inspect_binding(
@@ -69,7 +84,7 @@ fn read_binding_ref(team: &Team, worker: Option<&Context>) -> OptionalFile<Bindi
     };
     let dir = match model::instance_dir(&team.feedback_registry, &context.instance) {
         Ok(dir) => dir,
-        Err(error) => return OptionalFile::Unreadable(error.to_string()),
+        Err(_) => return OptionalFile::Unreadable("invalid worker instance identifier".into()),
     };
     read_optional_json::<BindingRef>(&dir.join("binding-ref.json"), "binding-ref.json")
 }
@@ -78,7 +93,7 @@ fn read_optional_json<T: DeserializeOwned>(path: &Path, label: &str) -> Optional
     match fs::metadata(path) {
         Ok(meta) => read_regular_json(path, &meta, label),
         Err(error) if error.kind() == ErrorKind::NotFound => OptionalFile::Missing,
-        Err(error) => OptionalFile::Unreadable(format!("{label} unreadable: {error}")),
+        Err(error) => OptionalFile::Unreadable(format_io_error(label, path, &error)),
     }
 }
 
@@ -90,17 +105,14 @@ fn read_regular_json<T: DeserializeOwned>(
     if !meta.is_file() {
         return OptionalFile::Unreadable(format!("{label} is not a regular file"));
     }
-    match fs::read(path)
-        .map_err(Into::into)
-        .and_then(|bytes| parse_json::<T>(&bytes))
-    {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return OptionalFile::Unreadable(format_io_error(label, path, &error)),
+    };
+    match serde_json::from_slice(&bytes) {
         Ok(value) => OptionalFile::Present(value),
-        Err(error) => OptionalFile::Unreadable(format!("{label} unreadable: {error}")),
+        Err(error) => OptionalFile::Unreadable(format_json_error(label, path, &error)),
     }
-}
-
-fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    Ok(serde_json::from_slice(bytes)?)
 }
 
 fn classify_binding(
@@ -113,15 +125,6 @@ fn classify_binding(
         return summary;
     }
     classify_present_or_missing(expected, binding_file.into_option(), ref_file.into_option())
-}
-
-impl<T> OptionalFile<T> {
-    fn into_option(self) -> Option<T> {
-        match self {
-            Self::Present(value) => Some(value),
-            Self::Missing | Self::Unreadable(_) => None,
-        }
-    }
 }
 
 fn classify_present_or_missing(
@@ -205,9 +208,9 @@ fn peer_matches_member(peer: &crate::message::Peer, member: &crate::message::Mem
 
 fn verify_ref_target(binding_path: &Path, ref_target: &Path) -> std::result::Result<(), String> {
     let expected = fs::canonicalize(binding_path)
-        .map_err(|error| format!("cannot canonicalize binding.json: {error}"))?;
+        .map_err(|error| format_io_error("binding.json", binding_path, &error))?;
     let actual = fs::canonicalize(ref_target)
-        .map_err(|error| format!("binding-ref target unreadable: {error}"))?;
+        .map_err(|error| format_io_error("binding-ref target", ref_target, &error))?;
     if actual != expected {
         return Err("binding-ref.json points to a different binding file".into());
     }
@@ -235,10 +238,11 @@ fn verify_binding_team_config(
     let Some(path) = team_config else {
         return Ok(());
     };
-    let expected = fs::canonicalize(dir.join("team.json"))
-        .map_err(|error| format!("cannot canonicalize team.json: {error}"))?;
+    let team_path = dir.join("team.json");
+    let expected = fs::canonicalize(&team_path)
+        .map_err(|error| format_io_error("team.json", &team_path, &error))?;
     let actual = fs::canonicalize(path)
-        .map_err(|error| format!("binding team_config unreadable: {error}"))?;
+        .map_err(|error| format_io_error("binding team_config", path, &error))?;
     if actual != expected {
         return Err("binding team_config points to another team directory".into());
     }
@@ -260,8 +264,17 @@ fn verify_bound_member(
             "binding {label} identity disagrees with role context"
         ));
     }
+    verify_bound_fields(label, member, expected)
+}
+
+fn verify_bound_fields(
+    label: &str,
+    member: &crate::message::Member,
+    expected: &PeerSnapshot<'_>,
+) -> std::result::Result<(), String> {
     verify_bound_handle(label, &member.handle, expected.handle)?;
-    verify_bound_session(label, member.native_session.as_deref(), expected.session)
+    verify_bound_session(label, member.native_session.as_deref(), expected.session)?;
+    verify_bound_opencode(label, member, expected.session)
 }
 
 fn verify_bound_handle(
@@ -289,6 +302,43 @@ fn verify_bound_session(
     {
         return Err(format!(
             "binding {label} session disagrees with registered native session"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_bound_opencode(
+    label: &str,
+    member: &crate::message::Member,
+    registered: Option<&str>,
+) -> std::result::Result<(), String> {
+    let is_opencode = member.context.registration.agent == AgentKind::OpenCode;
+    match (is_opencode, &member.opencode) {
+        (false, None) => Ok(()),
+        (false, Some(_)) => Err(format!(
+            "non-OpenCode {label} binding unexpectedly contains opencode identity"
+        )),
+        (true, None) => Err(format!(
+            "OpenCode {label} binding missing local opencode identity"
+        )),
+        (true, Some(bound)) => verify_opencode_identity(label, member, bound, registered),
+    }
+}
+
+fn verify_opencode_identity(
+    label: &str,
+    member: &crate::message::Member,
+    bound: &Bound,
+    registered: Option<&str>,
+) -> std::result::Result<(), String> {
+    if bound.instance != member.context.instance {
+        return Err(format!(
+            "binding {label} opencode.instance disagrees with context.instance"
+        ));
+    }
+    if registered != Some(bound.session_id.as_str()) {
+        return Err(format!(
+            "binding {label} opencode.session_id disagrees with registered native session"
         ));
     }
     Ok(())
@@ -354,12 +404,12 @@ fn query_configured_store(
     let Some(session) = session else {
         return SessionStoreSummary::awaiting_session();
     };
-    let Some(verified_checker) = verify_trusted_checker(&guard.checker, trusted_checker) else {
+    let Some(verified_file) = open_verified_checker(&guard.checker, trusted_checker) else {
         return SessionStoreSummary::unknown(
             "checker not independently trusted via TOOL_RULE_HOOK_EXECUTABLE",
         );
     };
-    run_trusted_query(&verified_checker, guard, &role.agent, session, errors)
+    run_trusted_query(&verified_file, guard, &role.agent, session, errors)
 }
 
 fn verify_store_config<'a>(
@@ -398,27 +448,45 @@ fn verify_scope_for_agent(agent: &AgentKind, guard: &Guard) -> std::result::Resu
     Ok(())
 }
 
-/// Only execute an external checker when an independent caller-supplied path matches
-/// the exact canonical executable identity `(dev, ino, path)` of the configured checker.
-fn verify_trusted_checker(configured: &Path, trusted: Option<&Path>) -> Option<PathBuf> {
-    let expected = capture_trusted(trusted?)?;
-    let actual = Executable::capture(configured).ok()?;
-    same_executable(&expected, &actual).then_some(expected.path)
-}
-
-fn capture_trusted(trusted: &Path) -> Option<Executable> {
-    if !trusted.is_absolute() || !crate::fs_util::is_executable(trusted) {
+/// Open and verify both the caller-supplied trusted anchor and configured checker via `fstat`,
+/// returning the already-open verified `File` for direct `/proc/self/fd/<fd>` execution (no TOCTOU).
+fn open_verified_checker(configured: &Path, trusted: Option<&Path>) -> Option<File> {
+    let (trusted_file, expected) = open_executable_file(trusted?)?;
+    let (_configured_file, actual) = open_executable_file(configured)?;
+    if !same_inode(&expected, &actual) {
         return None;
     }
-    Executable::capture(trusted).ok()
+    require_proc_fd(trusted_file)
 }
 
-fn same_executable(left: &Executable, right: &Executable) -> bool {
-    left.dev == right.dev && left.ino == right.ino && left.path == right.path
+fn open_executable_file(path: &Path) -> Option<(File, fs::Metadata)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    is_executable_meta(&meta).then_some((file, meta))
+}
+
+fn is_executable_meta(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+fn same_inode(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+fn require_proc_fd(file: File) -> Option<File> {
+    let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    Path::new(&fd_path).exists().then_some(file)
 }
 
 fn run_trusted_query(
-    checker: &Path,
+    checker: &File,
     guard: &Guard,
     agent: &AgentKind,
     session: &str,
@@ -427,13 +495,12 @@ fn run_trusted_query(
     match tool_policy::query_session(checker, guard, agent, session) {
         Ok(None) => SessionStoreSummary::unbound(),
         Ok(Some(state)) => summarize_session_state(&state),
-        Err(error) => {
-            let detail = error.to_string();
+        Err(detail) => {
             errors.push(RoleFailure {
                 stage: "session_store",
-                error: detail.clone(),
+                error: detail.into(),
             });
-            SessionStoreSummary::query_failed(detail)
+            SessionStoreSummary::query_failed(detail.into())
         }
     }
 }
