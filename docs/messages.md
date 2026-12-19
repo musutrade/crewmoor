@@ -103,33 +103,38 @@ Run **one** of the output modes per message (do not run both sequentially,
 or the message will be submitted twice):
 
 ```text
-crewmoor message send /absolute/binding.json /absolute/request.json
 crewmoor message send /absolute/binding.json -
+crewmoor message send /absolute/binding.json /absolute/request.json
 ```
 
 Use `--compact` instead of the default JSON output when a concise single-line
-human receipt is preferred (`crewmoor message send --compact /absolute/binding.json /absolute/request.json`,
-or `-` to read from `stdin`).
+human receipt is preferred (`crewmoor message send --compact /absolute/binding.json -`,
+or `/absolute/request.json` when sending from an authored file).
 
-**Stdin input for read-only senders (Issue #57).** Passing `-` as the `MESSAGE`
-argument reads the exact same flat `Message` JSON directly from `stdin` into
-memory — creating no message input file and no temporary file for stdin reading
-or TUI CLI output capture, with no `TMPDIR` dependency — and reuses the same
-`Message` schema/limits, `message::send` identity checks, and outcome semantics
-as file mode. (The Antigravity CLI transport still writes its documented
-`<token>.pending` ticket inside `<feedback_registry>/agy-tickets/`; that
-transport ticket is separate from caller-created message input files.) Raw
-`stdin` input is capped at 256 KiB (sufficient for a JSON-escaped 16,384-UTF-8-byte
-`content` plus metadata; the business content limit remains 1..16,384 UTF-8
-bytes of `content`, not 16 KiB of raw JSON). Any other `MESSAGE` value (including
-`./-`) continues to be read as a file path.
+**Default `stdin` input across all roles (Issue #57).** Passing `-` as the
+`MESSAGE` argument reads the exact same flat `Message` JSON directly from
+`stdin` into memory — creating no message input file and no temporary file for
+stdin reading or TUI CLI output capture, with no `TMPDIR` dependency — and
+reuses the same `Message` schema/limits, `message::send` identity checks,
+`<binding>.receipts.jsonl` receipt logging, and outcome semantics as file mode.
+All team roles (`dispatcher`, `dev`, `audit`, `release`) prefer `stdin` by
+default so ordinary dispatches and handoffs finish in a single command call
+without an extra file-write round-trip (and read-only `audit` roles write zero
+message files); use a file path when authoring long multi-line payloads or
+retaining explicit draft files. (The Antigravity CLI transport still writes its
+documented `<token>.pending` ticket inside `<feedback_registry>/agy-tickets/`;
+that transport ticket is separate from caller-created message input files.) Raw
+`stdin` input is capped at 256 KiB (sufficient for a JSON-escaped
+16,384-UTF-8-byte `content` plus metadata; the business content limit remains
+1..16,384 UTF-8 bytes of `content`, not 16 KiB of raw JSON). Any other
+`MESSAGE` value (including `./-`) continues to be read as a file path.
 
-Recommended pipe form for read-only audit roles (no intermediate message file or
-heredoc temp file; replace role names, IDs, `reply_to` and binding path with
-the actual task values):
+Recommended pipe form (no intermediate message file or heredoc temp file;
+replace role names, IDs, `reply_to` and binding path with the actual task
+values):
 
 ```sh
-printf '%s\n' '{"id":"audit-feedback-001","from":"audit","to":"dispatcher","reply_to":"original-request-id","content":"Audit findings and evidence"}' |
+printf '%s\n' '{"id":"reply-001","from":"dev","to":"dispatcher","reply_to":"request-001","content":"Implementation and targeted checks passed"}' |
   crewmoor message send --compact /absolute/binding.json -
 ```
 

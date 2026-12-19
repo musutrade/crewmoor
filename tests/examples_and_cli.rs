@@ -515,6 +515,7 @@ fn assert_prepared_batch(manifest: &serde_json::Value, batch_dir: &Path) {
     assert!(template.contains("session_store ="));
     assert!(batch_dir.join("worktrees/dev/.agents/hooks.json").is_file());
     let brief = fs::read_to_string(batch_dir.join("brief.md")).unwrap();
+    assert!(brief.contains("message send --compact \"$BINDING\" -"));
     assert!(brief.contains("强制卡点 1"));
     assert!(brief.contains("强制卡点 2"));
 }
