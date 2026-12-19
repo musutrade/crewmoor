@@ -20,12 +20,13 @@ description: 用户要求用 CrewMoor 四角色团队开发指定仓库的 Issue
 python3 -B scripts/batch-prepare.py --repo /path/to/repo --issue <N> [--profile full|pr|local] [--allow "cargo test --locked --test <name>"]
 ```
 
-脚本自动完成主仓基线核对、`gh issue view --json` 非空快照、配置方容器入口识别（`HC_TERMINAL_ID` / `HERDR_PANE_ID`）、4 个 worktree（`dev` 独立分支，其余 detached）、Antigravity `.agents/hooks.json` 临时合入与撤回清单、按项目契约渲染四份 `rules/<角色>.json`（Codex 角色在已安装全局插件 store 时自动写入 `session_store`）、`tool-rule-hook validate` 与合成 `PreToolUse` 校验、`app-target.toml`（默认 core 项目放置）及 `team.toml` 生成。
+脚本自动完成主仓基线核对、`gh issue view --json` 非空快照、配置方容器入口识别（`HC_TERMINAL_ID` / `HERDR_PANE_ID`）、4 个 worktree（`dev` 独立分支，其余 detached）、Antigravity `.agents/hooks.json` 临时合入与撤回清单、按项目契约渲染四份 `rules/<角色>.json`（Codex 角色在已安装全局插件 store 时自动写入 `session_store`）、`tool-rule-hook validate` 与合成 `PreToolUse` 校验、`app-target.toml`（默认 core 项目放置）及 `team.toml` 生成。若目标仓库设有 CRAP 门禁，准备 `dev` 规则（或首轮 `crewmoor team allow-rule TEAM_DIR dev [--skip-source] -- <ARGV...>`）时须一并放行仓库规定的改动范围/定向 CRAP 校验入口（如增量改动函数 CRAP 脚本或覆盖改动模块的定向 `cargo llvm-cov --test <name>`），不得让 `dev` 因默认规则拦截跳过 CRAP 自检。
 
 审阅生成的 `brief.md` 与 `config/team.toml`，确认已包含 Issue、已确认方案、交付档位、卡点 1/卡点 2 与共同约束：
 
 - 按 `crewmoor-team-flow` 全员默认优先通过 `stdin` 管道（`crewmoor message send --compact "$BINDING" -`）单步主动交接（仅超长正文或确需留存草稿时传文件路径），不轮询。`reply_to` 填原请求消息 ID。复用已有适用结果，遇阻向调度说明原因和最小方案。
-- 仅发布角色运行完整门禁。不得自行改规则、拆分枚举全量测试或用脚本绕过。不清 target、不改全局 MBX、不加编译包装脚本。遇锁报告，不中断他人构建。
+- **开发交接必验 CRAP**：凡目标仓库设有 CRAP 门禁（如 `CRAP <= 10`），`dev` 在完成代码与定向测试后、向 `dispatcher` 提交交接送审前，**必须完成本次新增与修改范围的 CRAP 校验并确认达标**（严禁用 `--base HEAD` 清空应查变更、降阈值或以规则拦截为由跳过；缺白名单须先报 `dispatcher` 申请 `allow-rule` 放行并跑通），在交接回执附上实际执行的 CRAP 命令与结果。`dispatcher` 收到缺 CRAP 实证或未达标的开发交接须直接退回 `dev`，严禁流转至 `audit`；同一候选 SHA 且输入未变时，`audit` 核对口径与结果、`release` 负责完整门禁与 CI。
+- 仅发布角色运行无差别全量扫库完整门禁。不得自行改规则、拆分枚举全量测试或用脚本绕过。不清 target、不改全局 MBX、不加编译包装脚本。遇锁报告，不中断他人构建。
 - 仅限这四个角色，不派生子会话。Antigravity 禁用 `invoke_subagent`、`run_workflow` 和 `swarm`。不启用 Stop That Shit。
 
 ## 启动、批量绑定与首轮前置自检

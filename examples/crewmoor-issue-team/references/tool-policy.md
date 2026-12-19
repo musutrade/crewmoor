@@ -6,11 +6,11 @@
 
 | 角色 | 模板 | 测试范围 |
 | --- | --- | --- |
-| dispatcher、dev、audit | [restricted-rules.json](../assets/restricted-rules.json) | 禁全量和完整门禁，只放行必要的定向命令 |
+| dispatcher、dev、audit | [restricted-rules.json](../assets/restricted-rules.json) | 禁全量扫库和完整发布门禁，只放行必要的定向命令（`dev` 额外放行项目改动范围 CRAP 校验入口） |
 | release | [release-rules.json](../assets/release-rules.json) | 允许完整门禁，保留清理和全局 MBX 限制 |
 
 1. 推荐使用 `scripts/batch-prepare.py` 自动从模板和项目契约生成四份独立的 `rules/<角色>.json`（替换 `{{ROLE_CWD}}`、`{{ROLE_WEB}}`，按项目契约剔除无关项并追加仓库专属限制，如 CrewMoor 拦截非发布角色运行 `tools/quality` `verify`/`check`）。角色间不共享可写规则。
-2. 在对应 `roles.tool_policy` 中填写检查器和规则路径。只对已核实的具体测试 target、filter 或 spec 在 `allow` 写完整 argv；运行期需要新增精确例外时，使用单命令 **`crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>`**（自动复用 `tool-rule-hook rules-update` 校验并原子刷新活跃 `session_store`）。Python 多命令脚本被 AST 误拦时，核实分支后加 `--skip-source`。
+2. 在对应 `roles.tool_policy` 中填写检查器和规则路径。只对已核实的具体测试 target、filter、spec 或 `dev` 必跑的改动范围 CRAP 校验入口（如仓库自带的增量改动函数 CRAP 门禁脚本，或覆盖改动模块的定向 `cargo llvm-cov --test <name>`）在 `allow` 写完整 argv；运行期需要新增精确例外时，使用单命令 **`crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>`**（自动复用 `tool-rule-hook rules-update` 校验并原子刷新活跃 `session_store`）。Python 多命令门禁脚本（如增量 CRAP 校验脚本）被 AST 误拦时，核实分支后加 `--skip-source`。
 3. 逐份执行 `tool-rule-hook validate RULES`。仅在模拟进程中用 `TOOL_RULE_HOOK_RULES` 指向该文件，以角色 cwd 和合成 `PreToolUse` 事件验证禁全量、放行精确定向、发布可跑完整门禁。agy 的 `antigravity-hook` 读取 `hookEventName`、`toolCall.name=run_command` 和 `toolCall.args.CommandLine`，Codex 的独立 `hook` 读取 `hook_event_name`、`tool_name=Bash` 和 `tool_input.command`。
 
 ## Antigravity 工作区

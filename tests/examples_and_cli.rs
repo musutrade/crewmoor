@@ -513,8 +513,10 @@ fn assert_prepared_batch(manifest: &serde_json::Value, batch_dir: &Path) {
     );
     let template = fs::read_to_string(batch_dir.join("config/team-template.toml")).unwrap();
     assert!(template.contains("session_store ="));
+    assert!(template.contains("改动范围 CRAP 校验"));
     assert!(batch_dir.join("worktrees/dev/.agents/hooks.json").is_file());
     let brief = fs::read_to_string(batch_dir.join("brief.md")).unwrap();
+    assert!(brief.contains("开发交接必验 CRAP"));
     assert!(brief.contains("message send --compact \"$BINDING\" -"));
     assert!(brief.contains("强制卡点 1"));
     assert!(brief.contains("强制卡点 2"));
