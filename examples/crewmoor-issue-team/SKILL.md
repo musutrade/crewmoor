@@ -10,7 +10,7 @@ description: 用户要求用 CrewMoor 四角色团队开发指定仓库的 Issue
 - 从本次请求确定仓库和 Issue。核对正文、评论与已确认方案，同步基线，记录真实 base，保护已有改动。历史授权不沿用。
 - 读取 [交付档位与代理授权](references/delivery-profiles.json)：用户仅给 Issue 号（如 `/crewmoor-issue-team #120`）时，默认采用 **`full` 全闭环档**，不再反问交付终点；仅在目标仓库不确定或用户需求存在矛盾时补问。用户显式说的覆盖约束（如“不发本机”“合并前确认”）始终优先于档位默认值。
 - 优先读取目标仓库 `<repo>/.crewmoor/project.json`，不存在时回退读取本技能 `references/projects/<repo_slug>.json`（CrewMoor 仓库见 [crewmoor.json](references/projects/crewmoor.json)），复用其中的干净子环境、完整门禁、受限规则定制、前置探针与本机发布契约。涉及前端且主仓已有已忽略的 `web/node_modules` 时，确认是否软链复用且不跑 `npm ci`。
-- 读取 [四角色配置](references/roles.json)。核对本机 CrewMoor、所选容器、Agent 与检查器版本和能力（`team bind --all`、`team allow-rule`、`message send --compact`、`team compact`、常规 Stop 仅记本地）。缺项报告用户，未经授权不安装或升级。
+- 读取 [四角色配置](references/roles.json)。核对本机 CrewMoor、所选容器、Agent 与检查器版本和能力（`team bind --all`、`team allow-rule`、`message send --compact ... -`、`team rotate`、`team compact`、常规 Stop 仅记本地）。缺项报告用户，未经授权不安装或升级。
 
 ## 准备批次与规则
 
@@ -24,7 +24,7 @@ python3 -B scripts/batch-prepare.py --repo /path/to/repo --issue <N> [--profile 
 
 审阅生成的 `brief.md` 与 `config/team.toml`，确认已包含 Issue、已确认方案、交付档位、卡点 1/卡点 2 与共同约束：
 
-- 按 `crewmoor-team-flow` 用 `crewmoor message send --compact` 主动交接，不轮询。`reply_to` 填原请求消息 ID。复用已有适用结果，遇阻向调度说明原因和最小方案。
+- 按 `crewmoor-team-flow` 全员默认优先通过 `stdin` 管道（`crewmoor message send --compact "$BINDING" -`）单步主动交接（仅超长正文或确需留存草稿时传文件路径），不轮询。`reply_to` 填原请求消息 ID。复用已有适用结果，遇阻向调度说明原因和最小方案。
 - 仅发布角色运行完整门禁。不得自行改规则、拆分枚举全量测试或用脚本绕过。不清 target、不改全局 MBX、不加编译包装脚本。遇锁报告，不中断他人构建。
 - 仅限这四个角色，不派生子会话。Antigravity 禁用 `invoke_subagent`、`run_workflow` 和 `swarm`。不启用 Stop That Shit。
 
