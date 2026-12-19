@@ -4,7 +4,7 @@
   "configurator_proxy_authority": {
     "delegated_without_asking_user": [
       "在既定 Issue 需求范围与质量门禁内，直接拍板常规技术实现细节与文档/测试组织方式。",
-      "通过 `crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>` 为受限角色授权必要的精确定向测试命令。"
+      "通过 `crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>` 为受限角色授权必要的精确定向测试命令与开发（`dev`）改动范围 CRAP 校验命令。"
     ],
     "escalate_to_user": [
       "需求范围扩张、功能删减或用户需求本身存在矛盾。",

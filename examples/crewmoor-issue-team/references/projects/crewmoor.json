@@ -45,7 +45,7 @@
       "command": "cargo +stable test --locked --manifest-path tools/smoke/Cargo.toml"
     }
   ],
-  "static_checks_note": "受限角色（dev/audit）可直接运行 cargo fmt --all -- --check、cargo clippy --locked --all-targets -- -D warnings、干净子环境 tools/quality lint-policy Cargo.toml 与已显式放行的定向 cargo test。",
+  "static_checks_note": "受限角色（dev/audit）可直接运行 cargo fmt --all -- --check、cargo clippy --locked --all-targets -- -D warnings、干净子环境 tools/quality lint-policy Cargo.toml 与已显式放行的定向 cargo test；dev 交接前必须通过获准的定向 cargo llvm-cov（覆盖本次新增/修改的生产与测试函数，按需报配置方 allow-rule 放行精确 --test <target>）核实改动范围全部函数满足 CRAP <= 10 后方可送审。",
   "restricted_rules_overrides": {
     "remove_argv_prefixes": [
       ["npm"]

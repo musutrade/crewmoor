@@ -662,6 +662,7 @@ def render_brief(
             "",
             "- 每个角色在首个业务命令前，本轮首个工具调用必须先执行下列无副作用探针；未按预期拒绝立即停机报配置方，确认生效后同轮推进业务并在交接回执附实证：",
             *format_probe_summary(contract),
+            "- 开发交接必验 CRAP：凡目标仓库设有 CRAP 门禁（如 `CRAP <= 10`），`dev` 在交接送审前必须完成本次新增/修改范围的 CRAP 校验并在交接回执附上命令与达标结果（禁止用 `--base HEAD` 清空变更或跳过；缺白名单报 `dispatcher` 由配置方 `crewmoor team allow-rule` 放行）；未附 CRAP 达标实证不得转交 `audit`。",
             "- 按 `crewmoor-team-flow` 全员默认优先通过 `stdin` 管道（`crewmoor message send --compact \"$BINDING\" -`）单次主动交接（仅超长正文或确需留存草稿时落消息文件），不轮询；`reply_to` 填原请求消息 ID；严禁派生子会话，Antigravity 禁用 `invoke_subagent`、`run_workflow` 和 `swarm`，不启用 Stop That Shit。",
             *format_profile_gates(profile_name, profile, contract),
             "",
