@@ -146,6 +146,10 @@ dispatcher 是唯一派工者。worker 等待有效任务后执行，只按已�
 验证日志（设有 CRAP 门禁的项目，开发交接须包含本次改动范围的 CRAP 校验命令与达标结果，未验或未过 CRAP 不得送审）、真实验收与剩余限制。区分传输受理、本人实际收件、自动测试、独立审计、
 真实原生验收和 CI；不得相互代替。没有可推进事项时结束本轮，等待主动消息。
 
+- **防无声卡死（原生一次性条件看门狗与后台任务超时复查，零 `sleep` 轮询）**：
+  - 当 `dispatcher` 运行在支持原生条件定时器的客户端（如 Antigravity `schedule`）且已向 worker 派单进入等待时，应在结束本轮前挂一次性 `schedule(DurationSeconds=600~1200, TimerCondition="any", Prompt=...)`（禁 `CronExpression`/`IsDaemon`，禁 shell `sleep`；解散待命前不挂或用 `manage_task(kill)` 清理）。正常交接消息到达时定时器自动取消；仅当超时未收到任何消息被唤醒时，执行一次零写入 `crewmoor team status TEAM_DIR --json` 与 `crewmoor message query`：对未停派但长时间挂在后台任务或已 `Stop` 漏发交接的 worker 发送一条新 `id` 的简短核查消息敲醒（原发送 `unconfirmed` 时绝不原样盲重发业务请求；`halted` 或连续敲醒无响应时立即向上游配置方/用户告警）。
+  - Antigravity 角色调用 `run_command` 执行可能转后台的构建/测试/门禁命令时，**必须显式设置 `NotificationTimeoutSeconds`** 并对非交互命令加 `< /dev/null` 防子进程卡在等 `stdin`；收到一次性 `Background command is still running` 提醒后用 `manage_task(status)` 核查输出——停滞或卡交互立即 `manage_task(kill)`，确认仍在正常推进需继续等待时，**结束本轮前必挂 `schedule(DurationSeconds=300, TimerCondition="any")` 复查**。
+
 ### 上下文情况报告与调度受控换班（#73）
 
 工作角色（`dev`/`audit`/`release` 等）在正常业务交接时复用既有完成报告，**在正文末尾附一段简短、有来源的本会话上下文情况**，不为换班额外生成长历史摘要或重读全量历史：

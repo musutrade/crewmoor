@@ -24,7 +24,10 @@ python3 -B scripts/batch-prepare.py --repo /path/to/repo --issue <N> [--profile 
 
 审阅生成的 `brief.md` 与 `config/team.toml`，确认已包含 Issue、已确认方案、交付档位、卡点 1/卡点 2 与共同约束：
 
-- 按 `crewmoor-team-flow` 全员默认优先通过 `stdin` 管道（`crewmoor message send --compact "$BINDING" -`）单步主动交接（仅超长正文或确需留存草稿时传文件路径），不轮询。`reply_to` 填原请求消息 ID。复用已有适用结果，遇阻向调度说明原因和最小方案。
+- 按 `crewmoor-team-flow` 全员默认优先通过 `stdin` 管道（`crewmoor message send --compact "$BINDING" -`）单步主动交接（仅超长正文或确需留存草稿时传文件路径），严禁用 shell `sleep` 忙等轮询。`reply_to` 填原请求消息 ID。复用已有适用结果，遇阻向调度说明原因和最小方案。
+- **防无声卡死双端规程（原生 `schedule` 条件看门狗 + 后台命令强制超时）**：
+  - `dispatcher`（Antigravity）每次向 worker 派单准备结束本轮等待前，**必须挂一次性条件看门狗** `schedule(DurationSeconds=600~900, TimerCondition="any", Prompt=...)`（重型完整门禁/CI 可设 `900~1200` 秒；禁 `CronExpression` / `IsDaemon: true`；在收到任何消息时由 `TimerCondition="any"` 原生自动取消，零轮询损耗；进入解散待命或等待人工最终决定前不挂或用 `manage_task(kill)` 取消残留定时器）。若超时被看门狗唤醒，立即运行零写入 `crewmoor team status TEAM_DIR --json` 与 `crewmoor message query` 核查：对长时间卡在后台任务或已 `Stop` 漏发交接的未停派 worker 发送一条简短进度核查消息敲醒（并续挂下一段一次性 `schedule`），若已停派（`halted`/`SessionEnd`）或敲醒后仍无响应则立即通过配置方联系入口主动告警。
+  - Antigravity 角色（`dev`/`release` 等）执行任何可能转入后台的构建/测试/CRAP/门禁命令时，**必须显式设置 `NotificationTimeoutSeconds`**（如定向测试 `180~300` 秒、完整门禁 `600` 秒，严禁留空），并对非交互命令加 `< /dev/null`（或有界 `timeout`）防子进程卡在等 `stdin`；因 `NotificationTimeoutSeconds` 仅提醒一次，收到 `Background command is still running` 后须用 `manage_task(status)` 核查输出——若输出停滞或卡在交互输入立即 `manage_task(kill)` 排查，若确仍在正常推进需继续等待，**结束本轮前必须挂 `schedule(DurationSeconds=300, TimerCondition="any")` 复查**，严禁裸等。
 - **开发交接必验 CRAP**：凡目标仓库设有 CRAP 门禁（如 `CRAP <= 10`），`dev` 在完成代码与定向测试后、向 `dispatcher` 提交交接送审前，**必须完成本次新增与修改范围的 CRAP 校验并确认达标**（严禁用 `--base HEAD` 清空应查变更、降阈值或以规则拦截为由跳过；缺白名单须先报 `dispatcher` 申请 `allow-rule` 放行并跑通），在交接回执附上实际执行的 CRAP 命令与结果。`dispatcher` 收到缺 CRAP 实证或未达标的开发交接须直接退回 `dev`，严禁流转至 `audit`；同一候选 SHA 且输入未变时，`audit` 核对口径与结果、`release` 负责完整门禁与 CI。
 - 仅发布角色运行无差别全量扫库完整门禁。不得自行改规则、拆分枚举全量测试或用脚本绕过。不清 target、不改全局 MBX、不加编译包装脚本。遇锁报告，不中断他人构建。
 - 仅限这四个角色，不派生子会话。Antigravity 禁用 `invoke_subagent`、`run_workflow` 和 `swarm`。不启用 Stop That Shit。

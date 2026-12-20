@@ -41,6 +41,12 @@ Python 多命令脚本经核实需跳过源码静态扫描时附加 `--skip-sour
   换班自动归档旧代次至 `roles/<worker>/rotations/<seq>/` 并保留旧实例历史日志与 `team.json` 完整配置（模型/effort/cwd/guard/角色约束）；绑定后仅发短交接，不回灌全量历史、不重跑已完成验证。停止或启动失败/结果不明时保留现场证据并回报，绝不盲目重试。
 - **需要保留当前会话压缩时**：对空闲角色运行 `crewmoor team compact TEAM_DIR ROLE`。调度处理 worker，调度自身在空闲前通知配置方代办，配置方反馈结果。命令会核对原生会话与最新 `Stop`，agy 还需明确报告 `fullyIdle: true` 且无待领票据。受理仅说明已提交，拒绝或结果不明时不强制重试。
 - **agy 异常输出**：若 agy 输出末尾空行持续增多，或出现 `<USER_REQUEST>`、`<ADDITIONAL_METADATA>` 等内部标签，暂停向该角色派工。不要把模型续写的 `CM-` 或 `<hc>` 文本当作收件证据。确认原生空闲后再按上面流程换班或压缩，核实会话和交接状态后继续。
+- **防无声卡死看门狗与后台任务复查（零守护进程、零 `sleep` 轮询）**：
+  1. **调度条件看门狗**：`dispatcher`（Antigravity）向 worker 派单准备结束本轮前，挂一次性原生定时器 `schedule(DurationSeconds=600~900, TimerCondition="any", Prompt=...)`（重型门禁/CI 设 `900~1200` 秒；禁 `CronExpression`/`IsDaemon`；收尾待解散前不挂或 `manage_task(kill)` 清理）。任何新消息到达会自动取消该定时器；仅当超时未收到任何消息时唤醒 `dispatcher` 执行零写入 `crewmoor team status TEAM_DIR --json` 与 `crewmoor message query`：
+     - 若 worker 已 `halted`（`session-rejected`）或 `SessionEnd`：严禁继续发信，立即报配置方；
+     - 若原消息 `unconfirmed`：严禁原样重发业务请求，先按 `#74` 查回执或报配置方；
+     - 若 worker 仍 `not_halted`，但长时间挂在后台任务（`Stop` `fully_idle: false`）或早已空闲（`fully_idle: true` / Codex `Stop`）漏发交接：发送一条新 `id` 的简短进度核查消息敲醒 worker（让其 `manage_task(status/kill)` 自检或补发交接）并续挂一次 `schedule`；连续敲醒仍无响应则立即报配置方告警。
+  2. **Worker 后台子进程防死挂**：Antigravity worker 跑可能转后台的构建/测试/门禁命令时必设 `NotificationTimeoutSeconds` 且非交互命令加 `< /dev/null`；由于 `NotificationTimeoutSeconds` 仅触发一次，收到 `Background command is still running` 后须查 `manage_task(status)`——输出停滞或卡交互立即 `manage_task(kill)`，确认正常推进仍需等待时必挂 `schedule(DurationSeconds=300, TimerCondition="any")` 复查。
 
 ## 四类故障只读排障对照与进程变更人工恢复（#26 / #62）
 
