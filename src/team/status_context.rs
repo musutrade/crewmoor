@@ -1,8 +1,9 @@
 //! Zero-write, bounded tail-read native session context observation for `team status`.
 //!
-//! Reads only the registered native session's own log tail within a fixed byte window.
-//! Never opens foreign sessions, never scrapes terminal screens, and never estimates
-//! current occupancy ratios or universal safety thresholds.
+//! Reads only the registered native session's deterministic non-enumerated log tail within
+//! a fixed byte window. Never enumerates session directories, never follows symlinks, never
+//! opens non-regular files (such as FIFOs), never scrapes terminal screens, and never
+//! estimates current occupancy ratios or universal safety thresholds.
 use crate::config::AgentKind;
 use serde::Serialize;
 use serde_json::Value;
@@ -14,14 +15,12 @@ use std::{
 };
 
 pub(crate) const CONTEXT_TAIL_BYTES: u64 = 1_048_576;
-const MAX_CODEX_DATE_DIRS: usize = 64;
 const MAX_NATIVE_TEXT_LEN: usize = 64;
 const CONTEXT_SCOPE: &str = "single_step_native_request_fields_only";
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ContextRoots {
     pub(super) antigravity_app_data: Option<PathBuf>,
-    pub(super) codex_home: Option<PathBuf>,
 }
 
 impl ContextRoots {
@@ -30,8 +29,6 @@ impl ContextRoots {
         Self {
             antigravity_app_data: env_absolute_dir("ANTIGRAVITY_APP_DATA_DIR")
                 .or_else(|| home.as_ref().map(|h| h.join(".gemini/antigravity-cli"))),
-            codex_home: env_absolute_dir("CODEX_HOME")
-                .or_else(|| home.as_ref().map(|h| h.join(".codex"))),
         }
     }
 }
@@ -46,8 +43,6 @@ pub struct ContextSummary {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<AntigravityContext>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codex: Option<CodexContext>,
 }
 
 impl ContextSummary {
@@ -58,7 +53,6 @@ impl ContextSummary {
             source: None,
             detail: Some(detail.into()),
             antigravity: None,
-            codex: None,
         }
     }
 
@@ -69,7 +63,6 @@ impl ContextSummary {
             source: Some("antigravity_transcript"),
             detail: None,
             antigravity: Some(data),
-            codex: None,
         }
     }
 
@@ -89,18 +82,6 @@ impl ContextSummary {
                 output_tokens: None,
                 checkpoint: Some(checkpoint),
             }),
-            codex: None,
-        }
-    }
-
-    fn codex_observed(data: CodexContext) -> Self {
-        Self {
-            status: "observed",
-            scope: CONTEXT_SCOPE,
-            source: Some("codex_rollout"),
-            detail: None,
-            antigravity: None,
-            codex: Some(data),
         }
     }
 }
@@ -129,36 +110,23 @@ pub struct AntigravityCheckpoint {
     pub created_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct CodexContext {
-    pub last_token_usage: CodexTokenUsage,
-    pub model_context_window: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct CodexTokenUsage {
-    pub input_tokens: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cached_input_tokens: Option<u64>,
-    pub output_tokens: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_output_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total_tokens: Option<u64>,
-}
-
 #[derive(Clone, Copy)]
-struct PlannerSample {
-    line_pos: usize,
-    step_index: Option<u64>,
+struct PlannerTokens {
     input_tokens: u64,
     cache_read_tokens: Option<u64>,
     output_tokens: u64,
 }
 
+#[derive(Clone, Copy)]
+struct PlannerRecord {
+    line_pos: usize,
+    step_index: Option<u64>,
+    tokens: Option<PlannerTokens>,
+}
+
 #[derive(Default)]
 struct AntigravityScan {
-    planner: Option<PlannerSample>,
+    planner: Option<PlannerRecord>,
     checkpoint: Option<(usize, AntigravityCheckpoint)>,
 }
 
@@ -177,12 +145,9 @@ pub(super) fn inspect_role_context_in(
         AgentKind::Antigravity => inspect_for_session(session, |sid| {
             inspect_antigravity(sid, roots.antigravity_app_data.as_deref(), max_tail_bytes)
         }),
-        AgentKind::Codex => inspect_for_session(session, |sid| {
-            inspect_codex(sid, roots.codex_home.as_deref(), max_tail_bytes)
-        }),
-        AgentKind::Claude | AgentKind::OpenCode => {
-            ContextSummary::unknown("native context observation not covered for this agent")
-        }
+        AgentKind::Codex | AgentKind::Claude | AgentKind::OpenCode => ContextSummary::unknown(
+            "native context observation unavailable without deterministic non-enumerated log path",
+        ),
     }
 }
 
@@ -207,14 +172,25 @@ fn inspect_antigravity(
     let Some(root) = app_data else {
         return ContextSummary::unknown("antigravity app data dir unavailable");
     };
-    let path = root
-        .join("brain")
-        .join(session)
-        .join(".system_generated/logs/transcript.jsonl");
+    let Some(path) = checked_antigravity_transcript_path(root, session) else {
+        return ContextSummary::unknown("antigravity transcript unavailable");
+    };
     let Some(tail) = read_regular_tail(&path, max_tail_bytes) else {
         return ContextSummary::unknown("antigravity transcript unavailable");
     };
     summarize_antigravity_tail(&tail)
+}
+
+fn checked_antigravity_transcript_path(root: &Path, session: &str) -> Option<PathBuf> {
+    let mut current = root.to_path_buf();
+    for segment in ["brain", session, ".system_generated", "logs"] {
+        current.push(segment);
+        if !is_real_dir(&current) {
+            return None;
+        }
+    }
+    current.push("transcript.jsonl");
+    Some(current)
 }
 
 fn summarize_antigravity_tail(tail: &[u8]) -> ContextSummary {
@@ -230,52 +206,103 @@ fn visit_antigravity_line(pos: usize, raw: &[u8], scan: &mut AntigravityScan) {
         return;
     };
     if let Some(planner) = parse_planner_response(pos, &value) {
-        scan.planner = Some(planner);
+        update_latest_planner(&mut scan.planner, planner);
     } else if let Some(checkpoint) = parse_checkpoint(&value) {
-        scan.checkpoint = Some((pos, checkpoint));
+        update_latest_checkpoint(&mut scan.checkpoint, pos, checkpoint);
+    }
+}
+
+fn update_latest_planner(slot: &mut Option<PlannerRecord>, candidate: PlannerRecord) {
+    let replace = slot.is_none_or(|prev| {
+        is_newer(
+            candidate.line_pos,
+            candidate.step_index,
+            prev.line_pos,
+            prev.step_index,
+        )
+    });
+    if replace {
+        *slot = Some(candidate);
+    }
+}
+
+fn update_latest_checkpoint(
+    slot: &mut Option<(usize, AntigravityCheckpoint)>,
+    pos: usize,
+    candidate: AntigravityCheckpoint,
+) {
+    let replace = slot.as_ref().is_none_or(|(prev_pos, prev)| {
+        is_newer(pos, candidate.step_index, *prev_pos, prev.step_index)
+    });
+    if replace {
+        *slot = Some((pos, candidate));
     }
 }
 
 fn build_antigravity_summary(scan: AntigravityScan) -> ContextSummary {
     match (scan.planner, scan.checkpoint) {
-        (Some(planner), Some((ckpt_pos, ckpt))) if checkpoint_newer(ckpt_pos, &ckpt, &planner) => {
+        (Some(planner), Some((ckpt_pos, ckpt)))
+            if is_newer(
+                ckpt_pos,
+                ckpt.step_index,
+                planner.line_pos,
+                planner.step_index,
+            ) =>
+        {
             ContextSummary::antigravity_compacted(ckpt)
         }
         (None, Some((_, ckpt))) => ContextSummary::antigravity_compacted(ckpt),
-        (Some(planner), ckpt) => ContextSummary::antigravity_observed(AntigravityContext {
-            step_index: planner.step_index,
-            input_tokens: Some(planner.input_tokens),
-            cache_read_tokens: planner.cache_read_tokens,
-            output_tokens: Some(planner.output_tokens),
-            checkpoint: ckpt.map(|(_, value)| value),
-        }),
+        (Some(planner), ckpt) => build_planner_summary(planner, ckpt.map(|(_, value)| value)),
         (None, None) => {
             ContextSummary::unknown("no PLANNER_RESPONSE or CHECKPOINT within bounded tail window")
         }
     }
 }
 
-fn checkpoint_newer(
-    ckpt_pos: usize,
-    ckpt: &AntigravityCheckpoint,
-    planner: &PlannerSample,
-) -> bool {
-    if let (Some(c_step), Some(p_step)) = (ckpt.step_index, planner.step_index) {
-        return c_step > p_step || (c_step == p_step && ckpt_pos > planner.line_pos);
-    }
-    ckpt_pos > planner.line_pos
+fn build_planner_summary(
+    planner: PlannerRecord,
+    checkpoint: Option<AntigravityCheckpoint>,
+) -> ContextSummary {
+    let Some(tokens) = planner.tokens else {
+        return ContextSummary::unknown("latest PLANNER_RESPONSE missing required token fields");
+    };
+    ContextSummary::antigravity_observed(AntigravityContext {
+        step_index: planner.step_index,
+        input_tokens: Some(tokens.input_tokens),
+        cache_read_tokens: tokens.cache_read_tokens,
+        output_tokens: Some(tokens.output_tokens),
+        checkpoint,
+    })
 }
 
-fn parse_planner_response(pos: usize, value: &Value) -> Option<PlannerSample> {
+fn is_newer(
+    candidate_pos: usize,
+    candidate_step: Option<u64>,
+    current_pos: usize,
+    current_step: Option<u64>,
+) -> bool {
+    if let (Some(c_step), Some(p_step)) = (candidate_step, current_step) {
+        return c_step > p_step || (c_step == p_step && candidate_pos > current_pos);
+    }
+    candidate_pos > current_pos
+}
+
+fn parse_planner_response(pos: usize, value: &Value) -> Option<PlannerRecord> {
     if value.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
         return None;
     }
     if value.get("status").and_then(Value::as_str) != Some("DONE") {
         return None;
     }
-    Some(PlannerSample {
+    Some(PlannerRecord {
         line_pos: pos,
         step_index: value.get("step_index").and_then(Value::as_u64),
+        tokens: parse_planner_tokens(value),
+    })
+}
+
+fn parse_planner_tokens(value: &Value) -> Option<PlannerTokens> {
+    Some(PlannerTokens {
         input_tokens: value.get("input_tokens").and_then(Value::as_u64)?,
         cache_read_tokens: value.get("cache_read_tokens").and_then(Value::as_u64),
         output_tokens: value.get("output_tokens").and_then(Value::as_u64)?,
@@ -296,163 +323,6 @@ fn parse_checkpoint(value: &Value) -> Option<AntigravityCheckpoint> {
     })
 }
 
-fn inspect_codex(session: &str, codex_home: Option<&Path>, max_tail_bytes: u64) -> ContextSummary {
-    let Some(root) = codex_home else {
-        return ContextSummary::unknown("codex home unavailable");
-    };
-    let Some(path) = locate_codex_rollout(&root.join("sessions"), session) else {
-        return ContextSummary::unknown("codex rollout unavailable");
-    };
-    let Some(tail) = read_regular_tail(&path, max_tail_bytes) else {
-        return ContextSummary::unknown("codex rollout unavailable");
-    };
-    summarize_codex_tail(&tail)
-}
-
-fn summarize_codex_tail(tail: &[u8]) -> ContextSummary {
-    let mut latest = None;
-    for line in tail.split(|&b| b == b'\n') {
-        if let Some(sample) = parse_json_line(line).and_then(|v| parse_codex_token_count(&v)) {
-            latest = Some(sample);
-        }
-    }
-    match latest {
-        Some(sample) => ContextSummary::codex_observed(sample),
-        None => ContextSummary::unknown("no token_count record within bounded tail window"),
-    }
-}
-
-fn parse_codex_token_count(value: &Value) -> Option<CodexContext> {
-    if value.get("type").and_then(Value::as_str) != Some("event_msg") {
-        return None;
-    }
-    let payload = value.get("payload")?;
-    if payload.get("type").and_then(Value::as_str) != Some("token_count") {
-        return None;
-    }
-    let info = payload.get("info")?.as_object()?;
-    let usage = parse_codex_usage(info.get("last_token_usage")?.as_object()?)?;
-    Some(CodexContext {
-        last_token_usage: usage,
-        model_context_window: info.get("model_context_window").and_then(Value::as_u64),
-    })
-}
-
-fn parse_codex_usage(last: &serde_json::Map<String, Value>) -> Option<CodexTokenUsage> {
-    Some(CodexTokenUsage {
-        input_tokens: last.get("input_tokens").and_then(Value::as_u64)?,
-        cached_input_tokens: last.get("cached_input_tokens").and_then(Value::as_u64),
-        output_tokens: last.get("output_tokens").and_then(Value::as_u64)?,
-        reasoning_output_tokens: last.get("reasoning_output_tokens").and_then(Value::as_u64),
-        total_tokens: last.get("total_tokens").and_then(Value::as_u64),
-    })
-}
-
-fn locate_codex_rollout(sessions_root: &Path, session: &str) -> Option<PathBuf> {
-    locate_codex_rollout_bounded(sessions_root, session, MAX_CODEX_DATE_DIRS)
-}
-
-fn locate_codex_rollout_bounded(
-    sessions_root: &Path,
-    session: &str,
-    max_days: usize,
-) -> Option<PathBuf> {
-    if !is_real_dir(sessions_root) {
-        return None;
-    }
-    let suffix = format!("-{session}.jsonl");
-    let mut visited_days = 0usize;
-    for year in numeric_subdirs_desc(sessions_root, 4) {
-        if let Some(found) = search_codex_year(&year, &suffix, &mut visited_days, max_days) {
-            return Some(found);
-        }
-        if visited_days >= max_days {
-            return None;
-        }
-    }
-    None
-}
-
-fn search_codex_year(
-    year: &Path,
-    suffix: &str,
-    visited_days: &mut usize,
-    max_days: usize,
-) -> Option<PathBuf> {
-    for month in numeric_subdirs_desc(year, 2) {
-        if let Some(found) = search_codex_month(&month, suffix, visited_days, max_days) {
-            return Some(found);
-        }
-        if *visited_days >= max_days {
-            return None;
-        }
-    }
-    None
-}
-
-fn search_codex_month(
-    month: &Path,
-    suffix: &str,
-    visited_days: &mut usize,
-    max_days: usize,
-) -> Option<PathBuf> {
-    for day in numeric_subdirs_desc(month, 2) {
-        *visited_days += 1;
-        if let Some(found) = find_rollout_in_day(&day, suffix) {
-            return Some(found);
-        }
-        if *visited_days >= max_days {
-            return None;
-        }
-    }
-    None
-}
-
-fn find_rollout_in_day(day: &Path, suffix: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(day).ok()?;
-    let mut best: Option<(String, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_str().map(String::from);
-        if let Some(name) = name
-            && is_rollout_name(&name, suffix)
-        {
-            update_latest_match(&mut best, name, entry.path());
-        }
-    }
-    best.map(|(_, path)| path)
-}
-
-fn is_rollout_name(name: &str, suffix: &str) -> bool {
-    name.starts_with("rollout-") && name.ends_with(suffix)
-}
-
-fn update_latest_match(best: &mut Option<(String, PathBuf)>, name: String, path: PathBuf) {
-    if best.as_ref().is_none_or(|(prev, _)| name > *prev) {
-        *best = Some((name, path));
-    }
-}
-
-fn numeric_subdirs_desc(dir: &Path, width: usize) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| numeric_subdir_entry(&entry, width))
-        .collect();
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
-    dirs.into_iter().map(|(_, path)| path).collect()
-}
-
-fn numeric_subdir_entry(entry: &fs::DirEntry, width: usize) -> Option<(String, PathBuf)> {
-    let name = entry.file_name().to_str()?.to_owned();
-    if name.len() != width || !name.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let path = entry.path();
-    is_real_dir(&path).then_some((name, path))
-}
-
 fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
 }
@@ -465,7 +335,7 @@ fn read_regular_tail(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
 fn open_regular_readonly(path: &Path) -> Option<File> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -530,43 +400,32 @@ fn env_absolute_dir(key: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn format_compact_context(ctx: &ContextSummary) -> String {
-    match ctx.status {
-        "compacted_awaiting_request" => format_compact_compacted(ctx),
-        "observed" => format_compact_observed(ctx),
+    match (ctx.status, &ctx.antigravity) {
+        ("compacted_awaiting_request", Some(agy)) => format_compact_compacted(agy),
+        ("observed", Some(agy)) => format_compact_antigravity(agy),
         _ => "unknown".into(),
     }
 }
 
-fn format_compact_compacted(ctx: &ContextSummary) -> String {
-    let status = ctx
-        .antigravity
+fn format_compact_compacted(agy: &AntigravityContext) -> String {
+    let status = agy
+        .checkpoint
         .as_ref()
-        .and_then(|a| a.checkpoint.as_ref())
         .and_then(|c| c.status.as_deref())
         .unwrap_or("unknown");
     format!("compacted({status},awaiting_request)")
 }
 
-fn format_compact_observed(ctx: &ContextSummary) -> String {
-    if let Some(agy) = &ctx.antigravity {
-        return format_compact_antigravity(agy);
-    }
-    if let Some(codex) = &ctx.codex {
-        return format_compact_codex(codex);
-    }
-    "unknown".into()
-}
-
 fn format_compact_antigravity(agy: &AntigravityContext) -> String {
     let mut parts = Vec::new();
     if let Some(step) = agy.step_index {
-        parts.push(format!("step={step}"));
+        parts.push(format!("idx={step}"));
     }
     if let Some(input) = agy.input_tokens {
         parts.push(format!("in={input}"));
     }
     if let Some(cache) = agy.cache_read_tokens {
-        parts.push(format!("cache={cache}"));
+        parts.push(format!("cache_read={cache}"));
     }
     if let Some(output) = agy.output_tokens {
         parts.push(format!("out={output}"));
@@ -574,31 +433,25 @@ fn format_compact_antigravity(agy: &AntigravityContext) -> String {
     if let Some(status) = agy.checkpoint.as_ref().and_then(|c| c.status.as_deref()) {
         parts.push(format!("ckpt={status}"));
     }
-    parts.join(",")
-}
-
-fn format_compact_codex(codex: &CodexContext) -> String {
-    let u = &codex.last_token_usage;
-    let mut parts = vec![format!("in={}", u.input_tokens)];
-    if let Some(cached) = u.cached_input_tokens {
-        parts.push(format!("cached={cached}"));
-    }
-    parts.push(format!("out={}", u.output_tokens));
-    let win = codex
-        .model_context_window
-        .map_or_else(|| "unknown".into(), |w| w.to_string());
-    parts.push(format!("win={win}"));
-    parts.join(",")
+    format!("step({})", parts.join(","))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
 
     fn write_file(path: &Path, content: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+
+    fn mkfifo(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let status = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(status.success());
     }
 
     #[test]
@@ -606,18 +459,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let roots = ContextRoots {
             antigravity_app_data: Some(dir.path().to_path_buf()),
-            codex_home: None,
         };
         let path = dir
             .path()
             .join("brain/conv-1/.system_generated/logs/transcript.jsonl");
 
-        // Missing file -> unknown
-        let missing =
-            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-1"), &roots, 4096);
-        assert_eq!(missing.status, "unknown");
+        assert_eq!(
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-1"), &roots, 4096).status,
+            "unknown"
+        );
 
-        // PLANNER_RESPONSE -> observed
         let line1 = json!({
             "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
             "input_tokens": 1200, "cache_read_tokens": 20000, "output_tokens": 300
@@ -626,9 +477,10 @@ mod tests {
             "step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "RUNNING",
             "input_tokens": 999999, "output_tokens": 1
         });
+        let unrelated = json!({"step_index": 6, "source": "USER", "type": "USER_INPUT"});
         write_file(
             &path,
-            &format!("{line1}\n{incomplete_planner}\n{{\"partial\":"),
+            &format!("{line1}\n{incomplete_planner}\n{unrelated}\n{{\"partial\":"),
         );
         let obs = inspect_role_context_in(&AgentKind::Antigravity, Some("conv-1"), &roots, 4096);
         assert_eq!(obs.status, "observed");
@@ -640,10 +492,18 @@ mod tests {
         assert_eq!(agy.output_tokens, Some(300));
         assert_eq!(
             format_compact_context(&obs),
-            "step=5,in=1200,cache=20000,out=300"
+            "step(idx=5,in=1200,cache_read=20000,out=300)"
         );
 
-        // CHECKPOINT newer than PLANNER_RESPONSE -> compacted_awaiting_request (does NOT reuse old tokens)
+        let no_step_line = json!({
+            "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "input_tokens": 700, "output_tokens": 90
+        });
+        write_file(&path, &format!("{no_step_line}\n"));
+        let obs_no_step =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-1"), &roots, 4096);
+        assert_eq!(format_compact_context(&obs_no_step), "step(in=700,out=90)");
+
         let ckpt = json!({
             "step_index": 7, "source": "SYSTEM", "type": "CHECKPOINT",
             "status": "DONE", "created_at": "2026-12-21T09:00:00Z"
@@ -666,7 +526,6 @@ mod tests {
             "compacted(DONE,awaiting_request)"
         );
 
-        // New PLANNER_RESPONSE after CHECKPOINT -> observed with both token fields & checkpoint
         let line2 = json!({
             "step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
             "input_tokens": 500, "cache_read_tokens": 14000, "output_tokens": 120
@@ -683,16 +542,14 @@ mod tests {
         );
         assert_eq!(
             format_compact_context(&post),
-            "step=8,in=500,cache=14000,out=120,ckpt=DONE"
+            "step(idx=8,in=500,cache_read=14000,out=120,ckpt=DONE)"
         );
 
-        // CHECKPOINT alone in tail window -> compacted_awaiting_request
         write_file(&path, &format!("{ckpt}\n"));
         let ckpt_only =
             inspect_role_context_in(&AgentKind::Antigravity, Some("conv-1"), &roots, 4096);
         assert_eq!(ckpt_only.status, "compacted_awaiting_request");
 
-        // Outside bounded tail window -> unknown
         let pad = format!(
             "{{\"step_index\":9,\"type\":\"GENERIC\",\"content\":\"{}\"}}\n",
             "x".repeat(300)
@@ -704,28 +561,156 @@ mod tests {
     }
 
     #[test]
-    fn codex_rollout_locator_and_tail_parser_cover_observed_missing_and_safety_checks() {
+    fn antigravity_never_falls_back_to_older_planner_when_latest_lacks_tokens_or_out_of_order() {
         let dir = tempfile::tempdir().unwrap();
         let roots = ContextRoots {
-            antigravity_app_data: None,
-            codex_home: Some(dir.path().to_path_buf()),
+            antigravity_app_data: Some(dir.path().to_path_buf()),
+        };
+        let path = dir
+            .path()
+            .join("brain/conv-stale/.system_generated/logs/transcript.jsonl");
+
+        let valid_old = json!({
+            "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "input_tokens": 1200, "cache_read_tokens": 20000, "output_tokens": 300
+        });
+        let missing_input = json!({
+            "step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "output_tokens": 45
+        });
+        let missing_output = json!({
+            "step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "input_tokens": 1500
+        });
+
+        // Chronological: valid old planner followed by newer planner missing input_tokens -> unknown.
+        write_file(&path, &format!("{valid_old}\n{missing_input}\n"));
+        let res_in =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-stale"), &roots, 4096);
+        assert_eq!(res_in.status, "unknown");
+        assert!(res_in.antigravity.is_none());
+
+        // Chronological: valid old planner followed by newer planner missing output_tokens -> unknown.
+        write_file(&path, &format!("{valid_old}\n{missing_output}\n"));
+        let res_out =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-stale"), &roots, 4096);
+        assert_eq!(res_out.status, "unknown");
+        assert!(res_out.antigravity.is_none());
+
+        // Reverse step_index: newer missing-token planner before older valid planner -> still unknown.
+        write_file(&path, &format!("{missing_input}\n{valid_old}\n"));
+        let res_rev =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-stale"), &roots, 4096);
+        assert_eq!(res_rev.status, "unknown");
+
+        // Reverse step_index: newer CHECKPOINT before older valid planner -> compacted_awaiting_request.
+        let newer_ckpt = json!({
+            "step_index": 8, "source": "SYSTEM", "type": "CHECKPOINT",
+            "status": "DONE", "created_at": "2026-12-21T09:15:00Z"
+        });
+        let older_ckpt = json!({
+            "step_index": 4, "source": "SYSTEM", "type": "CHECKPOINT",
+            "status": "OLD", "created_at": "2026-12-21T08:00:00Z"
+        });
+        write_file(&path, &format!("{newer_ckpt}\n{older_ckpt}\n{valid_old}\n"));
+        let res_ckpt =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-stale"), &roots, 4096);
+        assert_eq!(res_ckpt.status, "compacted_awaiting_request");
+        assert_eq!(
+            res_ckpt
+                .antigravity
+                .as_ref()
+                .and_then(|a| a.checkpoint.as_ref())
+                .and_then(|c| c.status.as_deref()),
+            Some("DONE")
+        );
+    }
+
+    #[test]
+    fn antigravity_rejects_symlinks_fifos_and_non_regular_files_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = ContextRoots {
+            antigravity_app_data: Some(dir.path().to_path_buf()),
         };
 
-        // Unsupported agents, missing session, unsafe session ID, missing roots -> unknown
+        let foreign_log = dir
+            .path()
+            .join("brain/foreign-conv/.system_generated/logs/transcript.jsonl");
+        let valid_line = json!({
+            "step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "input_tokens": 9999, "output_tokens": 888
+        });
+        write_file(&foreign_log, &format!("{valid_line}\n"));
+
+        // 1. Session dir symlink pointing to another valid session -> unknown.
+        let sym_session_dir = dir.path().join("brain/conv-sym-dir");
+        symlink(dir.path().join("brain/foreign-conv"), &sym_session_dir).unwrap();
+        let res_dir =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-sym-dir"), &roots, 4096);
+        assert_eq!(res_dir.status, "unknown");
+        assert!(res_dir.antigravity.is_none());
+
+        // 2. Intermediate `.system_generated` symlink -> unknown.
+        let sym_sub_root = dir.path().join("brain/conv-sym-sub");
+        fs::create_dir_all(&sym_sub_root).unwrap();
+        symlink(
+            dir.path().join("brain/foreign-conv/.system_generated"),
+            sym_sub_root.join(".system_generated"),
+        )
+        .unwrap();
+        let res_sub =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-sym-sub"), &roots, 4096);
+        assert_eq!(res_sub.status, "unknown");
+
+        // 3. `transcript.jsonl` symlink pointing to foreign transcript -> unknown.
+        let sym_file_logs = dir
+            .path()
+            .join("brain/conv-sym-file/.system_generated/logs");
+        fs::create_dir_all(&sym_file_logs).unwrap();
+        symlink(&foreign_log, sym_file_logs.join("transcript.jsonl")).unwrap();
+        let res_file =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-sym-file"), &roots, 4096);
+        assert_eq!(res_file.status, "unknown");
+        assert!(res_file.antigravity.is_none());
+
+        // 4. Unpaired FIFO at `transcript.jsonl` -> non-blocking unknown.
+        let fifo_path = dir
+            .path()
+            .join("brain/conv-fifo/.system_generated/logs/transcript.jsonl");
+        mkfifo(&fifo_path);
+        let res_fifo =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-fifo"), &roots, 4096);
+        assert_eq!(res_fifo.status, "unknown");
+
+        // 5. Directory at `transcript.jsonl` -> unknown.
+        let dir_as_file = dir
+            .path()
+            .join("brain/conv-dirfile/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(&dir_as_file).unwrap();
+        let res_dirfile =
+            inspect_role_context_in(&AgentKind::Antigravity, Some("conv-dirfile"), &roots, 4096);
+        assert_eq!(res_dirfile.status, "unknown");
+    }
+
+    #[test]
+    fn non_antigravity_agents_missing_session_and_edge_helpers_return_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = ContextRoots {
+            antigravity_app_data: Some(dir.path().to_path_buf()),
+        };
+
+        for agent in [AgentKind::Codex, AgentKind::Claude, AgentKind::OpenCode] {
+            let res = inspect_role_context_in(&agent, Some("s1"), &roots, 4096);
+            assert_eq!(res.status, "unknown");
+            assert_eq!(format_compact_context(&res), "unknown");
+        }
         assert_eq!(
-            inspect_role_context_in(&AgentKind::Claude, Some("s1"), &roots, 4096).status,
+            inspect_role_context_in(&AgentKind::Antigravity, None, &roots, 4096).status,
             "unknown"
         );
         assert_eq!(
-            inspect_role_context_in(&AgentKind::OpenCode, Some("s1"), &roots, 4096).status,
-            "unknown"
-        );
-        assert_eq!(
-            inspect_role_context_in(&AgentKind::Codex, None, &roots, 4096).status,
-            "unknown"
-        );
-        assert_eq!(
-            inspect_role_context_in(&AgentKind::Codex, Some("../escape"), &roots, 4096).status,
+            inspect_role_context_in(&AgentKind::Antigravity, Some("../escape"), &roots, 4096)
+                .status,
             "unknown"
         );
         let no_roots = ContextRoots::default();
@@ -733,148 +718,22 @@ mod tests {
             inspect_role_context_in(&AgentKind::Antigravity, Some("a1"), &no_roots, 4096).status,
             "unknown"
         );
+
+        assert_eq!(slice_complete_lines(b"no-newline-at-all", true), b"");
+        assert_eq!(slice_complete_lines(b"no-newline-at-all", false), b"");
+        assert_eq!(slice_complete_lines(b"drop\nkeep\npartial", true), b"keep");
+        assert!(parse_json_line(b"").is_none());
+        assert!(parse_json_line(b"\r").is_none());
+        assert!(parse_json_line(b"{bad").is_none());
+        assert!(sanitized_text(Some(&json!(""))).is_none());
+        assert!(sanitized_text(Some(&json!("bad\nline"))).is_none());
         assert_eq!(
-            inspect_role_context_in(&AgentKind::Codex, Some("c1"), &no_roots, 4096).status,
-            "unknown"
+            sanitized_text(Some(&json!("DONE"))).as_deref(),
+            Some("DONE")
         );
-
-        // Missing sessions dir -> unknown
-        assert_eq!(
-            inspect_role_context_in(&AgentKind::Codex, Some("codex-ses-1"), &roots, 4096).status,
-            "unknown"
-        );
-
-        let rollout = dir
-            .path()
-            .join("sessions/2026/12/21/rollout-2026-12-21T08-00-00-codex-ses-1.jsonl");
-        let foreign = dir
-            .path()
-            .join("sessions/2026/12/21/rollout-2026-12-21T09-00-00-other-ses.jsonl");
-        let null_info =
-            json!({"type": "event_msg", "payload": {"type": "token_count", "info": null}});
-        let tok = json!({
-            "type": "event_msg",
-            "payload": {
-                "type": "token_count",
-                "info": {
-                    "last_token_usage": {
-                        "input_tokens": 15000,
-                        "cached_input_tokens": 11000,
-                        "output_tokens": 420,
-                        "reasoning_output_tokens": 120,
-                        "total_tokens": 15420
-                    },
-                    "model_context_window": 272000
-                }
-            }
-        });
-        write_file(&foreign, "not-read\n");
-        write_file(&rollout, &format!("{null_info}\n{tok}\n"));
-
-        let obs = inspect_role_context_in(&AgentKind::Codex, Some("codex-ses-1"), &roots, 4096);
-        assert_eq!(obs.status, "observed");
-        assert_eq!(obs.source, Some("codex_rollout"));
-        let cx = obs.codex.as_ref().unwrap();
-        assert_eq!(cx.last_token_usage.input_tokens, 15000);
-        assert_eq!(cx.last_token_usage.cached_input_tokens, Some(11000));
-        assert_eq!(cx.last_token_usage.output_tokens, 420);
-        assert_eq!(cx.model_context_window, Some(272000));
-        assert_eq!(
-            format_compact_context(&obs),
-            "in=15000,cached=11000,out=420,win=272000"
-        );
-
-        // Missing model_context_window -> null / win=unknown
-        let tok_no_win = json!({
-            "type": "event_msg",
-            "payload": {
-                "type": "token_count",
-                "info": {
-                    "last_token_usage": {"input_tokens": 900, "output_tokens": 50}
-                }
-            }
-        });
-        write_file(&rollout, &format!("{tok_no_win}\n"));
-        let obs2 = inspect_role_context_in(&AgentKind::Codex, Some("codex-ses-1"), &roots, 4096);
-        assert_eq!(obs2.codex.as_ref().unwrap().model_context_window, None);
-        assert_eq!(format_compact_context(&obs2), "in=900,out=50,win=unknown");
-
-        // Null info only -> unknown
-        write_file(&rollout, &format!("{null_info}\n"));
-        assert_eq!(
-            inspect_role_context_in(&AgentKind::Codex, Some("codex-ses-1"), &roots, 4096).status,
-            "unknown"
-        );
-    }
-
-    #[test]
-    fn helpers_cover_tail_slicing_sanitization_and_checkpoint_ordering() {
-        assert_eq!(slice_complete_lines(b"abc", true), b"");
-        assert_eq!(slice_complete_lines(b"abc", false), b"");
-        assert_eq!(slice_complete_lines(b"part1\nline2\npart3", true), b"line2");
-        assert_eq!(sanitized_text(Some(&json!(""))), None);
-        assert_eq!(sanitized_text(Some(&json!("bad\nline"))), None);
-        assert_eq!(sanitized_text(Some(&json!("DONE"))), Some("DONE".into()));
-
-        let planner_no_step = PlannerSample {
-            line_pos: 1,
-            step_index: None,
-            input_tokens: 10,
-            cache_read_tokens: None,
-            output_tokens: 5,
-        };
-        let ckpt_no_step = AntigravityCheckpoint {
-            step_index: None,
-            status: Some("DONE".into()),
-            created_at: None,
-        };
-        assert!(checkpoint_newer(2, &ckpt_no_step, &planner_no_step));
-        assert!(!checkpoint_newer(0, &ckpt_no_step, &planner_no_step));
-
-        let empty_observed = ContextSummary {
-            status: "observed",
-            scope: CONTEXT_SCOPE,
-            source: None,
-            detail: None,
-            antigravity: None,
-            codex: None,
-        };
-        assert_eq!(format_compact_context(&empty_observed), "unknown");
-
-        // Exercise bounded date-dir cap across year/month/day traversal.
-        let dir = tempfile::tempdir().unwrap();
-        let sessions = dir.path().join("sessions");
-        write_file(
-            &sessions.join("2025/11/10/rollout-2025-11-10-target-ses.jsonl"),
-            "{}\n",
-        );
-        write_file(
-            &sessions.join("2026/12/20/rollout-2026-12-20-other-a.jsonl"),
-            "{}\n",
-        );
-        write_file(
-            &sessions.join("2026/12/21/rollout-2026-12-21-other-b.jsonl"),
-            "{}\n",
-        );
-        write_file(
-            &sessions.join("2026/11/01/rollout-2026-11-01-other-c.jsonl"),
-            "{}\n",
-        );
-        fs::create_dir_all(sessions.join("not-a-year")).unwrap();
-        assert!(locate_codex_rollout_bounded(&sessions, "target-ses", 1).is_none());
-        assert!(locate_codex_rollout_bounded(&sessions, "target-ses", 2).is_none());
-        assert!(locate_codex_rollout_bounded(&sessions, "target-ses", 3).is_none());
-        assert!(locate_codex_rollout_bounded(&sessions, "target-ses", 4).is_some());
-        assert!(numeric_subdirs_desc(&dir.path().join("nonexistent"), 4).is_empty());
-
-        // Exercise minimal AntigravityContext without optional fields.
-        let bare = AntigravityContext {
-            step_index: None,
-            input_tokens: Some(42),
-            cache_read_tokens: None,
-            output_tokens: Some(7),
-            checkpoint: None,
-        };
-        assert_eq!(format_compact_antigravity(&bare), "in=42,out=7");
+        assert!(!is_safe_session_component(""));
+        assert!(!is_safe_session_component(".hidden"));
+        assert!(!is_safe_session_component("a/b"));
+        assert!(is_safe_session_component("abc-123_XYZ"));
     }
 }

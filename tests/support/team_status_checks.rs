@@ -1231,7 +1231,6 @@ pub fn stop_fully_idle_and_readonly_native_context_observation() {
     let base = dir.path().canonicalize().unwrap();
     let registry = base.join("registry");
     let agy_app_data = base.join("agy-app-data");
-    let codex_home = base.join("codex-home");
     let lead_inst = role_instance(&team_dir, "lead");
     let audit_inst = role_instance(&team_dir, "audit");
 
@@ -1275,30 +1274,8 @@ pub fn stop_fully_idle_and_readonly_native_context_observation() {
     });
     fs::write(&agy_log, format!("{planner}\n")).unwrap();
 
-    let codex_rollout =
-        codex_home.join("sessions/2026/12/21/rollout-2026-12-21T08-00-00-codex-ctx-1.jsonl");
-    let foreign_rollout =
-        codex_home.join("sessions/2026/12/21/rollout-2026-12-21T09-00-00-foreign-999.jsonl");
-    fs::create_dir_all(codex_rollout.parent().unwrap()).unwrap();
-    let codex_tok = json!({
-        "type": "event_msg",
-        "payload": {
-            "type": "token_count",
-            "info": {
-                "last_token_usage": {
-                    "input_tokens": 18200,
-                    "cached_input_tokens": 14000,
-                    "output_tokens": 310,
-                    "total_tokens": 18510
-                },
-                "model_context_window": 272000
-            }
-        }
-    });
-    fs::write(&codex_rollout, format!("{codex_tok}\n")).unwrap();
-    fs::write(&foreign_rollout, "SECRET_FOREIGN_CODEX_LINE\n").unwrap();
-
-    // 1. Antigravity Stop fullyIdle=false + observed native context (zero writes under 0o500).
+    // 1. Antigravity Stop fullyIdle=false + observed native context (zero writes under 0o500);
+    // Codex/Claude/OpenCode report unknown without directory enumeration.
     let agy_stop_busy =
         json!({"conversationId":"agy-ctx-1","cwd":base,"hookEventName":"Stop","fullyIdle":false});
     feedback::ingest(
@@ -1309,11 +1286,8 @@ pub fn stop_fully_idle_and_readonly_native_context_observation() {
     )
     .unwrap();
     set_tree_mode(&agy_app_data, 0o500);
-    set_tree_mode(&codex_home, 0o500);
-    let (doc_busy, compact_busy) =
-        run_status_with_context_roots(&team_dir, &agy_app_data, &codex_home);
+    let (doc_busy, compact_busy) = run_status_with_agy_root(&team_dir, &agy_app_data);
     set_tree_mode(&agy_app_data, 0o700);
-    set_tree_mode(&codex_home, 0o700);
 
     assert_eq!(doc_busy["incomplete"], false);
     assert_eq!(
@@ -1342,24 +1316,16 @@ pub fn stop_fully_idle_and_readonly_native_context_observation() {
         12
     );
     assert_eq!(doc_busy["roles"][1]["context"]["status"], "unknown");
-    assert_eq!(doc_busy["roles"][2]["context"]["status"], "observed");
-    assert_eq!(
-        doc_busy["roles"][2]["context"]["codex"]["last_token_usage"]["input_tokens"],
-        18200
-    );
-    assert_eq!(
-        doc_busy["roles"][2]["context"]["codex"]["model_context_window"],
-        272000
-    );
+    assert_eq!(doc_busy["roles"][2]["context"]["status"], "unknown");
     assert_eq!(doc_busy["roles"][3]["context"]["status"], "unknown");
     assert!(compact_busy.contains("event=Stop(native-hook,fully_idle=false)"));
-    assert!(compact_busy.contains("ctx=step=12,in=2413,cache=118000,out=640"));
-    assert!(compact_busy.contains("ctx=in=18200,cached=14000,out=310,win=272000"));
-    for secret in [
-        "SECRET_TRANSCRIPT_BODY",
-        "SECRET_THINKING_BODY",
-        "SECRET_FOREIGN_CODEX_LINE",
-    ] {
+    assert!(compact_busy.contains("ctx=step(idx=12,in=2413,cache_read=118000,out=640)"));
+    let codex_line = compact_busy
+        .lines()
+        .find(|line| line.starts_with("audit (codex) "))
+        .unwrap();
+    assert!(codex_line.contains("ctx=unknown"));
+    for secret in ["SECRET_TRANSCRIPT_BODY", "SECRET_THINKING_BODY"] {
         assert!(!doc_busy.to_string().contains(secret));
         assert!(!compact_busy.contains(secret));
     }
@@ -1382,8 +1348,7 @@ pub fn stop_fully_idle_and_readonly_native_context_observation() {
         "created_at": "2026-12-21T09:10:00Z"
     });
     fs::write(&agy_log, format!("{planner}\n{ckpt}\n")).unwrap();
-    let (doc_ckpt, compact_ckpt) =
-        run_status_with_context_roots(&team_dir, &agy_app_data, &codex_home);
+    let (doc_ckpt, compact_ckpt) = run_status_with_agy_root(&team_dir, &agy_app_data);
     assert_eq!(
         doc_ckpt["roles"][0]["feedback"]["latest_native_event"]["fully_idle"],
         true
@@ -1422,27 +1387,59 @@ pub fn stop_fully_idle_and_readonly_native_context_observation() {
         oversized.push_str(&big_pad);
     }
     fs::write(&agy_log, oversized).unwrap();
-    let (doc_tail, compact_tail) =
-        run_status_with_context_roots(&team_dir, &agy_app_data, &codex_home);
+    let (doc_tail, compact_tail) = run_status_with_agy_root(&team_dir, &agy_app_data);
     assert_eq!(doc_tail["incomplete"], false);
     assert!(doc_tail["roles"][0]["feedback"]["latest_native_event"]["fully_idle"].is_null());
     assert_eq!(doc_tail["roles"][0]["context"]["status"], "unknown");
     assert!(compact_tail.contains("event=Stop(native-hook,fully_idle=unknown)"));
     assert!(compact_tail.contains("ctx=unknown"));
+
+    // 4. Symlink and FIFO safety: never attribute foreign session usage or block, never set incomplete.
+    assert_antigravity_symlink_and_fifo_degrade_to_unknown(&team_dir, &agy_app_data, &planner);
 }
 
-fn run_status_with_context_roots(
+fn assert_antigravity_symlink_and_fifo_degrade_to_unknown(
     team_dir: &Path,
     agy_app_data: &Path,
-    codex_home: &Path,
-) -> (Value, String) {
+    planner: &Value,
+) {
+    let foreign_log =
+        agy_app_data.join("brain/foreign-conv/.system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(foreign_log.parent().unwrap()).unwrap();
+    fs::write(&foreign_log, format!("{planner}\n")).unwrap();
+
+    // Symlink target `transcript.jsonl` -> unknown, incomplete=false.
+    let agy_log = agy_app_data.join("brain/agy-ctx-1/.system_generated/logs/transcript.jsonl");
+    fs::remove_file(&agy_log).unwrap();
+    std::os::unix::fs::symlink(&foreign_log, &agy_log).unwrap();
+    let (doc_sym_file, compact_sym_file) = run_status_with_agy_root(team_dir, agy_app_data);
+    assert_eq!(doc_sym_file["incomplete"], false);
+    assert_eq!(doc_sym_file["roles"][0]["context"]["status"], "unknown");
+    assert!(compact_sym_file.contains("ctx=unknown"));
+
+    // Unpaired FIFO at `transcript.jsonl` -> non-blocking unknown, incomplete=false.
+    fs::remove_file(&agy_log).unwrap();
+    make_fifo(&agy_log);
+    let (doc_fifo, _) = run_status_with_agy_root(team_dir, agy_app_data);
+    assert_eq!(doc_fifo["incomplete"], false);
+    assert_eq!(doc_fifo["roles"][0]["context"]["status"], "unknown");
+
+    // Symlink session directory `brain/agy-ctx-1` -> unknown, incomplete=false.
+    let session_dir = agy_app_data.join("brain/agy-ctx-1");
+    fs::remove_dir_all(&session_dir).unwrap();
+    std::os::unix::fs::symlink(agy_app_data.join("brain/foreign-conv"), &session_dir).unwrap();
+    let (doc_sym_dir, _) = run_status_with_agy_root(team_dir, agy_app_data);
+    assert_eq!(doc_sym_dir["incomplete"], false);
+    assert_eq!(doc_sym_dir["roles"][0]["context"]["status"], "unknown");
+}
+
+fn run_status_with_agy_root(team_dir: &Path, agy_app_data: &Path) -> (Value, String) {
     let dir_str = team_dir.to_str().unwrap();
     let mut json_cmd = Command::new(CREWMOOR);
     json_cmd
         .args(["team", "status", dir_str, "--json"])
         .env_remove("TOOL_RULE_HOOK_EXECUTABLE")
-        .env("ANTIGRAVITY_APP_DATA_DIR", agy_app_data)
-        .env("CODEX_HOME", codex_home);
+        .env("ANTIGRAVITY_APP_DATA_DIR", agy_app_data);
     let json_out = json_cmd.output().unwrap();
     assert!(
         json_out.status.success(),
@@ -1454,8 +1451,7 @@ fn run_status_with_context_roots(
     compact_cmd
         .args(["team", "status", dir_str, "--compact"])
         .env_remove("TOOL_RULE_HOOK_EXECUTABLE")
-        .env("ANTIGRAVITY_APP_DATA_DIR", agy_app_data)
-        .env("CODEX_HOME", codex_home);
+        .env("ANTIGRAVITY_APP_DATA_DIR", agy_app_data);
     let compact_out = compact_cmd.output().unwrap();
     assert!(
         compact_out.status.success(),

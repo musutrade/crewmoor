@@ -45,27 +45,34 @@ across both `tui` and `core` teams using local records only:
   (`session-rejected.flag` or `native-hook` `session-rejected`) from explicit
   `feedback report` rejections and `hook-rejected`. Also attaches a zero-write,
   bounded tail-read (1 MiB) `context` field (`scope: "single_step_native_request_fields_only"`)
-  strictly scoped to the registered `native_session` without enumerating foreign
-  session contents, scraping terminal screens, or estimating occupancy ratios:
-  - **Antigravity**: reads the bounded tail of
+  strictly scoped to the registered `native_session` with zero directory
+  enumeration, zero symlink following, no screen scraping, and no occupancy-ratio
+  estimation:
+  - **Antigravity**: reads the deterministic single path
     `<appDataDir>/brain/<native_session>/.system_generated/logs/transcript.jsonl`
-    (`ANTIGRAVITY_APP_DATA_DIR`, falling back to `$HOME/.gemini/antigravity-cli`)
-    for the latest completed `PLANNER_RESPONSE` (`input_tokens`,
-    `cache_read_tokens`, `output_tokens`, `step_index`) and latest
-    `SYSTEM/CHECKPOINT` (`status`, `created_at`); when the latest `CHECKPOINT`
-    is newer than the latest `PLANNER_RESPONSE`, omits pre-compaction token
-    counts and reports `status: "compacted_awaiting_request"` (compact
-    `ctx=compacted(<status>,awaiting_request)`).
-  - **Codex**: locates `$CODEX_HOME/sessions/<YYYY>/<MM>/<DD>/rollout-*-<native_session>.jsonl`
-    (default `$HOME/.codex`) by filename only within a bounded recent date-directory
-    window and tail-reads the latest `event_msg(token_count)` `last_token_usage`
-    and `model_context_window`.
-  - Missing/unreadable logs, uncovered agents (`claude`, `opencode`), or records
-    outside the bounded tail window always report `context.status: "unknown"`
-    (compact `ctx=unknown`) without failing the command or claiming an occupancy
-    ratio or universal safety threshold.
+    (`ANTIGRAVITY_APP_DATA_DIR`, falling back to `$HOME/.gemini/antigravity-cli`),
+    rejecting symlinks on path segments (`brain`, `<native_session>`,
+    `.system_generated`, `logs`) and symlinks/non-regular files (such as FIFOs)
+    on `transcript.jsonl` (degrading safely to `unknown` without setting
+    `incomplete`). Reports the latest completed `PLANNER_RESPONSE`
+    (`input_tokens`, `cache_read_tokens`, `output_tokens`, `step_index`; compact
+    `ctx=step(idx=...,in=...,cache_read=...,out=...)` or `ctx=step(in=...,out=...)`
+    when `step_index` is absent) and latest `SYSTEM/CHECKPOINT` (`status`,
+    `created_at`). If the latest completed `PLANNER_RESPONSE` lacks required
+    token fields, reports `unknown` without falling back to older records; if
+    the latest `CHECKPOINT` is newer than the latest `PLANNER_RESPONSE`, omits
+    pre-compaction token counts and reports `status: "compacted_awaiting_request"`
+    (compact `ctx=compacted(<status>,awaiting_request)`).
+  - **Codex, Claude, OpenCode**: because CrewMoor does not persist
+    `transcript_path` in feedback journals and performs zero directory
+    enumeration (`read_dir`) across session directories, `team status` honestly
+    reports `context.status: "unknown"` (compact `ctx=unknown`).
+  - Missing/unreadable/symlink/FIFO logs or records outside the bounded tail
+    window always report `context.status: "unknown"` (compact `ctx=unknown`)
+    without failing the command or claiming an occupancy ratio or universal
+    safety threshold.
   Sensitive fields (`events`, raw `native` payloads, report bodies, `agent_args`,
-  `initial_prompt`, transcript/rollout message content, ticket bodies, and
+  `initial_prompt`, transcript message content, ticket bodies, and
   credentials) are omitted.
 - **Binding integrity**: `dispatcher` reports `not_applicable`; each worker
   verifies both `roles/<role>/binding.json` and
