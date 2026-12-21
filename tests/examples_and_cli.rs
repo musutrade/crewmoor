@@ -213,6 +213,10 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
         message_stdout.contains("query [--compact|--json] [--] BINDING MESSAGE_ID"),
         "{message_stdout}"
     );
+    assert!(
+        message_stdout.contains("reconcile [--compact|--json] [--] BINDING MESSAGE_ID"),
+        "{message_stdout}"
+    );
     for sub in [
         "team",
         "message",

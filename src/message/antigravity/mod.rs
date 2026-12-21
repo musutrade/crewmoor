@@ -4,6 +4,7 @@
 //! The Hook claims it at most once with an atomic `rename` to `<token>.claimed`; the sender
 //! revokes it with an atomic `remove_file`. Exactly one of the two can win.
 mod hook;
+mod reconcile;
 mod ticket;
 mod wake;
 
@@ -16,6 +17,7 @@ use ticket::{Pending, Ticket, sweep, ticket_directory};
 use wake::Wake;
 
 pub(crate) use hook::hook;
+pub use reconcile::{ReconcileReport, format_reconcile_compact, reconcile};
 pub(crate) use ticket::has_pending_tickets;
 pub use ticket::{TICKET_DIRECTORY, revoke_instance};
 

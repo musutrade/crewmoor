@@ -107,10 +107,11 @@ pub(crate) fn core_send_params(handle: &str, prompt: &str) -> Value {
 }
 
 fn core_send_native(record: &Record, handle: &str, prompt: &str) -> Result<Value> {
-    crate::app::exchange(
+    crate::app::exchange_within(
         &record.socket(),
         "terminal.send",
         core_send_params(handle, prompt),
+        crate::message::core_send_timeout(),
     )
 }
 
@@ -278,6 +279,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("turn"), "{err}");
+        assert!(core_send_native(&record, "t1", "hello").is_err());
     }
 
     #[test]

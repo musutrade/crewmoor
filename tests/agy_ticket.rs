@@ -1399,3 +1399,111 @@ fn tui_post_spawn_ambiguous_outcomes_keep_pending_ticket_and_pre_spawn_revokes()
         .collect();
     assert!(pending.is_empty());
 }
+
+fn backdate_pending_ticket(path: &Path, age_ms: u64) {
+    let mut record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let created = record["created_ms"].as_u64().unwrap();
+    record["created_ms"] = json!(created.saturating_sub(age_ms));
+    fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+#[test]
+fn tui_reconcile_verifies_wait_idle_and_pre_invocation_before_atomic_revocation() {
+    let fixture = Fixture::new("working");
+    let binding_path = fixture.registry().join("binding.json");
+    fs::write(&binding_path, serde_json::to_vec(&fixture.binding).unwrap()).unwrap();
+
+    // Queue one pending ticket while working.
+    let queued = fixture.send("tui-rec-1", &Clock::new(20, 600_000)).unwrap();
+    assert_eq!(queued.transport, "ticket-queued");
+    let ticket = fixture.last_ticket();
+    let pending_path = fixture.files(&ticket, "pending");
+    assert!(pending_path.exists());
+
+    // 1. Fresh ticket (< 15s) is refused.
+    let fresh_err = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(fresh_err.contains("draft_wait"), "{fresh_err}");
+    assert!(pending_path.exists());
+
+    // Age the ticket past the 15s TUI wait window.
+    backdate_pending_ticket(&pending_path, 20_000);
+
+    // 2. Native working status refuses reconciliation.
+    let working_err = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(working_err.contains("working"), "{working_err}");
+    assert!(pending_path.exists());
+
+    // 3. Switch to native idle, but active PreInvocation still refuses reconciliation.
+    fixture.set(
+        "w1:p1",
+        json!({"agent":"agy","pane_id":"w1:p1","terminal_id":"one","workspace_id":"w1",
+            "agent_status":"idle","screen_detection_skipped":true}),
+    );
+    assert_eq!(fixture.claim(CONVERSATION, "turn in flight"), json!({}));
+    let active_err = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(active_err.contains("PreInvocation"), "{active_err}");
+    assert!(pending_path.exists());
+
+    // 4. Non-idle Stop still refuses reconciliation.
+    send_stop(&fixture, Some(false), Some(true), Some(1));
+    let non_idle_err = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(non_idle_err.contains("fullyIdle=true"), "{non_idle_err}");
+    assert!(pending_path.exists());
+
+    // 5. Idle Stop clears in-flight PreInvocation -> reconcile atomically revokes and records receipt.
+    send_stop(&fixture, Some(true), Some(false), Some(1));
+    let report = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native).unwrap();
+    assert_eq!(report.from, "worker");
+    assert_eq!(report.to, "dispatcher");
+    assert_eq!(report.terminal_state, "idle");
+    assert!(report.receipt_recorded);
+    assert!(!pending_path.exists());
+    // At-most-once: late Hook arrival terminates without releasing the body.
+    terminated(&fixture.claim(CONVERSATION, &ticket));
+
+    let queried = message::query(&binding_path, &fixture.binding, "tui-rec-1").unwrap();
+    assert_eq!(queried.delivery.status, "ticket_revoked");
+    assert_eq!(
+        queried.delivery.failure_kind.as_deref(),
+        Some("orphan_ticket_revoked")
+    );
+    let compact = message::format_query_compact(&queried);
+    assert!(compact.contains("安全对账撤销"), "{compact}");
+}
+
+#[test]
+fn tui_screen_detected_reconcile_requires_native_idle_stop_hook() {
+    let fixture = Fixture::screen("idle");
+    let binding_path = fixture.registry().join("binding.json");
+    fs::write(&binding_path, serde_json::to_vec(&fixture.binding).unwrap()).unwrap();
+
+    assert_eq!(fixture.claim(CONVERSATION, "turn 1"), json!({}));
+    fixture
+        .send("tui-hook-rec", &Clock::new(20, 600_000))
+        .unwrap();
+    let ticket = fixture.last_ticket();
+    let pending_path = fixture.files(&ticket, "pending");
+    backdate_pending_ticket(&pending_path, 20_000);
+
+    // Without native Stop, screen-detected idle is unknown -> refused.
+    let unknown_err = message::reconcile(&binding_path, &fixture.binding, "tui-hook-rec", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(unknown_err.contains("unknown"), "{unknown_err}");
+    assert!(pending_path.exists());
+
+    // Native idle Stop proves idle -> reconcile succeeds with hook-idle state.
+    send_stop(&fixture, Some(true), Some(false), Some(1));
+    let report =
+        message::reconcile(&binding_path, &fixture.binding, "tui-hook-rec", &Native).unwrap();
+    assert_eq!(report.terminal_state, "hook-idle");
+    assert!(!pending_path.exists());
+}

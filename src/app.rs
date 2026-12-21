@@ -156,20 +156,57 @@ impl std::error::Error for PostWriteError {
         Some(self.source.as_ref())
     }
 }
+#[derive(Clone, Copy)]
+struct RpcBudget<'a> {
+    method: &'a str,
+    limit: Duration,
+    deadline: Instant,
+}
+impl<'a> RpcBudget<'a> {
+    fn start(method: &'a str, limit: Duration) -> Self {
+        Self {
+            method,
+            limit,
+            deadline: Instant::now() + limit,
+        }
+    }
+    fn remaining(&self) -> Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| rpc_timeout_error(self.method, self.limit).into())
+    }
+    fn read_timeout(&self) -> io::Error {
+        rpc_timeout_error(self.method, self.limit)
+    }
+}
+fn rpc_timeout_error(method: &str, limit: Duration) -> io::Error {
+    let budget = format_duration(limit);
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("core RPC {method} timed out after {budget} waiting for response"),
+    )
+}
+fn format_duration(limit: Duration) -> String {
+    if limit.subsec_nanos() == 0 {
+        return format!("{}s", limit.as_secs());
+    }
+    format!("{}ms", limit.as_millis())
+}
 pub fn exchange_within(
     socket: &std::path::Path,
     method: &str,
     params: Value,
     limit: Duration,
 ) -> Result<Value> {
-    let deadline = Instant::now() + limit;
-    let mut stream = connect_stream(socket, deadline)?;
+    let budget = RpcBudget::start(method, limit);
+    let mut stream = connect_stream(socket, budget)?;
     let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
     write_request(&mut stream, format!("{request}\n").as_bytes())?;
-    read_reply(&mut stream, deadline)
+    read_reply(&mut stream, budget)
 }
-fn connect_stream(socket: &std::path::Path, deadline: Instant) -> Result<UnixStream> {
-    let first = remaining_budget(deadline)?;
+fn connect_stream(socket: &std::path::Path, budget: RpcBudget<'_>) -> Result<UnixStream> {
+    let first = budget.remaining()?;
     let stream = UnixStream::connect(socket)?;
     stream.set_write_timeout(Some(first))?;
     Ok(stream)
@@ -206,8 +243,8 @@ fn write_error(error: io::Error, wrote: usize) -> Box<dyn std::error::Error> {
         post_write(error.into())
     }
 }
-fn read_reply(stream: &mut UnixStream, deadline: Instant) -> Result<Value> {
-    let line = read_line_until(stream, deadline).map_err(post_write)?;
+fn read_reply(stream: &mut UnixStream, budget: RpcBudget<'_>) -> Result<Value> {
+    let line = read_line_until(stream, budget).map_err(post_write)?;
     let reply = serde_json::from_slice(&line).map_err(|error| post_write(error.into()))?;
     decode_reply(reply)
 }
@@ -226,28 +263,51 @@ fn decode_reply(reply: Value) -> Result<Value> {
 fn post_write(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
     Box::new(PostWriteError::new(error))
 }
-fn remaining_budget(deadline: Instant) -> Result<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "core RPC deadline exceeded").into())
-}
-fn read_line_until(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>> {
+fn read_line_until(stream: &mut UnixStream, budget: RpcBudget<'_>) -> Result<Vec<u8>> {
     const LIMIT: usize = 1_048_576;
     let mut line = Vec::new();
     let mut chunk = [0u8; 16_384];
     loop {
-        stream.set_read_timeout(Some(remaining_budget(deadline)?))?;
-        let read = match stream.read(&mut chunk) {
-            Ok(0) => return Ok(line),
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if append_chunk(&mut line, &chunk[..read], LIMIT)? {
+        if read_line_step(stream, &mut line, &mut chunk, budget, LIMIT)? {
             return Ok(line);
         }
     }
+}
+fn read_line_step(
+    stream: &mut UnixStream,
+    line: &mut Vec<u8>,
+    chunk: &mut [u8],
+    budget: RpcBudget<'_>,
+    limit: usize,
+) -> Result<bool> {
+    stream.set_read_timeout(Some(budget.remaining()?))?;
+    let Some(read) = read_chunk(stream, chunk, budget)? else {
+        return Ok(true);
+    };
+    append_chunk(line, &chunk[..read], limit)
+}
+fn read_chunk(
+    stream: &mut UnixStream,
+    chunk: &mut [u8],
+    budget: RpcBudget<'_>,
+) -> Result<Option<usize>> {
+    loop {
+        match stream.read(chunk) {
+            Ok(0) => return Ok(None),
+            Ok(count) => return Ok(Some(count)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(map_read_error(error, budget).into()),
+        }
+    }
+}
+fn map_read_error(error: io::Error, budget: RpcBudget<'_>) -> io::Error {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        return budget.read_timeout();
+    }
+    error
 }
 fn append_chunk(line: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<bool> {
     if let Some(end) = bytes.iter().position(|&byte| byte == b'\n') {
@@ -524,5 +584,22 @@ mod tests {
         }))
         .unwrap_err();
         assert!(missing_message.is::<PostWriteError>());
+    }
+
+    #[test]
+    fn rpc_timeout_maps_would_block_and_timed_out_with_method_and_budget() {
+        assert_eq!(format_duration(Duration::from_secs(75)), "75s");
+        assert_eq!(format_duration(Duration::from_millis(120)), "120ms");
+        let budget = RpcBudget::start("terminal.send", Duration::from_secs(75));
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            let mapped = map_read_error(io::Error::from(kind), budget);
+            assert_eq!(mapped.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(
+                mapped.to_string(),
+                "core RPC terminal.send timed out after 75s waiting for response"
+            );
+        }
+        let other = map_read_error(io::Error::from(io::ErrorKind::ConnectionReset), budget);
+        assert_eq!(other.kind(), io::ErrorKind::ConnectionReset);
     }
 }

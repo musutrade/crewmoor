@@ -10,6 +10,7 @@ mod size;
 mod transport;
 pub(crate) mod tui;
 
+pub use antigravity::{ReconcileReport, format_reconcile_compact, reconcile};
 pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
@@ -18,7 +19,9 @@ pub use receipt::{
     DeliveryFact, DeliveryStatus, DirectionGroup, QueryReport, ReceiptEntry, ReceiptRecord,
     ReplyFact, format_query_compact, log_path as receipt_log_path, query, record_outcome,
 };
-pub use transport::{Bounded, Native, NotStarted, Transport};
+pub use transport::{
+    Bounded, CORE_SEND_TIMEOUT_ENV, Native, NotStarted, Transport, core_send_timeout,
+};
 /// Prefix of every send error raised after the native prompt call was made.
 pub const SUBMISSION_UNCONFIRMED: &str = "message submission unconfirmed";
 

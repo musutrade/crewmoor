@@ -263,6 +263,11 @@ binding's exact `team`, `dispatcher_instance`, and `worker_instance`, and keeps
     non-pre-write RPC errors, Antigravity post-submit recheck withdrawal or
     Hook `.refused` after trigger submission including ambiguous trigger replies;
     never auto-resend).
+  - `ticket_revoked` — an unclaimed orphan Antigravity `.pending` ticket was
+    safely reconciled and atomically revoked after `draft_wait` elapsed and
+    native idle/no-active-`PreInvocation` verification (`failure_kind: orphan_ticket_revoked`;
+    task not released, while preserving any historical `unconfirmed` receipt via
+    `had_unconfirmed: true`).
   - `no_record` — no receipt log or no matching record for this ID (e.g.
     pre-#74 history or unrecorded read-only send; never inferred as success or
     failure).
@@ -429,6 +434,46 @@ converges to `hook-injected` if the Hook confirms `.injected` in time, or keeps
 a late delivery after `draft_wait` can still be claimed by `PreInvocation`, and
 reports `message submission unconfirmed: ...; do not automatically resend`
 (`--compact`: `结果未确认 · ...（切勿自动重发）`).
+
+**Core `terminal.send` timeout alignment & explicit read-timeout errors (Issue #135).**
+On `runtime = "core"`, `hc 0.1.23` `terminal.send` may hold delivery for up to
+`draft_wait` (default 60 s in `~/.config/herdr-core/config.toml`) plus ~3 s of
+quiet and `SendResult.started` observation, and cancels a queued send if the
+client disconnects early. Ordinary CLI sends (`Native`) therefore give `core`
+`terminal.send` a read budget of `max(60 s, configured draft_wait) + 15 s`
+(at least 75 s by default; overridable in milliseconds via
+`CREWMOOR_CORE_SEND_TIMEOUT_MS`), while fast `server.status`/`terminal.get`
+calls keep 10 s and Hook forwards (`Bounded`) keep their 8 s default shared
+budget unchanged. If a `herdr-core` RPC read still hits `WouldBlock` or
+`TimedOut` (Linux `SO_RCVTIMEO` `EAGAIN` / `os error 11`), CrewMoor maps it to
+an explicit `TimedOut` error (`core RPC <method> timed out after <N>s waiting for response`,
+classified as `failure_kind: timeout` in `.receipts.jsonl`) while preserving
+`PostWriteError` / `message submission unconfirmed` semantics so `.pending`
+tickets are never prematurely revoked.
+
+**Safe orphan `.pending` ticket reconciliation (`message reconcile`, Issue #135).**
+
+```text
+crewmoor message reconcile [--compact|--json] [--] /absolute/binding.json MESSAGE_ID
+```
+
+When an unconfirmed `message send` leaves an unclaimed orphan `.pending`
+Antigravity ticket (for example after `herdr-core` cancelled delivery), you can
+reconcile and revoke that single ticket without `team rotate` or `team stop`.
+Every check before the single atomic `remove_file(<token>.pending)` is
+read-only: `reconcile` requires a unique matching `.pending` ticket for
+`MESSAGE_ID` in the bound pair, verifies that the `draft_wait` window has
+elapsed (`max(60 s, configured draft_wait) + 5 s`, at least 65 s on Core; 15 s
+on TUI), confirms unchanged socket, core instance, terminal/process identity
+and native session, verifies the bound receiver is native-reported `idle` or
+`done` (not `working`, `blocked`, or unknown) with no in-flight `PreInvocation`
+(`agy-invocation.json` newer than latest idle `Stop` or foreign conversation),
+and then atomically unlinks `.pending`. If a Hook claims the ticket first,
+`reconcile` detects the concurrent settlement and reports an error without
+claiming revocation (`at-most-once` preserved). After atomic revocation, it
+records a `ticket_revoked` (`orphan_ticket_revoked`) audit fact in
+`<binding>.receipts.jsonl` (preserving historical `unconfirmed` receipts and
+honestly reporting `receipt_recorded` if the binding directory is read-only).
 
 After a confirmed trigger submission, the sender waits for the Hook
 settlement (up to 10 s for `message send`; up to 6 s for a Hook forward from
