@@ -10,6 +10,7 @@ mod size;
 mod transport;
 pub(crate) mod tui;
 
+pub use antigravity::{ReconcileReport, format_reconcile_compact, reconcile};
 pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
@@ -18,7 +19,12 @@ pub use receipt::{
     DeliveryFact, DeliveryStatus, DirectionGroup, QueryReport, ReceiptEntry, ReceiptRecord,
     ReplyFact, format_query_compact, log_path as receipt_log_path, query, record_outcome,
 };
-pub use transport::{Bounded, Native, NotStarted, Transport};
+#[cfg(test)]
+pub(crate) use transport::resolve_core_send_timeout;
+pub use transport::{
+    Bounded, CORE_SEND_TIMEOUT_ENV, CoreTimeoutConfigError, Native, NotStarted, Transport,
+    core_send_timeout,
+};
 /// Prefix of every send error raised after the native prompt call was made.
 pub const SUBMISSION_UNCONFIRMED: &str = "message submission unconfirmed";
 
@@ -382,7 +388,7 @@ pub(super) fn core_pre_submit_kind(
     if let Some(native) = error.downcast_ref::<crate::failure::NativeFailure>() {
         return core_native_pre_submit_kind(&native.code);
     }
-    if error.is::<std::io::Error>() {
+    if error.is::<std::io::Error>() || error.is::<CoreTimeoutConfigError>() {
         return Some("core_not_submitted");
     }
     None
@@ -406,7 +412,7 @@ fn submission(
 ) -> Result<Option<u64>> {
     // A prompt that was never started was not submitted; only a started one is unknown.
     let value = match result {
-        Err(error) if error.is::<NotStarted>() => return Err(error),
+        Err(error) if is_not_started(error.as_ref()) => return Err(error),
         Err(error) => {
             let refusal = pre_write_refusal(error.as_ref());
             let kind = pre_submit_kind(&binding.config.runtime, error.as_ref(), refusal.is_some());
@@ -416,6 +422,9 @@ fn submission(
     };
     verify_submission(binding, recipient, &value, is_halt, transport)
         .map_err(|error| unconfirmed_error(error.as_ref(), None, None))
+}
+fn is_not_started(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<NotStarted>() || error.is::<CoreTimeoutConfigError>()
 }
 fn verify_submission(
     binding: &Binding,

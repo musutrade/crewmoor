@@ -2,7 +2,7 @@ use super::{Binding, Message, Native};
 use crate::{Result, feedback::model::write_new};
 use std::{fs, io::Read, path::Path};
 
-const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) | query [--compact|--json] [--] BINDING MESSAGE_ID | source BINDING TEAM_DIR";
+const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) | query [--compact|--json] [--] BINDING MESSAGE_ID | reconcile [--compact|--json] [--] BINDING MESSAGE_ID | source BINDING TEAM_DIR";
 /// Upper bound on raw stdin JSON bytes; accommodates a worst-case `\uXXXX`-escaped
 /// 16,384-byte UTF-8 `content` plus metadata while preventing unbounded memory reads.
 const MAX_STDIN_MESSAGE_BYTES: usize = 256 * 1024;
@@ -19,6 +19,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Result<()> {
         "bind" => bind_args(rest),
         "send" => send_args(rest),
         "query" => query_args(rest),
+        "reconcile" => reconcile_args(rest),
         "source" => source_args(rest),
         _ => Err(USAGE.into()),
     }
@@ -83,6 +84,20 @@ fn query_args(args: &[String]) -> Result<()> {
     let binding = super::receipt::load_binding_readonly(path)?;
     let report = super::receipt::query(path, &binding, message_id)?;
     emit_query(&report, compact)
+}
+fn reconcile_args(args: &[String]) -> Result<()> {
+    let (compact, binding_path, message_id) = parse_query_args(args)?;
+    let path = Path::new(binding_path);
+    let binding = super::receipt::load_binding_readonly(path)?;
+    let report = super::reconcile(path, &binding, message_id, &Native)?;
+    emit_reconcile(&report, compact)
+}
+fn emit_reconcile(report: &super::ReconcileReport, compact: bool) -> Result<()> {
+    if compact {
+        println!("{}", super::format_reconcile_compact(report));
+        return Ok(());
+    }
+    print(report)
 }
 struct QueryParser<'a> {
     mode: Option<bool>,

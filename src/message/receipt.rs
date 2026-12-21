@@ -29,6 +29,7 @@ const ALLOWED_UNCONFIRMED_KINDS: &[&str] = &[
     "hook_refused",
     "submission_unconfirmed",
 ];
+const ALLOWED_REVOKED_KINDS: &[&str] = &["orphan_ticket_revoked"];
 const ALLOWED_REFUSAL_KINDS: &[&str] = &[
     "agent_blocked",
     "not_started",
@@ -50,6 +51,7 @@ pub enum DeliveryStatus {
     ChannelAccepted,
     RejectedBeforeSubmit,
     Unconfirmed,
+    TicketRevoked,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -191,6 +193,34 @@ pub fn record_outcome(
     append_record(binding_path, &record)
 }
 
+/// Record that an unclaimed orphan Antigravity `.pending` ticket for `message_id` was
+/// safely reconciled and atomically revoked after verification.
+pub(crate) fn record_ticket_revoked(
+    binding_path: &Path,
+    binding: &Binding,
+    message_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    model::identifier(message_id)?;
+    config::name(from)?;
+    config::name(to)?;
+    let record = ReceiptRecord {
+        recorded_ms: now_ms()?,
+        team: binding.team.clone(),
+        dispatcher_instance: binding.dispatcher.context.instance.clone(),
+        worker_instance: binding.worker.context.instance.clone(),
+        id: message_id.into(),
+        from: from.into(),
+        to: to.into(),
+        reply_to: None,
+        delivery: DeliveryStatus::TicketRevoked,
+        transport: None,
+        failure_kind: Some("orphan_ticket_revoked".into()),
+    };
+    append_record(binding_path, &record)
+}
+
 fn build_record(
     binding: &Binding,
     message: &Message,
@@ -311,6 +341,7 @@ fn classify_unconfirmed(text: &str) -> &'static str {
 
 const REFUSAL_PATTERNS: &[(&str, &str)] = &[
     ("corrupt feedback journal", "journal_corrupt"),
+    ("herdr-core config", "core_not_submitted"),
     ("session", "session_changed"),
     ("conversation", "session_changed"),
     ("socket", "socket_changed"),
@@ -580,6 +611,7 @@ fn validate_receipt_delivery(record: &ReceiptRecord) -> std::result::Result<(), 
             validate_failed_delivery(record, ALLOWED_REFUSAL_KINDS)
         }
         DeliveryStatus::Unconfirmed => validate_failed_delivery(record, ALLOWED_UNCONFIRMED_KINDS),
+        DeliveryStatus::TicketRevoked => validate_failed_delivery(record, ALLOWED_REVOKED_KINDS),
     }
 }
 
@@ -849,6 +881,15 @@ fn delivery_labels(
             ("rejected_before_submit", refused_summary(had_unconfirmed))
         }
         DeliveryStatus::Unconfirmed => ("unconfirmed", "投递未确认（结果未知，切勿自动重发）"),
+        DeliveryStatus::TicketRevoked => ("ticket_revoked", revoked_summary(had_unconfirmed)),
+    }
+}
+
+fn revoked_summary(had_unconfirmed: bool) -> &'static str {
+    if had_unconfirmed {
+        "未认领 Antigravity 票据已安全对账撤销（任务未释放；同 ID 存在历史投递未确认记录，原回执已保留）"
+    } else {
+        "未认领 Antigravity 票据已安全对账撤销（任务未释放）"
     }
 }
 

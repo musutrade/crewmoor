@@ -1197,3 +1197,627 @@ fn core_prewrite_connect_failure_and_jsonrpc_refusals_revoke_pending_ticket() {
         assert!(pending_ticket_files(fixture.dir.path()).is_empty());
     }
 }
+
+fn backdate_pending(path: &std::path::Path, age_ms: u64) {
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let created = doc["created_ms"].as_u64().unwrap();
+    doc["created_ms"] = json!(created.saturating_sub(age_ms));
+    fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+}
+
+fn write_binding_file(fixture: &Fixture, binding: &Binding, name: &str) -> std::path::PathBuf {
+    let path = fixture.dir.path().join(name);
+    fs::write(&path, serde_json::to_vec(binding).unwrap()).unwrap();
+    path
+}
+
+fn run_cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crewmoor"));
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn core_send_timeout_override_maps_read_timeout_and_records_timeout_receipt() {
+    assert!(message::core_send_timeout().unwrap() >= std::time::Duration::from_secs(75));
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    set_antigravity_status(&fixture, "idle");
+    let binding_path = write_binding_file(&fixture, &binding, "timeout-binding.json");
+    let msg = Message {
+        id: "-issue-135-timeout".into(),
+        ..request()
+    };
+    let msg_path = fixture.dir.path().join("timeout-msg.json");
+    fs::write(&msg_path, serde_json::to_vec(&msg).unwrap()).unwrap();
+
+    // Delay exceeds explicit 150ms override -> explicit TimedOut error (no raw os error 11),
+    // keeps `.pending` ticket, and records `failure_kind = "timeout"` in receipts.
+    fixture.state.lock().unwrap()["send_delay_ms"] = json!(400);
+    let out = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--compact",
+            binding_path.to_str().unwrap(),
+            msg_path.to_str().unwrap(),
+        ],
+        &[(message::CORE_SEND_TIMEOUT_ENV, "150")],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("core RPC terminal.send timed out after 150ms waiting for response"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("Resource temporarily unavailable"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("os error 11"), "{stderr}");
+
+    let pending = pending_ticket_files(fixture.dir.path());
+    assert_eq!(pending.len(), 1);
+    let report = message::query(&binding_path, &binding, "-issue-135-timeout").unwrap();
+    assert_eq!(report.delivery.status, "unconfirmed");
+    assert_eq!(report.delivery.failure_kind.as_deref(), Some("timeout"));
+
+    // Now reconcile via CLI after aging past draft_wait (>= 65s): supports `--` for `-`-prefixed ID.
+    backdate_pending(&pending[0], 70_000);
+    let rec = run_cli_with_env(
+        &[
+            "message",
+            "reconcile",
+            "--compact",
+            "--",
+            binding_path.to_str().unwrap(),
+            "-issue-135-timeout",
+        ],
+        &[],
+    );
+    assert!(
+        rec.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    let stdout = String::from_utf8(rec.stdout).unwrap();
+    assert!(stdout.contains("已安全撤销孤儿票据"), "{stdout}");
+    assert!(stdout.contains("回执已记录"), "{stdout}");
+    assert!(pending_ticket_files(fixture.dir.path()).is_empty());
+
+    // Query preserves historical unconfirmed fact while surfacing `ticket_revoked`.
+    let after = message::query(&binding_path, &binding, "-issue-135-timeout").unwrap();
+    assert_eq!(after.delivery.status, "ticket_revoked");
+    assert!(after.delivery.had_unconfirmed);
+    assert_eq!(after.delivery.receipts.len(), 2);
+    let compact_query = message::format_query_compact(&after);
+    assert!(compact_query.contains("历史未确认"), "{compact_query}");
+
+    // At-most-once: late Hook arrival for the cancelled ticket terminates without releasing body.
+    let ticket = fixture.sends()[0]["text"].as_str().unwrap().to_owned();
+    let late = agy_hook::callback(
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        "native-worker",
+        &ticket,
+    );
+    assert_eq!(late["terminationBehavior"], "terminate");
+}
+
+#[test]
+fn core_send_succeeds_when_delay_fits_within_configured_timeout() {
+    let fixture = Fixture::new();
+    let binding = fixture.bind();
+    let binding_path = write_binding_file(&fixture, &binding, "ok-binding.json");
+    let msg_path = fixture.dir.path().join("ok-msg.json");
+    fs::write(&msg_path, serde_json::to_vec(&request()).unwrap()).unwrap();
+    fixture.state.lock().unwrap()["send_delay_ms"] = json!(80);
+
+    let out = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--json",
+            binding_path.to_str().unwrap(),
+            msg_path.to_str().unwrap(),
+        ],
+        &[(message::CORE_SEND_TIMEOUT_ENV, "2000")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["transport"], "accepted");
+}
+
+fn plant_orphan_ticket(
+    fixture: &Fixture,
+    binding: &Binding,
+    id: &str,
+    age_ms: u64,
+) -> (std::path::PathBuf, String) {
+    set_antigravity_status(fixture, "working");
+    let msg = Message {
+        id: id.into(),
+        ..request()
+    };
+    let receipt = message::send(binding, &msg, &ShortWindow).unwrap();
+    assert_eq!(receipt.transport, "ticket-queued");
+    let ticket = fixture.sends().last().unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token = ticket.strip_prefix("CM-").unwrap();
+    let path = fixture
+        .dir
+        .path()
+        .join(message::antigravity::TICKET_DIRECTORY)
+        .join(format!("{token}.pending"));
+    if age_ms > 0 {
+        backdate_pending(&path, age_ms);
+    }
+    (path, ticket)
+}
+
+#[test]
+fn core_reconcile_refuses_unsafe_states_and_handles_done_and_readonly_audit() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    let binding_path = write_binding_file(&fixture, &binding, "rec-binding.json");
+
+    // Missing ticket directory / missing ticket fails cleanly.
+    let no_dir_err = message::reconcile(&binding_path, &binding, "missing-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        no_dir_err.contains("no pending Antigravity ticket"),
+        "{no_dir_err}"
+    );
+
+    let (pending_path, _ticket) = plant_orphan_ticket(&fixture, &binding, "rec-guard-1", 0);
+
+    // Fresh ticket (< 65s) is refused.
+    let fresh = message::reconcile(&binding_path, &binding, "rec-guard-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(fresh.contains("draft_wait"), "{fresh}");
+    assert!(pending_path.exists());
+
+    backdate_pending(&pending_path, 70_000);
+
+    // Working, blocked, unknown, unreported, and non-live states are all refused.
+    for (reported, state, term_state, needle) in [
+        (true, "working", "live", "working"),
+        (true, "blocked", "live", "blocked"),
+        (true, "mystery", "live", "unknown"),
+        (false, "idle", "live", "no native status report"),
+        (true, "idle", "finished", "not live"),
+    ] {
+        {
+            let mut doc = fixture.state.lock().unwrap();
+            doc["t1"]["state"] = json!(term_state);
+            doc["t1"]["reported"] = json!(reported);
+            doc["t1"]["status"] = json!({"app": "agy", "state": state});
+        }
+        let err = message::reconcile(&binding_path, &binding, "rec-guard-1", &Native)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(needle), "{state}: {err}");
+        assert!(pending_path.exists());
+    }
+
+    // Restore live + done; active PreInvocation still refuses.
+    {
+        let mut doc = fixture.state.lock().unwrap();
+        doc["t1"]["state"] = json!("live");
+        doc["t1"]["reported"] = json!(true);
+        doc["t1"]["status"] = json!({"app": "agy", "state": "done"});
+    }
+    assert_eq!(
+        agy_hook::callback(
+            fixture.dir.path(),
+            &binding.worker.context.instance,
+            "native-worker",
+            "ordinary prompt"
+        ),
+        json!({})
+    );
+    let active_err = message::reconcile(&binding_path, &binding, "rec-guard-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(active_err.contains("PreInvocation"), "{active_err}");
+    assert!(pending_path.exists());
+
+    // Record idle Stop to clear in-flight PreInvocation.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let stop = json!({
+        "conversationId": "native-worker",
+        "cwd": fixture.dir.path().canonicalize().unwrap(),
+        "hookEventName": "Stop",
+        "fullyIdle": true
+    });
+    let outcome = crewmoor::feedback::process_hook_event(
+        "antigravity",
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        &serde_json::to_vec(&stop).unwrap(),
+        &Native,
+    );
+    assert!(outcome.recorded);
+
+    // Read-only binding directory: ticket is still atomically revoked, receipt_recorded=false.
+    use std::os::unix::fs::PermissionsExt;
+    let ro_dir = fixture.dir.path().join("readonly-binding");
+    fs::create_dir(&ro_dir).unwrap();
+    let ro_binding = ro_dir.join("binding.json");
+    fs::write(&ro_binding, serde_json::to_vec(&binding).unwrap()).unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let out = run_cli_with_env(
+        &[
+            "message",
+            "reconcile",
+            "--json",
+            ro_binding.to_str().unwrap(),
+            "rec-guard-1",
+        ],
+        &[],
+    );
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["terminal_state"], "done");
+    assert_eq!(doc["receipt_recorded"], false);
+    assert!(doc["receipt_error"].as_str().is_some());
+    assert!(!pending_path.exists());
+    let report: message::ReconcileReport = message::ReconcileReport {
+        team: binding.team.clone(),
+        message_id: "rec-guard-1".into(),
+        from: "dispatcher".into(),
+        to: "worker".into(),
+        recipient_instance: binding.worker.context.instance.clone(),
+        expected_conversation_id: "native-worker".into(),
+        handle: "t1".into(),
+        ticket_token: "a".repeat(32),
+        created_ms: 1,
+        revoked_ms: 70_001,
+        elapsed_ms: 70_000,
+        required_wait_ms: 65_000,
+        terminal_state: "done".into(),
+        receipt_recorded: false,
+        receipt_error: Some("ro".into()),
+        note: "test",
+    };
+    assert!(message::format_reconcile_compact(&report).contains("回执未写入"));
+}
+
+struct RaceOnGet<F> {
+    action: std::cell::RefCell<Option<F>>,
+}
+impl<F: FnOnce()> Transport for RaceOnGet<F> {
+    fn call(
+        &self,
+        config: &message::Config,
+        args: &[String],
+    ) -> crewmoor::Result<serde_json::Value> {
+        let reply = Native.call(config, args)?;
+        if args.first().map(String::as_str) == Some("get")
+            && let Some(action) = self.action.borrow_mut().take()
+        {
+            action();
+        }
+        Ok(reply)
+    }
+}
+
+#[test]
+fn core_reconcile_detects_concurrent_claim_ambiguity_and_halted_session() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    let binding_path = write_binding_file(&fixture, &binding, "race-binding.json");
+
+    // 1. Multiple pending tickets for same message_id -> refused as ambiguous.
+    let (p1, _) = plant_orphan_ticket(&fixture, &binding, "dup-id", 70_000);
+    let (p2, _) = plant_orphan_ticket(&fixture, &binding, "dup-id", 70_000);
+    set_antigravity_status(&fixture, "idle");
+    let dup_err = message::reconcile(&binding_path, &binding, "dup-id", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(dup_err.contains("multiple pending"), "{dup_err}");
+    fs::remove_file(p1).unwrap();
+    fs::remove_file(p2).unwrap();
+
+    // 2. Concurrent Hook injection during verify -> stopped by in-flight PreInvocation (or concurrent claim), never revoked.
+    let (p_inj, t_inj) = plant_orphan_ticket(&fixture, &binding, "race-inj", 70_000);
+    set_antigravity_status(&fixture, "idle");
+    let reg = fixture.dir.path().to_path_buf();
+    let inst = binding.worker.context.instance.clone();
+    let race_inj = RaceOnGet {
+        action: std::cell::RefCell::new(Some(move || {
+            let reply = agy_hook::callback(&reg, &inst, "native-worker", &t_inj);
+            assert!(reply["injectSteps"].is_array());
+        })),
+    };
+    let inj_err = message::reconcile(&binding_path, &binding, "race-inj", &race_inj)
+        .unwrap_err()
+        .to_string();
+    assert!(inj_err.contains("PreInvocation"), "{inj_err}");
+    assert!(!p_inj.exists());
+
+    // Clear the turn started by the injected ticket so subsequent checks run cleanly.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let stop = json!({
+        "conversationId": "native-worker",
+        "cwd": fixture.dir.path().canonicalize().unwrap(),
+        "hookEventName": "Stop",
+        "fullyIdle": true
+    });
+    assert!(
+        crewmoor::feedback::process_hook_event(
+            "antigravity",
+            fixture.dir.path(),
+            &binding.worker.context.instance,
+            &serde_json::to_vec(&stop).unwrap(),
+            &Native,
+        )
+        .recorded
+    );
+
+    // 2b. Concurrent .pending -> .injected settlement without writing invocation -> reports already claimed and injected.
+    let (p_inj2, _) = plant_orphan_ticket(&fixture, &binding, "race-inj-2", 70_000);
+    set_antigravity_status(&fixture, "idle");
+    let p_inj2_clone = p_inj2.clone();
+    let race_inj2 = RaceOnGet {
+        action: std::cell::RefCell::new(Some(move || {
+            fs::rename(&p_inj2_clone, p_inj2_clone.with_extension("injected")).unwrap();
+        })),
+    };
+    let inj2_err = message::reconcile(&binding_path, &binding, "race-inj-2", &race_inj2)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        inj2_err.contains("already claimed and injected"),
+        "{inj2_err}"
+    );
+
+    // 3. Concurrent external removal -> reports disappeared concurrently.
+    let (p_gone, _) = plant_orphan_ticket(&fixture, &binding, "race-gone", 70_000);
+    set_antigravity_status(&fixture, "idle");
+    let p_gone_clone = p_gone.clone();
+    let race_gone = RaceOnGet {
+        action: std::cell::RefCell::new(Some(move || {
+            fs::remove_file(&p_gone_clone).unwrap();
+        })),
+    };
+    let gone_err = message::reconcile(&binding_path, &binding, "race-gone", &race_gone)
+        .unwrap_err()
+        .to_string();
+    assert!(gone_err.contains("disappeared concurrently"), "{gone_err}");
+
+    // 4. Concurrent refusal -> reports already settled concurrently.
+    let (p_ref, _) = plant_orphan_ticket(&fixture, &binding, "race-ref", 70_000);
+    set_antigravity_status(&fixture, "idle");
+    let p_ref_clone = p_ref.clone();
+    let race_ref = RaceOnGet {
+        action: std::cell::RefCell::new(Some(move || {
+            fs::rename(&p_ref_clone, p_ref_clone.with_extension("refused")).unwrap();
+        })),
+    };
+    let ref_err = message::reconcile(&binding_path, &binding, "race-ref", &race_ref)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ref_err.contains("already settled concurrently"),
+        "{ref_err}"
+    );
+
+    // 5. Halted session refuses reconciliation while keeping `.pending` untouched.
+    let (p_halt, _) = plant_orphan_ticket(&fixture, &binding, "race-halt", 70_000);
+    set_antigravity_status(&fixture, "idle");
+    let changed = json!({
+        "conversationId": "other-conv",
+        "cwd": fixture.dir.path().canonicalize().unwrap(),
+        "hookEventName": "Stop",
+        "fullyIdle": true
+    });
+    let _ = crewmoor::feedback::ingest(
+        fixture.dir.path(),
+        &binding.worker.context.instance,
+        &crewmoor::config::AgentKind::Antigravity,
+        &serde_json::to_vec(&changed).unwrap(),
+    );
+    let halt_err = message::reconcile(&binding_path, &binding, "race-halt", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(halt_err.contains("halted"), "{halt_err}");
+    assert!(p_halt.exists());
+}
+
+#[test]
+fn core_reconcile_honors_long_draft_wait_config_and_records_post_unlink_revoked_ms() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    let binding_path = write_binding_file(&fixture, &binding, "long-wait-binding.json");
+    let (pending_path, _) = plant_orphan_ticket(&fixture, &binding, "long-wait-1", 70_000);
+    set_antigravity_status(&fixture, "idle");
+
+    // Configure herdr-core draft_wait = 7200s via XDG_CONFIG_HOME: 70s-old ticket MUST be refused.
+    let xdg = fixture.dir.path().join("xdg");
+    let hc_dir = xdg.join("herdr-core");
+    fs::create_dir_all(&hc_dir).unwrap();
+    fs::write(hc_dir.join("config.toml"), "draft_wait = 7200\n").unwrap();
+    let refused = run_cli_with_env(
+        &[
+            "message",
+            "reconcile",
+            "--json",
+            binding_path.to_str().unwrap(),
+            "long-wait-1",
+        ],
+        &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())],
+    );
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("7205s"), "{stderr}");
+    assert!(pending_path.exists());
+
+    // Measure post-RPC timestamp to prove `revoked_ms` is captured AFTER atomic unlink, not before RPCs.
+    let post_rpc_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let post_rpc_clone = std::sync::Arc::clone(&post_rpc_ms);
+    let slow_get = RaceOnGet {
+        action: std::cell::RefCell::new(Some(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            post_rpc_clone.store(now, std::sync::atomic::Ordering::SeqCst);
+        })),
+    };
+    let report = message::reconcile(&binding_path, &binding, "long-wait-1", &slow_get).unwrap();
+    let rpc_done = post_rpc_ms.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(rpc_done > 0);
+    assert!(
+        report.revoked_ms >= rpc_done,
+        "revoked_ms ({}) must be captured after RPCs/unlink ({rpc_done})",
+        report.revoked_ms
+    );
+    assert!(!pending_path.exists());
+}
+
+#[test]
+fn core_send_fails_closed_before_submit_on_invalid_or_oversized_herdr_core_config() {
+    // 1. Plain Core send fails closed before submitting on oversized (> 4 MiB) config,
+    // records `rejected_before_submit` (`core_not_submitted`), and recovers with env override.
+    let plain = Fixture::new();
+    let plain_binding = plain.bind();
+    let plain_binding_path = write_binding_file(&plain, &plain_binding, "plain-cfg-binding.json");
+    let plain_msg_path = plain.dir.path().join("plain-cfg-msg.json");
+    let plain_msg = Message {
+        id: "cfg-fail-plain".into(),
+        ..request()
+    };
+    fs::write(&plain_msg_path, serde_json::to_vec(&plain_msg).unwrap()).unwrap();
+
+    let xdg = plain.dir.path().join("xdg-bad");
+    let hc_dir = xdg.join("herdr-core");
+    fs::create_dir_all(&hc_dir).unwrap();
+    fs::write(hc_dir.join("config.toml"), vec![b'#'; 4 * 1024 * 1024 + 32]).unwrap();
+
+    let denied = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--compact",
+            plain_binding_path.to_str().unwrap(),
+            plain_msg_path.to_str().unwrap(),
+        ],
+        &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())],
+    );
+    assert!(!denied.status.success());
+    let stderr = String::from_utf8(denied.stderr).unwrap();
+    assert!(stderr.contains("已拒绝"), "{stderr}");
+    assert!(!stderr.contains("结果未确认"), "{stderr}");
+    assert!(stderr.contains(message::CORE_SEND_TIMEOUT_ENV), "{stderr}");
+    assert!(plain.sends().is_empty());
+    let q_plain = message::query(&plain_binding_path, &plain_binding, "cfg-fail-plain").unwrap();
+    assert_eq!(q_plain.delivery.status, "rejected_before_submit");
+    assert_eq!(
+        q_plain.delivery.failure_kind.as_deref(),
+        Some("core_not_submitted")
+    );
+
+    let recovered = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--json",
+            plain_binding_path.to_str().unwrap(),
+            plain_msg_path.to_str().unwrap(),
+        ],
+        &[
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            (message::CORE_SEND_TIMEOUT_ENV, "2000"),
+        ],
+    );
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_eq!(plain.sends().len(), 1);
+
+    // 2. Antigravity Core send fails closed before submit on invalid config, revokes ticket
+    // cleanly (zero orphan `.pending` left behind), and records `rejected_before_submit`.
+    let agy = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let agy_binding = agy.bind();
+    set_antigravity_status(&agy, "idle");
+    let agy_binding_path = write_binding_file(&agy, &agy_binding, "agy-cfg-binding.json");
+    let agy_msg_path = agy.dir.path().join("agy-cfg-msg.json");
+    let agy_msg = Message {
+        id: "cfg-fail-agy".into(),
+        ..request()
+    };
+    fs::write(&agy_msg_path, serde_json::to_vec(&agy_msg).unwrap()).unwrap();
+
+    fs::write(hc_dir.join("config.toml"), "draft_wait = \"broken\"\n").unwrap();
+    let agy_denied = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--compact",
+            agy_binding_path.to_str().unwrap(),
+            agy_msg_path.to_str().unwrap(),
+        ],
+        &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())],
+    );
+    assert!(!agy_denied.status.success());
+    let agy_stderr = String::from_utf8(agy_denied.stderr).unwrap();
+    assert!(agy_stderr.contains("已拒绝"), "{agy_stderr}");
+    assert!(!agy_stderr.contains("结果未确认"), "{agy_stderr}");
+    assert!(agy_stderr.contains("task not released"), "{agy_stderr}");
+    assert!(
+        agy_stderr.contains(message::CORE_SEND_TIMEOUT_ENV),
+        "{agy_stderr}"
+    );
+    assert!(agy.sends().is_empty());
+    assert!(pending_ticket_files(agy.dir.path()).is_empty());
+    let q_agy = message::query(&agy_binding_path, &agy_binding, "cfg-fail-agy").unwrap();
+    assert_eq!(q_agy.delivery.status, "rejected_before_submit");
+    assert_eq!(
+        q_agy.delivery.failure_kind.as_deref(),
+        Some("core_not_submitted")
+    );
+
+    // Explicit CREWMOOR_CORE_SEND_TIMEOUT_MS bypasses bad config and reaches core terminal.send.
+    agy.state.lock().unwrap()["mode"] = json!("blocked");
+    let agy_override = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--compact",
+            agy_binding_path.to_str().unwrap(),
+            agy_msg_path.to_str().unwrap(),
+        ],
+        &[
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            (message::CORE_SEND_TIMEOUT_ENV, "2000"),
+        ],
+    );
+    assert!(!agy_override.status.success());
+    let override_err = String::from_utf8(agy_override.stderr).unwrap();
+    assert!(
+        override_err.contains("native dialog needs attention"),
+        "{override_err}"
+    );
+    assert_eq!(agy.sends().len(), 1);
+    assert!(pending_ticket_files(agy.dir.path()).is_empty());
+}

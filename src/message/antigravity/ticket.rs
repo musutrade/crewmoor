@@ -41,6 +41,9 @@ const WRITE_UNCONFIRMED: &str =
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pending {
+    /// Bound sender feedback instance UUID recorded at send time (absent in pre-#135 tickets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sender_instance: Option<String>,
     pub(super) recipient_instance: String,
     pub(super) expected_conversation_id: String,
     pub(super) message_id: String,
@@ -274,7 +277,7 @@ fn open_pending_match(path: &Path, instance: &str) -> Result<bool> {
     }
 }
 
-fn pending_is_regular(path: &Path) -> Result<bool> {
+pub(super) fn pending_is_regular(path: &Path) -> Result<bool> {
     match fs::metadata(path) {
         Ok(meta) => require_pending_regular(&meta),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -351,7 +354,7 @@ fn read_pending(path: &Path) -> Result<Pending> {
     parse_pending(fs::File::open(path)?)
 }
 
-fn read_pending_if_present(path: &Path) -> Result<Option<Pending>> {
+pub(super) fn read_pending_if_present(path: &Path) -> Result<Option<Pending>> {
     match fs::File::open(path) {
         Ok(file) => Ok(Some(parse_pending(file)?)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

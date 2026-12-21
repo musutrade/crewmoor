@@ -1399,3 +1399,213 @@ fn tui_post_spawn_ambiguous_outcomes_keep_pending_ticket_and_pre_spawn_revokes()
         .collect();
     assert!(pending.is_empty());
 }
+
+fn backdate_pending_ticket(path: &Path, age_ms: u64) {
+    let mut record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let created = record["created_ms"].as_u64().unwrap();
+    record["created_ms"] = json!(created.saturating_sub(age_ms));
+    fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+#[test]
+fn tui_reconcile_verifies_wait_idle_and_pre_invocation_before_atomic_revocation() {
+    let fixture = Fixture::new("working");
+    let binding_path = fixture.registry().join("binding.json");
+    fs::write(&binding_path, serde_json::to_vec(&fixture.binding).unwrap()).unwrap();
+
+    // Queue one pending ticket while working.
+    let queued = fixture.send("tui-rec-1", &Clock::new(20, 600_000)).unwrap();
+    assert_eq!(queued.transport, "ticket-queued");
+    let ticket = fixture.last_ticket();
+    let pending_path = fixture.files(&ticket, "pending");
+    assert!(pending_path.exists());
+
+    // 1. Fresh ticket (< 15s) is refused.
+    let fresh_err = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(fresh_err.contains("draft_wait"), "{fresh_err}");
+    assert!(pending_path.exists());
+
+    // Age the ticket past the 15s TUI wait window.
+    backdate_pending_ticket(&pending_path, 20_000);
+
+    // 2. Native working status refuses reconciliation.
+    let working_err = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(working_err.contains("working"), "{working_err}");
+    assert!(pending_path.exists());
+
+    // 3. Switch to native idle, but active PreInvocation still refuses reconciliation.
+    fixture.set(
+        "w1:p1",
+        json!({"agent":"agy","pane_id":"w1:p1","terminal_id":"one","workspace_id":"w1",
+            "agent_status":"idle","screen_detection_skipped":true}),
+    );
+    assert_eq!(fixture.claim(CONVERSATION, "turn in flight"), json!({}));
+    let active_err = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(active_err.contains("PreInvocation"), "{active_err}");
+    assert!(pending_path.exists());
+
+    // 4. Non-idle Stop still refuses reconciliation.
+    send_stop(&fixture, Some(false), Some(true), Some(1));
+    let non_idle_err = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(non_idle_err.contains("fullyIdle=true"), "{non_idle_err}");
+    assert!(pending_path.exists());
+
+    // 5. Idle Stop clears in-flight PreInvocation -> reconcile atomically revokes and records receipt.
+    send_stop(&fixture, Some(true), Some(false), Some(1));
+    let report = message::reconcile(&binding_path, &fixture.binding, "tui-rec-1", &Native).unwrap();
+    assert_eq!(report.from, "worker");
+    assert_eq!(report.to, "dispatcher");
+    assert_eq!(report.terminal_state, "idle");
+    assert!(report.receipt_recorded);
+    assert!(!pending_path.exists());
+    // At-most-once: late Hook arrival terminates without releasing the body.
+    terminated(&fixture.claim(CONVERSATION, &ticket));
+
+    let queried = message::query(&binding_path, &fixture.binding, "tui-rec-1").unwrap();
+    assert_eq!(queried.delivery.status, "ticket_revoked");
+    assert_eq!(
+        queried.delivery.failure_kind.as_deref(),
+        Some("orphan_ticket_revoked")
+    );
+    let compact = message::format_query_compact(&queried);
+    assert!(compact.contains("安全对账撤销"), "{compact}");
+}
+
+#[test]
+fn tui_screen_detected_reconcile_requires_native_idle_stop_hook() {
+    let fixture = Fixture::screen("idle");
+    let binding_path = fixture.registry().join("binding.json");
+    fs::write(&binding_path, serde_json::to_vec(&fixture.binding).unwrap()).unwrap();
+
+    assert_eq!(fixture.claim(CONVERSATION, "turn 1"), json!({}));
+    fixture
+        .send("tui-hook-rec", &Clock::new(20, 600_000))
+        .unwrap();
+    let ticket = fixture.last_ticket();
+    let pending_path = fixture.files(&ticket, "pending");
+    backdate_pending_ticket(&pending_path, 20_000);
+
+    // Without native Stop, screen-detected idle is unknown -> refused.
+    let unknown_err = message::reconcile(&binding_path, &fixture.binding, "tui-hook-rec", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(unknown_err.contains("unknown"), "{unknown_err}");
+    assert!(pending_path.exists());
+
+    // Native idle Stop proves idle -> reconcile succeeds with hook-idle state.
+    send_stop(&fixture, Some(true), Some(false), Some(1));
+    let report =
+        message::reconcile(&binding_path, &fixture.binding, "tui-hook-rec", &Native).unwrap();
+    assert_eq!(report.terminal_state, "hook-idle");
+    assert!(!pending_path.exists());
+}
+
+#[test]
+fn shared_dispatcher_reconcile_rejects_wrong_binding_and_legacy_tickets() {
+    let fixture = Fixture::new("working");
+    let binding_a_path = fixture.registry().join("binding-a.json");
+    fs::write(
+        &binding_a_path,
+        serde_json::to_vec(&fixture.binding).unwrap(),
+    )
+    .unwrap();
+
+    // Register a second worker B sharing the exact same Antigravity dispatcher D and registry.
+    let worker_b = register(
+        fixture.registry(),
+        "worker-b",
+        AgentKind::Codex,
+        "worker-b-session",
+    );
+    let spawned_b = agents::Agents::spawn(fixture.registry(), &[("w1:p3", "codex")]);
+    let state_path = fixture.binding.config.socket.with_extension("json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["w1:p3"] = json!({
+        "agent": "codex",
+        "pane_id": "w1:p3",
+        "terminal_id": "three",
+        "workspace_id": "w1",
+        "agent_session": {"kind": "id", "value": "worker-b-session"},
+        "agent_status": "working"
+    });
+    for (k, v) in spawned_b.processes().as_object().unwrap() {
+        state["processes"][k] = v.clone();
+    }
+    fs::write(&state_path, state.to_string()).unwrap();
+
+    let mut config_b: Config =
+        serde_json::from_value(serde_json::to_value(&fixture.binding.config).unwrap()).unwrap();
+    config_b.worker = Peer {
+        instance: worker_b,
+        handle: "w1:p3".into(),
+        agent_executable: Some(agents::EXECUTABLE.into()),
+        launch: None,
+    };
+    let binding_b = Binding::bind(config_b, &Native).unwrap();
+    let binding_b_path = fixture.registry().join("binding-b.json");
+    fs::write(&binding_b_path, serde_json::to_vec(&binding_b).unwrap()).unwrap();
+
+    // Worker A sends a ticket to shared dispatcher D, then D becomes idle.
+    let queued = fixture.send("shared-x", &Clock::new(20, 600_000)).unwrap();
+    assert_eq!(queued.transport, "ticket-queued");
+    let ticket = fixture.last_ticket();
+    let pending_path = fixture.files(&ticket, "pending");
+    backdate_pending_ticket(&pending_path, 20_000);
+    fixture.set(
+        "w1:p1",
+        json!({"agent":"agy","pane_id":"w1:p1","terminal_id":"one","workspace_id":"w1",
+            "agent_status":"idle","screen_detection_skipped":true}),
+    );
+
+    // Wrong binding B-D MUST NOT match/revoke A-D's ticket or forge a receipt.
+    let wrong_err = message::reconcile(&binding_b_path, &binding_b, "shared-x", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        wrong_err.contains("no pending Antigravity ticket"),
+        "{wrong_err}"
+    );
+    assert!(pending_path.exists());
+    assert!(!message::receipt_log_path(&binding_b_path).unwrap().exists());
+    assert!(!message::receipt_log_path(&binding_a_path).unwrap().exists());
+
+    // Correct binding A-D reconciles and records the receipt ONLY on A-D.
+    let ok = message::reconcile(&binding_a_path, &fixture.binding, "shared-x", &Native).unwrap();
+    assert_eq!(ok.from, "worker");
+    assert_eq!(ok.to, "dispatcher");
+    assert!(ok.receipt_recorded);
+    assert!(!pending_path.exists());
+    assert!(!message::receipt_log_path(&binding_b_path).unwrap().exists());
+    let q_a = message::query(&binding_a_path, &fixture.binding, "shared-x").unwrap();
+    assert_eq!(q_a.delivery.status, "ticket_revoked");
+
+    // Legacy ticket lacking `sender_instance` provenance MUST be refused.
+    let legacy_path = fixture
+        .tickets()
+        .join(format!("{}.pending", "e".repeat(32)));
+    let legacy = json!({
+        "recipient_instance": fixture.instance(),
+        "expected_conversation_id": CONVERSATION,
+        "message_id": "legacy-x",
+        "envelope": "{}",
+        "created_ms": 1,
+        "expires_ms": u64::MAX
+    });
+    fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let legacy_err = message::reconcile(&binding_a_path, &fixture.binding, "legacy-x", &Native)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        legacy_err.contains("lacks sender instance provenance"),
+        "{legacy_err}"
+    );
+    assert!(legacy_path.exists());
+}
