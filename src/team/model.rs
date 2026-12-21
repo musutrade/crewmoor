@@ -75,6 +75,9 @@ pub struct Role {
     /// Explicitly pass native session-only folder trust for `cwd` (Antigravity/Codex).
     #[serde(default, skip_serializing_if = "crate::config::is_false")]
     pub trust_cwd: bool,
+    /// Antigravity-only per-session `AGY_CLI_AUTO_COMPACT_OVERRIDE` value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_override: Option<String>,
 }
 /// Placement the dispatcher's launch returns for the later roles of the same team.
 #[derive(Default)]
@@ -148,15 +151,7 @@ impl Team {
     /// Role names become path components; validate names and reminders before any write.
     fn validate_role_schemas(&self) -> Result<()> {
         for role in &self.roles {
-            crate::config::name(&role.role)
-                .map_err(|error| format!("role {:?} name invalid: {error}", role.role))?;
-            message::validate_constraint(role.message_constraint.as_deref()).map_err(|error| {
-                format!("role {} message_constraint invalid: {error}", role.role)
-            })?;
-            if role.trust_cwd {
-                crate::config::validate_trust_cwd(&role.agent, &role.agent_args, &role.cwd)
-                    .map_err(|error| format!("role {} trust_cwd invalid: {error}", role.role))?;
-            }
+            validate_role_schema(role)?;
         }
         crate::config::name(&self.dispatcher)
     }
@@ -297,6 +292,7 @@ impl Team {
             team_project: shared.project.clone(),
             trust_cwd: role.trust_cwd,
             defer_initial_prompt: false,
+            auto_compact_override: role.auto_compact_override.clone(),
         })
     }
     /// After the dispatcher starts: its new TUI workspace, or its auto-placed core
@@ -332,4 +328,25 @@ impl Team {
             native_session_id: None,
         }
     }
+}
+
+fn validate_role_schema(role: &Role) -> Result<()> {
+    crate::config::name(&role.role)
+        .map_err(|error| format!("role {:?} name invalid: {error}", role.role))?;
+    message::validate_constraint(role.message_constraint.as_deref())
+        .map_err(|error| format!("role {} message_constraint invalid: {error}", role.role))?;
+    validate_role_agent_flags(role)
+}
+
+fn validate_role_agent_flags(role: &Role) -> Result<()> {
+    if role.trust_cwd {
+        crate::config::validate_trust_cwd(&role.agent, &role.agent_args, &role.cwd)
+            .map_err(|error| format!("role {} trust_cwd invalid: {error}", role.role))?;
+    }
+    if let Some(value) = &role.auto_compact_override {
+        crate::config::validate_auto_compact_override(&role.agent, value).map_err(|error| {
+            format!("role {} auto_compact_override invalid: {error}", role.role)
+        })?;
+    }
+    Ok(())
 }

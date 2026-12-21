@@ -98,9 +98,27 @@ fn existing_workspace(r: &Record, runner: &impl Runner, id: &str) -> Result<()> 
 fn env_args(r: &Record) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(instance) = &r.config.feedback_instance {
-        args.push("--env".into());
-        args.push(format!("{}={instance}", crate::feedback::INSTANCE_ENV));
+        args.extend([
+            "--env".into(),
+            format!("{}={instance}", crate::feedback::INSTANCE_ENV),
+        ]);
     }
+    append_guard_env(r, &mut args);
+    if let Some(value) = &r.config.auto_compact_override {
+        args.extend([
+            "--env".into(),
+            format!(
+                "{}={value}",
+                crate::config::ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV
+            ),
+        ]);
+    }
+    if r.config.agent == crate::config::AgentKind::OpenCode {
+        crate::opencode::prepare::workspace_env(r, &mut args);
+    }
+    args
+}
+fn append_guard_env(r: &Record, args: &mut Vec<String>) {
     if let Some(guard) = &r.config.tool_guard
         && r.config.agent != crate::config::AgentKind::OpenCode
     {
@@ -108,10 +126,6 @@ fn env_args(r: &Record) -> Vec<String> {
             args.extend(["--env".into(), format!("{key}={value}")]);
         }
     }
-    if r.config.agent == crate::config::AgentKind::OpenCode {
-        crate::opencode::prepare::workspace_env(r, &mut args);
-    }
-    args
 }
 pub fn workspace_args(r: &Record) -> Vec<String> {
     let mut args = strings(&["workspace", "create", "--cwd"]);

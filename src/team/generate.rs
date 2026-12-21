@@ -63,6 +63,8 @@ struct RoleInput {
     label: Option<String>,
     #[serde(default)]
     trust_cwd: bool,
+    #[serde(default)]
+    auto_compact_override: Option<String>,
 }
 
 struct Discovered {
@@ -232,6 +234,7 @@ fn role(input: RoleInput) -> Result<Role> {
         opencode: input.opencode,
         label: input.label,
         trust_cwd: input.trust_cwd,
+        auto_compact_override: input.auto_compact_override,
     })
 }
 fn validate_role_input(input: &RoleInput) -> Result<()> {
@@ -239,6 +242,9 @@ fn validate_role_input(input: &RoleInput) -> Result<()> {
     config::validate_args(&input.agent, &input.agent_args)?;
     if input.trust_cwd {
         config::validate_trust_cwd(&input.agent, &input.agent_args, &input.cwd)?;
+    }
+    if let Some(value) = &input.auto_compact_override {
+        config::validate_auto_compact_override(&input.agent, value)?;
     }
     config::initial_prompt(&input.agent, input.initial_prompt.as_deref())
 }

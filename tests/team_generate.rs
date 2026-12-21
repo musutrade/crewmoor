@@ -807,6 +807,42 @@ fn generation_preserves_trust_cwd_and_rejects_unsupported_agents() {
 }
 
 #[test]
+fn generation_preserves_auto_compact_override_and_rejects_invalid_or_non_antigravity() {
+    let mut f = Fixture::new();
+    let server = f.core("0.1.17", "actual-core", layout());
+    f.input["roles"][0]["agent"] = json!("antigravity");
+    f.input["roles"][0]["auto_compact_override"] = json!("120K");
+    let out = f.run(&[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+    let generated: crewmoor::team::Team =
+        toml::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    assert_eq!(
+        generated.roles[0].auto_compact_override.as_deref(),
+        Some("120K")
+    );
+    assert_eq!(generated.roles[1].auto_compact_override, None);
+
+    let mut bad_agent = Fixture::new();
+    let server = bad_agent.core("0.1.17", "actual-core", layout());
+    bad_agent.input["roles"][0]["agent"] = json!("claude");
+    bad_agent.input["roles"][0]["auto_compact_override"] = json!("120K");
+    failed(&bad_agent.run(&[]));
+    server.join().unwrap();
+
+    let mut bad_fmt = Fixture::new();
+    let server = bad_fmt.core("0.1.17", "actual-core", layout());
+    bad_fmt.input["roles"][0]["agent"] = json!("antigravity");
+    bad_fmt.input["roles"][0]["auto_compact_override"] = json!("0%");
+    failed(&bad_fmt.run(&[]));
+    server.join().unwrap();
+}
+
+#[test]
 fn generation_keeps_stable_agent_symlinks_on_path_while_canonicalizing_runtime_binary() {
     let mut f = Fixture::new();
     let versions = f.root().join("versions/a");

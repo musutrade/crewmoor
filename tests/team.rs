@@ -2946,3 +2946,8 @@ fn team_status_opencode_binding_local_identity_verified() {
 fn team_status_unpaired_fifos_do_not_block_team_status() {
     team_status_checks::unpaired_fifos_do_not_block_team_status();
 }
+
+#[test]
+fn team_status_stop_fully_idle_and_readonly_native_context_observation() {
+    team_status_checks::stop_fully_idle_and_readonly_native_context_observation();
+}

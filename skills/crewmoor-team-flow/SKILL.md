@@ -35,7 +35,9 @@ Codex/Claude 的 `initial_prompt` 使用原生交互 positional prompt，Antigra
 建立固定主 session 后使用交互子进程的 `--prompt`；都在 `team bind` 前经同一启动路径
 传递一次说明，之后才进入团队消息
 协议；core 模式同样如此，不依赖 `HERDR_ENV`。TUI / App/core 使用同一角色与消息
-约定，不在不同容器间另造 Agent 状态适配或恢复层。
+约定，不在不同容器间另造 Agent 状态适配或恢复层。Antigravity 角色还可按角色配置可选的
+`auto_compact_override`（正整数、`K`/`M` 缩写或 `1%`..`100%`），在 core/TUI 启动及 `team rotate`
+中仅向该角色子进程隔离注入 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，同时通过环境清理防止父进程/宿主泄漏到未配置角色，不修改全局环境或共享常驻服务。
 
 正文只由用户或明确授权的配置提供，不生成工具专用命令或扩大授权。CrewMoor 当前
 限制为非空/不全空白、最多 4096 UTF-8 字节、不含控制字符（含换行）、不以 `-`
@@ -147,14 +149,15 @@ dispatcher 是唯一派工者。worker 等待有效任务后执行，只按已�
 真实原生验收和 CI；不得相互代替。没有可推进事项时结束本轮，等待主动消息。
 
 - **防无声卡死（原生一次性条件看门狗与后台任务超时复查，零 `sleep` 轮询）**：
-  - 当 `dispatcher` 运行在支持原生条件定时器的客户端（如 Antigravity `schedule`）且已向 worker 派单进入等待时，应在结束本轮前挂一次性 `schedule(DurationSeconds=600~1200, TimerCondition="any", Prompt=...)`（禁 `CronExpression`/`IsDaemon`，禁 shell `sleep`；解散待命前不挂或用 `manage_task(kill)` 清理）。正常交接消息到达时定时器自动取消；仅当超时未收到任何消息被唤醒时，执行一次零写入 `crewmoor team status TEAM_DIR --json` 与 `crewmoor message query`：对未停派但长时间挂在后台任务或已 `Stop` 漏发交接的 worker 发送一条新 `id` 的简短核查消息敲醒（原发送 `unconfirmed` 时绝不原样盲重发业务请求；`halted` 或连续敲醒无响应时立即向上游配置方/用户告警）。
+  - 当 `dispatcher` 运行在支持原生条件定时器的客户端（如 Antigravity `schedule`）且已向 worker 派单进入等待时，应在结束本轮前挂一次性 `schedule(DurationSeconds=600~1200, TimerCondition="any", Prompt=...)`（禁 `CronExpression`/`IsDaemon`，禁 shell `sleep`）。**注意：`schedule(TimerCondition="any")` 仅会被子 agent 或后台任务消息自动取消，不会被终端注入的用户消息（含 `CM-` 票据）自动取消**；滞留看门狗会使最新 `Stop` 持续为 `fully_idle=false` 并阻塞外部 `crewmoor team compact`。因此 `dispatcher` 收到 worker 交接回复后，以及进入卡点、压缩或解散待命前，**必须显式调用 `manage_task(kill)` 取消该轮看门狗**。仅当超时未收到交接被看门狗唤醒时，执行一次零写入 `crewmoor team status TEAM_DIR --json` 与 `crewmoor message query`：对未停派但长时间挂在后台任务或已 `Stop` 漏发交接的 worker 发送一条新 `id` 的简短核查消息敲醒（原发送 `unconfirmed` 时绝不原样盲重发业务请求；`halted` 或连续敲醒无响应时立即向上游配置方/用户告警）。
   - Antigravity 角色调用 `run_command` 执行可能转后台的构建/测试/门禁命令时，**必须显式设置 `NotificationTimeoutSeconds`** 并对非交互命令加 `< /dev/null` 防子进程卡在等 `stdin`；收到一次性 `Background command is still running` 提醒后用 `manage_task(status)` 核查输出——停滞或卡交互立即 `manage_task(kill)`，确认仍在正常推进需继续等待时，**结束本轮前必挂 `schedule(DurationSeconds=300, TimerCondition="any")` 复查**。
+- **幻觉/伪造红线**：一旦观测到任何角色出现模型幻觉或伪造迹象（例如回复末尾异常空行续写、伪造 `CM-...` 票据、虚构交接正文或未实测的回执），**立即停派并按原请求消息 ID 执行只读 `crewmoor message query` 核账**；自动或手动上下文压缩绝不替代事实核验。
 
 ### 上下文情况报告与调度受控换班（#73）
 
 工作角色（`dev`/`audit`/`release` 等）在正常业务交接时复用既有完成报告，**在正文末尾附一段简短、有来源的本会话上下文情况**，不为换班额外生成长历史摘要或重读全量历史：
 
-- **严格区分口径**：明确标注来源文件/接口，分开写明「单次请求用量」「累计 token」「当前上下文占用」「容量上限／占用比例」，严禁混用。
+- **严格区分口径**：明确标注来源文件/接口，分开写明「单次请求用量」「累计 token」「当前上下文占用」「容量上限／占用比例」，严禁混用。`crewmoor team status --json` / `--compact` 提供零写入、有界尾读（1 MiB）的只读 `context` 字段（`scope: "single_step_native_request_fields_only"`）及 `latest_native_event.fully_idle` 三态（`true`/`false`/`null`，`--compact` 展示 `event=Stop(native-hook,fully_idle=...)`）：对 Antigravity 仅读已登记会话的 `transcript.jsonl` 尾部完整 `PLANNER_RESPONSE` 与最新 `SYSTEM/CHECKPOINT`（若 `CHECKPOINT` 晚于最新 `PLANNER_RESPONSE`，输出 `compacted_awaiting_request` 且绝不沿用压缩前旧 token 读数）；对 Codex 仅定位并尾读已登记会话的 `rollout-*-<session>.jsonl` 最新 `event_msg(token_count)` 的 `last_token_usage` 与 `model_context_window`；缺失、不可读、未覆盖 Agent 或超出有界尾读窗口一律报 `unknown`，仅代表单步原生请求字段，不声称当前占用比例或通用安全线。
 - **缺项必须写 `未知`**：没有正式可读入口、字段缺失或语义不可确认时直接写 `未知`（`unknown`），严禁模型估算数字、抓终端画面或扫描全量历史凑数。
 - **各客户端实际安装版本核查口径**（基线核查：`codex-cli 0.179.0`、`2.1.351 (Claude Code)`、`agy 1.6.0`、`opencode v2.6.1`）：
   - **Codex (`codex-cli 0.179.0`)**：从本会话原生记录 `~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-*-<session_id>.jsonl` 读取 `event_msg(token_count).payload.info.model_context_window`（容量上限；注意首行 `session_meta.context_window` 仅含 `window_id` 而无容量数值，不作上限口径）、`last_token_usage`（最近单次请求用量）与 `total_token_usage`（累计 token，非当前占用）；未产生 `token_count` 或 `model_context_window` 缺失时写 `未知`。原生 Hook 不含 token 字段。
@@ -243,7 +246,7 @@ crewmoor team stop TEAM_DIR
 
 | 场景 | 只读诊断命令 | 关键事实与边界 | 人工决策步骤 |
 | --- | --- | --- | --- |
-| Agent 长时间无响应、Hooks 无状态输出 | `crewmoor team status TEAM_DIR --compact`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 查看最后原生事件与 Antigravity 待领票据；保持 `agent_state: unknown`，严禁抓终端画面或按进程存活猜状态 | 区分未启动、待审批、运行中或静默异常；仅在用户/调度确认后人工介入 |
+| Agent 长时间无响应、Hooks 无状态输出或 `team compact` 被拒 | `crewmoor team status TEAM_DIR --compact`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 查看最后原生事件及 `Stop.fully_idle` 三态（`true`/`false`/`null`，排查是否有滞留 `schedule` 看门狗）、Antigravity 待领票据与只读有界尾读 `context`（单步原生请求字段，缺失或超窗为 `unknown`）；保持 `agent_state: unknown`，严禁抓终端画面或按进程存活猜状态 | 区分未启动、待审批、运行中、看门狗滞留（显式 `manage_task(kill)`）或静默异常；观测到幻觉/伪造迹象时立即停派并用 `crewmoor message query` 按原请求 ID 核账（压缩绝不替代核验）；仅在用户/调度确认后人工介入 |
 | `message send` 返回 `unconfirmed` | `crewmoor message query --compact -- BINDING MESSAGE_ID` | 核对同一绑定下的投递回执（`channel_accepted`/`unconfirmed`/`ticket_revoked`/`rejected_before_submit`/`no_record`）与反向关联回复；`business_completion` 恒为 `unknown` | **严禁自动重发**；保存原请求与回执并报告一次，待人工核实是否已收件再决策；若确认 Antigravity 残留孤儿 `.pending` 票据且已过 `draft_wait`（Core ≥ 65s）、目标终端非 `working` 且无在途 `PreInvocation`，可显式执行 `crewmoor message reconcile --compact -- BINDING MESSAGE_ID` 安全原子撤票并落审计回执（无需整角色 `team rotate`） |
 | `team bind` 失败或 session 不匹配 | `crewmoor team status TEAM_DIR --json`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 区分尚未注册原生 session、`binding` `partial`/`conflict`、原生 `session-rejected` 停派（`halt.status=halted`）与显式 `feedback report` 拒收 | 未注册时等待原生事件后再手动 `bind`；发生 `session-rejected` 立即停派并报告，不自动 `rebind` 或收养 |
 | core 终端状态与 record 不一致 / `process changed; refusing operation`（#62）/ 已完成日志行损坏（#61） | `crewmoor team status TEAM_DIR --json`、`crewmoor feedback show REGISTRY INSTANCE --summary`、只读核对 `record.json`/`binding.json` 与进程身份 | `#62` 核查报错中的角色/组件与 `expected(pid, start_ticks, dev:ino, exe)` vs `actual(...)`（含旧绑定缺 `dev:ino` 遇包替换 `(deleted)`，或进程/二进制确已变更）；`#61` 核对 `corrupt_line` | 保留原 `binding.json` 与日志，**严禁静默 `rebind` 或自动重发**；日志损坏显式执行 `crewmoor feedback repair REGISTRY INSTANCE`；进程/终端变更由用户或调度在确认边界选择 worker 受控换班（`crewmoor team rotate` + `team bind`）或 `crewmoor team stop` 后换新团队目录重启 |

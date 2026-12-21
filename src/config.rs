@@ -2,6 +2,9 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Antigravity CLI per-session auto-compaction threshold override environment variable.
+pub const ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Runtime {
@@ -80,6 +83,9 @@ pub struct Config {
     /// `initial_prompt` once after startup settles.
     #[serde(default, skip_serializing_if = "is_false")]
     pub defer_initial_prompt: bool,
+    /// Antigravity-only per-session `AGY_CLI_AUTO_COMPACT_OVERRIDE` value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_override: Option<String>,
 }
 pub(crate) fn is_false(value: &bool) -> bool {
     !*value
@@ -187,7 +193,18 @@ impl Config {
         self.validate_tool_guard()?;
         validate_args(&self.agent, &self.agent_args)?;
         self.validate_optional_trust()?;
+        self.validate_optional_auto_compact()?;
         initial_prompt(&self.agent, self.initial_prompt.as_deref())
+    }
+    fn validate_optional_auto_compact(&self) -> Result<()> {
+        let Some(value) = &self.auto_compact_override else {
+            return Ok(());
+        };
+        validate_auto_compact_override(&self.agent, value)?;
+        if self.runtime == Runtime::Core {
+            crate::app::check_env_program()?;
+        }
+        Ok(())
     }
     fn validate_optional_trust(&self) -> Result<()> {
         if self.trust_cwd {
@@ -453,6 +470,72 @@ fn antigravity_effort(value: Option<&String>) -> Result<()> {
         Some("low" | "medium" | "high" | "xhigh" | "max") => Ok(()),
         _ => Err("Antigravity --effort requires low, medium, high, xhigh or max".into()),
     }
+}
+pub(crate) fn validate_auto_compact_override(agent: &AgentKind, value: &str) -> Result<()> {
+    if *agent != AgentKind::Antigravity {
+        return Err("auto_compact_override is supported for antigravity only".into());
+    }
+    validate_auto_compact_value(value)
+}
+fn validate_auto_compact_value(value: &str) -> Result<()> {
+    if !is_clean_compact_token(value) {
+        return Err(auto_compact_error());
+    }
+    if let Some(pct) = value.strip_suffix('%') {
+        return validate_compact_percent(pct);
+    }
+    if let Some((num, scale)) = strip_compact_unit(value) {
+        return validate_compact_scaled(num, scale);
+    }
+    validate_compact_integer(value)
+}
+fn is_clean_compact_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+fn strip_compact_unit(value: &str) -> Option<(&str, f64)> {
+    if let Some(num) = value.strip_suffix(['k', 'K']) {
+        return Some((num, 1_000.0));
+    }
+    value.strip_suffix(['m', 'M']).map(|num| (num, 1_000_000.0))
+}
+fn validate_compact_percent(raw: &str) -> Result<()> {
+    let ok = is_ascii_digits(raw) && raw.parse::<u8>().is_ok_and(|pct| (1..=100).contains(&pct));
+    if !ok {
+        return Err(auto_compact_error());
+    }
+    Ok(())
+}
+fn validate_compact_integer(raw: &str) -> Result<()> {
+    let ok = is_ascii_digits(raw) && raw.parse::<u64>().is_ok_and(|n| n > 0);
+    if !ok {
+        return Err(auto_compact_error());
+    }
+    Ok(())
+}
+fn validate_compact_scaled(raw: &str, scale: f64) -> Result<()> {
+    let ok = is_positive_decimal_text(raw)
+        && raw
+            .parse::<f64>()
+            .is_ok_and(|n| (n * scale).is_finite() && n * scale >= 1.0);
+    if !ok {
+        return Err(auto_compact_error());
+    }
+    Ok(())
+}
+fn is_positive_decimal_text(raw: &str) -> bool {
+    match raw.split_once('.') {
+        None => is_ascii_digits(raw),
+        Some((head, tail)) => is_ascii_digits(head) && is_ascii_digits(tail),
+    }
+}
+fn is_ascii_digits(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
+}
+fn auto_compact_error() -> Box<dyn std::error::Error> {
+    "auto_compact_override must be a positive integer, positive K/M shorthand (e.g. 120K, 0.5M), or 1%..100%"
+        .into()
 }
 pub(crate) fn validate_trust_cwd(
     agent: &AgentKind,

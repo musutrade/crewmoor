@@ -2,6 +2,7 @@
 use super::{
     Role, Team, launch_root, role_dir,
     status_checks::{PeerSnapshot, inspect_binding, inspect_session_store},
+    status_context::{ContextSummary, format_compact_context, inspect_role_context},
 };
 use crate::{
     Result,
@@ -47,6 +48,7 @@ pub struct RoleStatus {
     pub launch: LaunchSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback: Option<FeedbackSummary>,
+    pub context: ContextSummary,
     pub binding: BindingSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_pending_tickets: Option<PendingTicketsSummary>,
@@ -427,6 +429,7 @@ fn inspect_role(
     );
     let feedback = load_role_feedback(team, context.as_ref(), &mut errors);
     let session = feedback.as_ref().and_then(|f| f.native_session.as_deref());
+    let role_context = inspect_role_context(&role.agent, session);
     let worker_peer = PeerSnapshot {
         context: context.as_ref(),
         handle: launch.handle.as_deref(),
@@ -451,6 +454,7 @@ fn inspect_role(
         instance: context.map(|ctx| ctx.instance),
         launch,
         feedback,
+        context: role_context,
         binding,
         antigravity_pending_tickets: tickets,
         session_store: store,
@@ -774,7 +778,7 @@ fn format_role_line(role: &RoleStatus) -> String {
     let handle = role.launch.handle.as_deref().unwrap_or("-");
     let phase = compact_phase(&role.launch);
     let session = role_session(role).unwrap_or("-");
-    let event = compact_event(role.feedback.as_ref());
+    let event = compact_event(&role.agent, role.feedback.as_ref());
     let halt = role.feedback.as_ref().map_or("-", |f| f.halt.status);
     let mut line = format!(
         "{} ({agent}) handle={handle} phase={phase} session={session} event={event} halt={halt} binding={}",
@@ -792,6 +796,7 @@ fn append_optional_fields(line: &mut String, role: &RoleStatus) {
     if let Some(tickets) = &role.antigravity_pending_tickets {
         line.push_str(&format!(" tickets={}", tickets.status));
     }
+    line.push_str(&format!(" ctx={}", format_compact_context(&role.context)));
     append_feedback_flags(line, role.feedback.as_ref());
     append_role_errors(line, &role.errors);
 }
@@ -839,11 +844,29 @@ fn role_session(role: &RoleStatus) -> Option<&str> {
     role.feedback.as_ref()?.native_session.as_deref()
 }
 
-fn compact_event(feedback: Option<&FeedbackSummary>) -> String {
+fn compact_event(agent: &AgentKind, feedback: Option<&FeedbackSummary>) -> String {
     let Some(event) = feedback.and_then(|f| f.latest_native_event.as_ref()) else {
         return "none".into();
     };
-    format!("{}({})", event.event, event.source)
+    match compact_stop_idle_tag(agent, event) {
+        Some(tag) => format!("{}({},{tag})", event.event, event.source),
+        None => format!("{}({})", event.event, event.source),
+    }
+}
+
+fn compact_stop_idle_tag(
+    agent: &AgentKind,
+    event: &crate::feedback::NativeEventBrief,
+) -> Option<&'static str> {
+    if event.source != "native-hook" || event.event != "Stop" {
+        return None;
+    }
+    match event.fully_idle {
+        Some(true) => Some("fully_idle=true"),
+        Some(false) => Some("fully_idle=false"),
+        None if *agent == AgentKind::Antigravity => Some("fully_idle=unknown"),
+        None => None,
+    }
 }
 
 fn compact_store(store: &SessionStoreSummary) -> String {

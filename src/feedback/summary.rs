@@ -19,6 +19,14 @@ pub struct EventBrief {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct NativeEventBrief {
+    pub event: String,
+    pub source: String,
+    pub received_ms: u64,
+    pub fully_idle: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct RejectionBrief {
     pub event: String,
     pub source: String,
@@ -71,7 +79,7 @@ pub struct FeedbackSummary {
     pub note: &'static str,
     pub native_session: Option<String>,
     pub session_registered: bool,
-    pub latest_native_event: Option<EventBrief>,
+    pub latest_native_event: Option<NativeEventBrief>,
     pub latest_business_report: Option<EventBrief>,
     pub halt: HaltSummary,
     pub latest_report_session_rejection: Option<RejectionBrief>,
@@ -90,7 +98,7 @@ struct ScanState {
     corrupt_line_count: usize,
     error: Option<String>,
     native_hook_session_rejected: bool,
-    latest_native_event: Option<EventBrief>,
+    latest_native_event: Option<NativeEventBrief>,
     latest_business_report: Option<EventBrief>,
     latest_halt_rejection: Option<RejectionBrief>,
     latest_report_session_rejection: Option<RejectionBrief>,
@@ -307,7 +315,7 @@ impl ScanState {
 
     fn observe_native(&mut self, event: &journal::Event, session: Option<&str>) {
         if session == Some(event.native_session_id.as_str()) {
-            self.latest_native_event = Some(event_brief(event));
+            self.latest_native_event = Some(native_event_brief(event));
         }
     }
 
@@ -370,6 +378,22 @@ fn event_brief(event: &journal::Event) -> EventBrief {
         source: event.source.clone(),
         received_ms: event.received_ms,
     }
+}
+
+fn native_event_brief(event: &journal::Event) -> NativeEventBrief {
+    NativeEventBrief {
+        event: event.event.clone(),
+        source: event.source.clone(),
+        received_ms: event.received_ms,
+        fully_idle: native_stop_fully_idle(event),
+    }
+}
+
+fn native_stop_fully_idle(event: &journal::Event) -> Option<bool> {
+    if event.source != "native-hook" || event.event != "Stop" {
+        return None;
+    }
+    event.native.get("fully_idle").and_then(Value::as_bool)
 }
 
 fn build_summary(

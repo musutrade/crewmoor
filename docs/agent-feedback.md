@@ -150,7 +150,8 @@ registered instances without a `TEAM_DIR`:
 - Resolves `native_session` via read-only `feedback::registered_session`
   (covering Hook `SessionStart`, OpenCode `native-api`/`native-sse`, and
   explicit registrations) and reports `latest_native_event` (event name, source,
-  and timestamp only) strictly for events matching that registered session.
+  timestamp, and tri-state `fully_idle: true|false|null` extracted strictly from
+  native Hook `Stop` events) strictly for events matching that registered session.
 - Separates halt evidence (`halt.status`: `halted` only when
   `session-rejected.flag` exists or a `native-hook` `session-rejected` record is
   present, matching `require_unchanged`; `unknown` when corrupt/unreadable data

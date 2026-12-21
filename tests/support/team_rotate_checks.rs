@@ -784,6 +784,7 @@ fn antigravity_worker_rotation_revokes_old_tickets_and_delivers_deferred_initial
     cfg.roles[1].agent_args = vec!["--model".into(), "gemini-4-neon-high".into()];
     cfg.roles[1].tool_policy = None;
     cfg.roles[1].initial_prompt = Some("Deferred Agy Init".into());
+    cfg.roles[1].auto_compact_override = Some("120K".into());
     setup.start(cfg);
 
     let old_inst = setup.instance("worker");
@@ -828,6 +829,7 @@ fn antigravity_worker_rotation_revokes_old_tickets_and_delivers_deferred_initial
         },
         &mut |cfg, root| {
             assert!(cfg.defer_initial_prompt);
+            assert_eq!(cfg.auto_compact_override.as_deref(), Some("120K"));
             setup.role_fake.borrow_mut().insert(cfg.role.clone(), 3);
             let fakes = setup.fakes.borrow();
             engine::launch(cfg, root, &fakes[3])
@@ -850,6 +852,16 @@ fn antigravity_worker_rotation_revokes_old_tickets_and_delivers_deferred_initial
     assert_eq!(
         *delivered.borrow(),
         vec![(setup.record("worker").handle, "Deferred Agy Init".into())]
+    );
+    let new_rec = setup.record("worker");
+    assert_eq!(
+        new_rec.config.auto_compact_override.as_deref(),
+        Some("120K")
+    );
+    assert!(
+        crewmoor::tui::tab_args(&new_rec, "w1")
+            .windows(2)
+            .any(|w| w == ["--env", "AGY_CLI_AUTO_COMPACT_OVERRIDE=120K"])
     );
 }
 
