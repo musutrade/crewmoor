@@ -41,6 +41,17 @@ const BOUNDED_CLAIM_WINDOW: Duration = Duration::from_secs(6);
 /// queued deliveries; `team stop` still revokes unclaimed tickets immediately.
 const TICKET_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Pre-submit error raised when an existing `herdr-core/config.toml` cannot be safely read
+/// or parsed and no explicit `CREWMOOR_CORE_SEND_TIMEOUT_MS` override was supplied.
+#[derive(Debug)]
+pub struct CoreTimeoutConfigError(String);
+impl std::fmt::Display for CoreTimeoutConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CoreTimeoutConfigError {}
+
 #[derive(Deserialize)]
 struct HerdrCoreConfig {
     draft_wait: Option<toml::Value>,
@@ -49,8 +60,9 @@ struct HerdrCoreConfig {
 /// Read timeout for `Native` `herdr-core` `terminal.send` calls.
 /// Honors `CREWMOOR_CORE_SEND_TIMEOUT_MS` when positive; otherwise covers at least
 /// `max(60s, herdr-core draft_wait) + 15s` (>= 75s) so normal `draft_wait` queuing
-/// does not disconnect early and cancel delivery.
-pub fn core_send_timeout() -> Duration {
+/// does not disconnect early and cancel delivery. Fails closed before submit if an
+/// existing `herdr-core/config.toml` cannot be safely read or parsed.
+pub fn core_send_timeout() -> Result<Duration> {
     let raw = std::env::var(CORE_SEND_TIMEOUT_ENV).ok();
     let config = herdr_core_config_path();
     resolve_core_send_timeout(raw.as_deref(), config.as_deref())
@@ -58,20 +70,22 @@ pub fn core_send_timeout() -> Duration {
 
 /// Minimum age a core Antigravity `.pending` ticket must reach before orphan reconciliation
 /// may assume any `herdr-core` `draft_wait` hold has elapsed (`>= 65s`).
-/// Fails closed if `herdr-core/config.toml` exists but cannot be safely read.
+/// Fails closed if `herdr-core/config.toml` exists but cannot be safely read or parsed.
 pub(crate) fn core_reconcile_wait() -> Result<Duration> {
     reconcile_wait_for_config(herdr_core_config_path().as_deref())
 }
 
-fn resolve_core_send_timeout(raw_env: Option<&str>, config_path: Option<&Path>) -> Duration {
+pub(crate) fn resolve_core_send_timeout(
+    raw_env: Option<&str>,
+    config_path: Option<&Path>,
+) -> Result<Duration> {
     if let Some(override_timeout) = parse_timeout_env(raw_env) {
-        return override_timeout;
+        return Ok(override_timeout);
     }
-    let draft_wait =
-        read_herdr_core_draft_wait(config_path).unwrap_or(DEFAULT_HERDR_CORE_DRAFT_WAIT);
-    draft_wait
+    let draft_wait = read_herdr_core_draft_wait(config_path)?;
+    Ok(draft_wait
         .max(DEFAULT_HERDR_CORE_DRAFT_WAIT)
-        .saturating_add(CORE_SEND_MARGIN)
+        .saturating_add(CORE_SEND_MARGIN))
 }
 
 fn reconcile_wait_for_config(config_path: Option<&Path>) -> Result<Duration> {
@@ -103,6 +117,13 @@ fn herdr_core_config_path_from(
     Some(home.join(".config/herdr-core/config.toml"))
 }
 
+fn config_error(path: &Path, detail: &str) -> Box<dyn std::error::Error> {
+    Box::new(CoreTimeoutConfigError(format!(
+        "herdr-core config {} {detail}; fix the config or set {CORE_SEND_TIMEOUT_ENV} explicitly",
+        path.display()
+    )))
+}
+
 fn read_herdr_core_draft_wait(path: Option<&Path>) -> Result<Duration> {
     let Some(path) = path else {
         return Ok(DEFAULT_HERDR_CORE_DRAFT_WAIT);
@@ -110,49 +131,52 @@ fn read_herdr_core_draft_wait(path: Option<&Path>) -> Result<Duration> {
     let Some(text) = read_regular_config_text(path)? else {
         return Ok(DEFAULT_HERDR_CORE_DRAFT_WAIT);
     };
-    Ok(parse_draft_wait_toml(&text).unwrap_or(DEFAULT_HERDR_CORE_DRAFT_WAIT))
+    parse_draft_wait_toml(&text).map_err(|detail| config_error(path, &detail))
 }
 
 fn read_regular_config_text(path: &Path) -> Result<Option<String>> {
     match fs::metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            Err(format!("herdr-core config {} unreadable: {error}", path.display()).into())
-        }
+        Err(error) => Err(config_error(path, &format!("unreadable ({error})"))),
         Ok(meta) => read_existing_config_text(path, &meta).map(Some),
     }
 }
 
 fn read_existing_config_text(path: &Path, meta: &fs::Metadata) -> Result<String> {
     if !meta.is_file() {
-        return Err(format!("herdr-core config {} is not a regular file", path.display()).into());
+        return Err(config_error(path, "is not a regular file"));
     }
-    let file = fs::File::open(path)?;
-    let bytes = crate::fs_util::read_bounded(file, MAX_HERDR_CORE_CONFIG_BYTES, "herdr-core")?;
-    Ok(String::from_utf8(bytes)?)
+    let file = fs::File::open(path).map_err(|error| config_error(path, &error.to_string()))?;
+    let bytes = crate::fs_util::read_bounded(file, MAX_HERDR_CORE_CONFIG_BYTES, "herdr-core")
+        .map_err(|error| config_error(path, &error.to_string()))?;
+    String::from_utf8(bytes).map_err(|error| config_error(path, &error.to_string()))
 }
 
-fn parse_draft_wait_toml(text: &str) -> Option<Duration> {
-    let parsed: HerdrCoreConfig = toml::from_str(text).ok()?;
-    parse_draft_wait_value(parsed.draft_wait.as_ref()?)
+fn parse_draft_wait_toml(text: &str) -> std::result::Result<Duration, String> {
+    let parsed: HerdrCoreConfig =
+        toml::from_str(text).map_err(|error| format!("invalid TOML ({error})"))?;
+    let Some(value) = parsed.draft_wait.as_ref() else {
+        return Ok(DEFAULT_HERDR_CORE_DRAFT_WAIT);
+    };
+    parse_draft_wait_value(value)
 }
 
-fn parse_draft_wait_value(value: &toml::Value) -> Option<Duration> {
+fn parse_draft_wait_value(value: &toml::Value) -> std::result::Result<Duration, String> {
     match value {
-        toml::Value::Integer(secs) => Some(Duration::from_secs(u64::try_from(*secs).unwrap_or(0))),
+        toml::Value::Integer(secs) => Ok(Duration::from_secs(u64::try_from(*secs).unwrap_or(0))),
         toml::Value::Float(secs) => parse_draft_wait_float(*secs),
-        _ => None,
+        _ => Err("has invalid non-numeric draft_wait".into()),
     }
 }
 
-fn parse_draft_wait_float(secs: f64) -> Option<Duration> {
+fn parse_draft_wait_float(secs: f64) -> std::result::Result<Duration, String> {
     if !secs.is_finite() {
-        return None;
+        return Err("has non-finite draft_wait".into());
     }
     if secs <= 0.0 {
-        return Some(Duration::ZERO);
+        return Ok(Duration::ZERO);
     }
-    Duration::try_from_secs_f64(secs).ok()
+    Duration::try_from_secs_f64(secs).map_err(|_| "has out-of-range draft_wait".into())
 }
 pub trait Transport {
     fn call(&self, config: &Config, args: &[String]) -> Result<Value>;
@@ -179,14 +203,14 @@ pub trait Transport {
 pub struct Native;
 impl Transport for Native {
     fn call(&self, config: &Config, args: &[String]) -> Result<Value> {
-        call_within(config, args, native_call_limit(config, args))
+        call_within(config, args, native_call_limit(config, args)?)
     }
 }
-fn native_call_limit(config: &Config, args: &[String]) -> Duration {
+fn native_call_limit(config: &Config, args: &[String]) -> Result<Duration> {
     if is_core_send(config, args) {
         return core_send_timeout();
     }
-    DEFAULT_NATIVE_TIMEOUT
+    Ok(DEFAULT_NATIVE_TIMEOUT)
 }
 fn is_core_send(config: &Config, args: &[String]) -> bool {
     config.runtime == Runtime::Core && args.first().map(String::as_str) == Some("send")
@@ -254,7 +278,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("absent.toml");
         assert_eq!(
-            resolve_core_send_timeout(None, Some(&missing)),
+            resolve_core_send_timeout(None, Some(&missing)).unwrap(),
             Duration::from_secs(75)
         );
         assert_eq!(
@@ -270,7 +294,7 @@ mod tests {
         let cfg = dir.path().join("config.toml");
         fs::write(&cfg, "draft_wait = 7200\nnotes = false\n").unwrap();
         assert_eq!(
-            resolve_core_send_timeout(None, Some(&cfg)),
+            resolve_core_send_timeout(None, Some(&cfg)).unwrap(),
             Duration::from_secs(7215)
         );
         assert_eq!(
@@ -284,7 +308,7 @@ mod tests {
         assert!(commented.len() > 64 * 1024);
         fs::write(&cfg, commented).unwrap();
         assert_eq!(
-            resolve_core_send_timeout(None, Some(&cfg)),
+            resolve_core_send_timeout(None, Some(&cfg)).unwrap(),
             Duration::from_secs(135)
         );
         assert_eq!(
@@ -292,47 +316,53 @@ mod tests {
             Duration::from_secs(125)
         );
 
+        fs::write(&cfg, "notes = false\n").unwrap();
+        assert_eq!(
+            resolve_core_send_timeout(None, Some(&cfg)).unwrap(),
+            Duration::from_secs(75)
+        );
+
         fs::write(&cfg, "draft_wait = 5.5\n").unwrap();
         assert_eq!(
-            resolve_core_send_timeout(None, Some(&cfg)),
+            resolve_core_send_timeout(None, Some(&cfg)).unwrap(),
             Duration::from_secs(75)
         );
         assert_eq!(
-            resolve_core_send_timeout(Some("250"), Some(&cfg)),
+            resolve_core_send_timeout(Some("250"), Some(&cfg)).unwrap(),
             Duration::from_millis(250)
         );
         assert_eq!(
-            resolve_core_send_timeout(Some("0"), Some(&cfg)),
+            resolve_core_send_timeout(Some("0"), Some(&cfg)).unwrap(),
             Duration::from_secs(75)
         );
         assert_eq!(
-            resolve_core_send_timeout(Some("invalid"), Some(&cfg)),
+            resolve_core_send_timeout(Some("invalid"), Some(&cfg)).unwrap(),
             Duration::from_secs(75)
         );
     }
 
     #[test]
-    fn draft_wait_parser_handles_edge_values_and_config_paths() {
+    fn draft_wait_parser_handles_edge_values_and_fails_closed_on_bad_config() {
         assert_eq!(
-            parse_draft_wait_toml("draft_wait = -5"),
-            Some(Duration::ZERO)
+            parse_draft_wait_toml("draft_wait = -5").unwrap(),
+            Duration::ZERO
         );
         assert_eq!(
-            parse_draft_wait_toml("draft_wait = -1.5"),
-            Some(Duration::ZERO)
+            parse_draft_wait_toml("draft_wait = -1.5").unwrap(),
+            Duration::ZERO
         );
         assert_eq!(
-            parse_draft_wait_toml("draft_wait = 7200"),
-            Some(Duration::from_secs(7200))
+            parse_draft_wait_toml("draft_wait = 7200").unwrap(),
+            Duration::from_secs(7200)
         );
         assert_eq!(
-            parse_draft_wait_toml("draft_wait = 12.5"),
-            Some(Duration::from_millis(12_500))
+            parse_draft_wait_toml("draft_wait = 12.5").unwrap(),
+            Duration::from_millis(12_500)
         );
-        assert_eq!(parse_draft_wait_toml("draft_wait = 1e30"), None);
-        assert_eq!(parse_draft_wait_toml("draft_wait = nan"), None);
-        assert_eq!(parse_draft_wait_toml("draft_wait = \"60\""), None);
-        assert_eq!(parse_draft_wait_toml("not toml = ["), None);
+        assert!(parse_draft_wait_toml("draft_wait = 1e30").is_err());
+        assert!(parse_draft_wait_toml("draft_wait = nan").is_err());
+        assert!(parse_draft_wait_toml("draft_wait = \"60\"").is_err());
+        assert!(parse_draft_wait_toml("not toml = [").is_err());
         assert_eq!(
             herdr_core_config_path_from(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u"))),
             Some(PathBuf::from("/xdg/herdr-core/config.toml"))
@@ -342,9 +372,12 @@ mod tests {
             Some(PathBuf::from("/home/u/.config/herdr-core/config.toml"))
         );
         assert_eq!(herdr_core_config_path_from(None, None), None);
-        // Non-regular config (directory) must fail closed for reconcile rather than silently shortening.
+        // Non-regular config (directory) must fail closed for BOTH send and reconcile.
         assert!(reconcile_wait_for_config(Some(Path::new("/tmp"))).is_err());
-        // Oversized config (> 4 MiB) must also fail closed for reconcile.
+        let dir_err = resolve_core_send_timeout(None, Some(Path::new("/tmp"))).unwrap_err();
+        assert!(dir_err.is::<CoreTimeoutConfigError>(), "{dir_err}");
+        assert!(dir_err.to_string().contains(CORE_SEND_TIMEOUT_ENV));
+        // Oversized (> 4 MiB) and invalid TOML configs fail closed unless env override is set.
         let dir = tempfile::tempdir().unwrap();
         let huge = dir.path().join("huge.toml");
         fs::write(
@@ -353,5 +386,16 @@ mod tests {
         )
         .unwrap();
         assert!(reconcile_wait_for_config(Some(&huge)).is_err());
+        let huge_err = resolve_core_send_timeout(None, Some(&huge)).unwrap_err();
+        assert!(huge_err.is::<CoreTimeoutConfigError>(), "{huge_err}");
+        assert_eq!(
+            resolve_core_send_timeout(Some("900"), Some(&huge)).unwrap(),
+            Duration::from_millis(900)
+        );
+        let bad = dir.path().join("bad.toml");
+        fs::write(&bad, "draft_wait = \"bad\"\n").unwrap();
+        assert!(reconcile_wait_for_config(Some(&bad)).is_err());
+        let bad_err = resolve_core_send_timeout(None, Some(&bad)).unwrap_err();
+        assert!(bad_err.is::<CoreTimeoutConfigError>(), "{bad_err}");
     }
 }

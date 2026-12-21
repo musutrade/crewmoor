@@ -1222,7 +1222,7 @@ fn run_cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> std::process::Outpu
 
 #[test]
 fn core_send_timeout_override_maps_read_timeout_and_records_timeout_receipt() {
-    assert!(message::core_send_timeout() >= std::time::Duration::from_secs(75));
+    assert!(message::core_send_timeout().unwrap() >= std::time::Duration::from_secs(75));
     let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
     let binding = fixture.bind();
     set_antigravity_status(&fixture, "idle");
@@ -1691,4 +1691,133 @@ fn core_reconcile_honors_long_draft_wait_config_and_records_post_unlink_revoked_
         report.revoked_ms
     );
     assert!(!pending_path.exists());
+}
+
+#[test]
+fn core_send_fails_closed_before_submit_on_invalid_or_oversized_herdr_core_config() {
+    // 1. Plain Core send fails closed before submitting on oversized (> 4 MiB) config,
+    // records `rejected_before_submit` (`core_not_submitted`), and recovers with env override.
+    let plain = Fixture::new();
+    let plain_binding = plain.bind();
+    let plain_binding_path = write_binding_file(&plain, &plain_binding, "plain-cfg-binding.json");
+    let plain_msg_path = plain.dir.path().join("plain-cfg-msg.json");
+    let plain_msg = Message {
+        id: "cfg-fail-plain".into(),
+        ..request()
+    };
+    fs::write(&plain_msg_path, serde_json::to_vec(&plain_msg).unwrap()).unwrap();
+
+    let xdg = plain.dir.path().join("xdg-bad");
+    let hc_dir = xdg.join("herdr-core");
+    fs::create_dir_all(&hc_dir).unwrap();
+    fs::write(hc_dir.join("config.toml"), vec![b'#'; 4 * 1024 * 1024 + 32]).unwrap();
+
+    let denied = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--compact",
+            plain_binding_path.to_str().unwrap(),
+            plain_msg_path.to_str().unwrap(),
+        ],
+        &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())],
+    );
+    assert!(!denied.status.success());
+    let stderr = String::from_utf8(denied.stderr).unwrap();
+    assert!(stderr.contains("已拒绝"), "{stderr}");
+    assert!(!stderr.contains("结果未确认"), "{stderr}");
+    assert!(stderr.contains(message::CORE_SEND_TIMEOUT_ENV), "{stderr}");
+    assert!(plain.sends().is_empty());
+    let q_plain = message::query(&plain_binding_path, &plain_binding, "cfg-fail-plain").unwrap();
+    assert_eq!(q_plain.delivery.status, "rejected_before_submit");
+    assert_eq!(
+        q_plain.delivery.failure_kind.as_deref(),
+        Some("core_not_submitted")
+    );
+
+    let recovered = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--json",
+            plain_binding_path.to_str().unwrap(),
+            plain_msg_path.to_str().unwrap(),
+        ],
+        &[
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            (message::CORE_SEND_TIMEOUT_ENV, "2000"),
+        ],
+    );
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_eq!(plain.sends().len(), 1);
+
+    // 2. Antigravity Core send fails closed before submit on invalid config, revokes ticket
+    // cleanly (zero orphan `.pending` left behind), and records `rejected_before_submit`.
+    let agy = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let agy_binding = agy.bind();
+    set_antigravity_status(&agy, "idle");
+    let agy_binding_path = write_binding_file(&agy, &agy_binding, "agy-cfg-binding.json");
+    let agy_msg_path = agy.dir.path().join("agy-cfg-msg.json");
+    let agy_msg = Message {
+        id: "cfg-fail-agy".into(),
+        ..request()
+    };
+    fs::write(&agy_msg_path, serde_json::to_vec(&agy_msg).unwrap()).unwrap();
+
+    fs::write(hc_dir.join("config.toml"), "draft_wait = \"broken\"\n").unwrap();
+    let agy_denied = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--compact",
+            agy_binding_path.to_str().unwrap(),
+            agy_msg_path.to_str().unwrap(),
+        ],
+        &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())],
+    );
+    assert!(!agy_denied.status.success());
+    let agy_stderr = String::from_utf8(agy_denied.stderr).unwrap();
+    assert!(agy_stderr.contains("已拒绝"), "{agy_stderr}");
+    assert!(!agy_stderr.contains("结果未确认"), "{agy_stderr}");
+    assert!(agy_stderr.contains("task not released"), "{agy_stderr}");
+    assert!(
+        agy_stderr.contains(message::CORE_SEND_TIMEOUT_ENV),
+        "{agy_stderr}"
+    );
+    assert!(agy.sends().is_empty());
+    assert!(pending_ticket_files(agy.dir.path()).is_empty());
+    let q_agy = message::query(&agy_binding_path, &agy_binding, "cfg-fail-agy").unwrap();
+    assert_eq!(q_agy.delivery.status, "rejected_before_submit");
+    assert_eq!(
+        q_agy.delivery.failure_kind.as_deref(),
+        Some("core_not_submitted")
+    );
+
+    // Explicit CREWMOOR_CORE_SEND_TIMEOUT_MS bypasses bad config and reaches core terminal.send.
+    agy.state.lock().unwrap()["mode"] = json!("blocked");
+    let agy_override = run_cli_with_env(
+        &[
+            "message",
+            "send",
+            "--compact",
+            agy_binding_path.to_str().unwrap(),
+            agy_msg_path.to_str().unwrap(),
+        ],
+        &[
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            (message::CORE_SEND_TIMEOUT_ENV, "2000"),
+        ],
+    );
+    assert!(!agy_override.status.success());
+    let override_err = String::from_utf8(agy_override.stderr).unwrap();
+    assert!(
+        override_err.contains("native dialog needs attention"),
+        "{override_err}"
+    );
+    assert_eq!(agy.sends().len(), 1);
+    assert!(pending_ticket_files(agy.dir.path()).is_empty());
 }

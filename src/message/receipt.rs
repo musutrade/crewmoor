@@ -341,6 +341,7 @@ fn classify_unconfirmed(text: &str) -> &'static str {
 
 const REFUSAL_PATTERNS: &[(&str, &str)] = &[
     ("corrupt feedback journal", "journal_corrupt"),
+    ("herdr-core config", "core_not_submitted"),
     ("session", "session_changed"),
     ("conversation", "session_changed"),
     ("socket", "socket_changed"),

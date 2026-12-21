@@ -370,8 +370,9 @@ claims the ticket and returns the envelope as a native injected user message.
 `0700`), the registry both the sender and the Hook already receive explicitly,
 so a sender in a command sandbox with a private `/tmp` still shares them with
 the host `agy`. Each send creates `<token>.pending` (mode `0600`) with
-`recipient_instance`, `expected_conversation_id`, `message_id`, `envelope`,
-`created_ms` and `expires_ms` (24 hours, aligned with ticket retention), plus a short-lived `<token>.sock`
+`sender_instance`, `recipient_instance`, `expected_conversation_id`,
+`message_id`, `envelope`, `created_ms` and `expires_ms` (24 hours, aligned with
+ticket retention), plus a short-lived `<token>.sock`
 the Hook connects to only to wake the sender. When the registry path is too
 long for a Unix socket address, the socket is reached through the open
 directory descriptor under `/proc/self/fd`.
@@ -446,9 +447,12 @@ give `core` `terminal.send` a read budget of `max(60 s, configured draft_wait) +
 `CREWMOOR_CORE_SEND_TIMEOUT_MS`), while fast `server.status`/`terminal.get`
 calls keep 10 s and Hook forwards (`Bounded`) keep their 8 s default shared
 budget unchanged. `herdr-core/config.toml` is read safely as a regular file up
-to 4 MiB; if an existing config file is non-regular, unreadable, or exceeds
-that safety limit, `reconcile` fails closed rather than silently shortening the
-required `draft_wait` window. If a `herdr-core` RPC read still hits `WouldBlock`
+to 4 MiB; if an existing config file is non-regular, unreadable, exceeds that
+safety limit, or contains invalid TOML / invalid `draft_wait` without an
+explicit `CREWMOOR_CORE_SEND_TIMEOUT_MS` override, both senders (`message send`,
+including Antigravity without leaving orphan `.pending` tickets, and
+`team::prompt` deferred `initial_prompt`) and `reconcile` fail closed before
+submission/revocation rather than silently shortening the wait window. If a `herdr-core` RPC read still hits `WouldBlock`
 or `TimedOut` (Linux `SO_RCVTIMEO` `EAGAIN` / `os error 11`), or its wall
 deadline expires across `EINTR` retries, CrewMoor maps it to an explicit
 `TimedOut` error (`core RPC <method> timed out after <N>s waiting for response`,

@@ -107,11 +107,21 @@ pub(crate) fn core_send_params(handle: &str, prompt: &str) -> Value {
 }
 
 fn core_send_native(record: &Record, handle: &str, prompt: &str) -> Result<Value> {
+    core_send_with(record, handle, prompt, crate::message::core_send_timeout())
+}
+
+fn core_send_with(
+    record: &Record,
+    handle: &str,
+    prompt: &str,
+    timeout: Result<Duration>,
+) -> Result<Value> {
+    let limit = timeout?;
     crate::app::exchange_within(
         &record.socket(),
         "terminal.send",
         core_send_params(handle, prompt),
-        crate::message::core_send_timeout(),
+        limit,
     )
 }
 
@@ -280,6 +290,29 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("turn"), "{err}");
         assert!(core_send_native(&record, "t1", "hello").is_err());
+
+        // Invalid/unreadable herdr-core config must fail closed BEFORE connecting to core socket.
+        std::fs::create_dir_all(record.socket().parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(record.socket()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let bad_cfg = dir.path().join("bad-herdr-core.toml");
+        std::fs::write(&bad_cfg, "draft_wait = \"bad\"\n").unwrap();
+        let cfg_err = core_send_with(
+            &record,
+            "t1",
+            "hello",
+            crate::message::resolve_core_send_timeout(None, Some(&bad_cfg)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            cfg_err.contains(crate::message::CORE_SEND_TIMEOUT_ENV),
+            "{cfg_err}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
