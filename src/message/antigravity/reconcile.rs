@@ -52,8 +52,7 @@ struct MatchedTicket {
 }
 
 struct Timing {
-    revoked_ms: u64,
-    elapsed_ms: u64,
+    checked_ms: u64,
     required_wait_ms: u64,
 }
 
@@ -84,8 +83,15 @@ pub fn reconcile(
         transport_impl,
     )?;
     revoke_atomically(&prepared.matched.ticket)?;
+    let revoked_ms = now_ms().unwrap_or(prepared.timing.checked_ms);
     let audit = record_audit_receipt(binding_path, binding, message_id, &prepared);
-    Ok(build_report(binding, &prepared, terminal_state, audit))
+    Ok(build_report(
+        binding,
+        &prepared,
+        revoked_ms,
+        terminal_state,
+        audit,
+    ))
 }
 
 fn prepare_reconcile<'a>(binding: &'a Binding, message_id: &str) -> Result<Prepared<'a>> {
@@ -128,9 +134,11 @@ pub fn format_reconcile_compact(report: &ReconcileReport) -> String {
 fn build_report(
     binding: &Binding,
     prepared: &Prepared<'_>,
+    revoked_ms: u64,
     terminal_state: String,
     audit: AuditReceipt,
 ) -> ReconcileReport {
+    let created_ms = prepared.matched.pending.created_ms;
     ReconcileReport {
         team: binding.team.clone(),
         message_id: prepared.matched.pending.message_id.clone(),
@@ -140,9 +148,9 @@ fn build_report(
         expected_conversation_id: prepared.matched.pending.expected_conversation_id.clone(),
         handle: prepared.recipient.handle.clone(),
         ticket_token: prepared.matched.ticket.token.clone(),
-        created_ms: prepared.matched.pending.created_ms,
-        revoked_ms: prepared.timing.revoked_ms,
-        elapsed_ms: prepared.timing.elapsed_ms,
+        created_ms,
+        revoked_ms,
+        elapsed_ms: revoked_ms.saturating_sub(created_ms),
         required_wait_ms: prepared.timing.required_wait_ms,
         terminal_state,
         receipt_recorded: audit.recorded,
@@ -188,9 +196,7 @@ fn match_pending_entry(
     let Some(pending) = read_regular_pending(path)? else {
         return Ok(None);
     };
-    Ok(build_matched(
-        directory, token, pending, binding, message_id,
-    ))
+    build_matched(directory, token, pending, binding, message_id)
 }
 
 fn read_regular_pending(path: &Path) -> Result<Option<Pending>> {
@@ -206,17 +212,20 @@ fn build_matched(
     pending: Pending,
     binding: &Binding,
     message_id: &str,
-) -> Option<MatchedTicket> {
-    if !matches_binding_message(&pending, binding, message_id) {
-        return None;
+) -> Result<Option<MatchedTicket>> {
+    if pending.message_id != message_id {
+        return Ok(None);
     }
-    Some(MatchedTicket {
+    if !belongs_to_binding_pair(&pending, binding)? {
+        return Ok(None);
+    }
+    Ok(Some(MatchedTicket {
         ticket: Ticket {
             directory: directory.to_path_buf(),
             token,
         },
         pending,
-    })
+    }))
 }
 
 fn pending_token(path: &Path) -> Option<String> {
@@ -226,10 +235,32 @@ fn pending_token(path: &Path) -> Option<String> {
     path.file_stem()?.to_str().map(str::to_owned)
 }
 
-fn matches_binding_message(pending: &Pending, binding: &Binding, message_id: &str) -> bool {
-    let known_instance = pending.recipient_instance == binding.dispatcher.context.instance
-        || pending.recipient_instance == binding.worker.context.instance;
-    known_instance && pending.message_id == message_id
+fn belongs_to_binding_pair(pending: &Pending, binding: &Binding) -> Result<bool> {
+    let disp = binding.dispatcher.context.instance.as_str();
+    let work = binding.worker.context.instance.as_str();
+    let Some(sender) = pending.sender_instance.as_deref() else {
+        return reject_unproven_recipient(&pending.recipient_instance, disp, work);
+    };
+    Ok(is_bound_endpoints(
+        sender,
+        pending.recipient_instance.as_str(),
+        disp,
+        work,
+    ))
+}
+
+fn is_bound_endpoints(sender: &str, recipient: &str, disp: &str, work: &str) -> bool {
+    [(disp, work), (work, disp)].contains(&(sender, recipient))
+}
+
+fn reject_unproven_recipient(recipient: &str, disp: &str, work: &str) -> Result<bool> {
+    if [disp, work].contains(&recipient) {
+        return Err(
+            "pending Antigravity ticket lacks sender instance provenance; refusing reconciliation"
+                .into(),
+        );
+    }
+    Ok(false)
 }
 
 fn select_single_match(mut matches: Vec<MatchedTicket>, message_id: &str) -> Result<MatchedTicket> {
@@ -271,9 +302,9 @@ fn verify_antigravity_recipient(recipient: &Member, pending: &Pending) -> Result
 }
 
 fn check_wait_elapsed(runtime: &Runtime, message_id: &str, created_ms: u64) -> Result<Timing> {
-    let revoked_ms = now_ms()?;
-    let required_wait_ms = wait_window_ms(runtime);
-    let elapsed_ms = revoked_ms.saturating_sub(created_ms);
+    let checked_ms = now_ms()?;
+    let required_wait_ms = wait_window_ms(runtime)?;
+    let elapsed_ms = checked_ms.saturating_sub(created_ms);
     if elapsed_ms < required_wait_ms {
         let elapsed_s = elapsed_ms / 1000;
         let required_s = required_wait_ms.div_ceil(1000);
@@ -283,18 +314,17 @@ fn check_wait_elapsed(runtime: &Runtime, message_id: &str, created_ms: u64) -> R
         .into());
     }
     Ok(Timing {
-        revoked_ms,
-        elapsed_ms,
+        checked_ms,
         required_wait_ms,
     })
 }
 
-fn wait_window_ms(runtime: &Runtime) -> u64 {
+fn wait_window_ms(runtime: &Runtime) -> Result<u64> {
     let wait = match runtime {
-        Runtime::Core => transport::core_reconcile_wait(),
+        Runtime::Core => transport::core_reconcile_wait()?,
         Runtime::Tui => TUI_RECONCILE_WAIT,
     };
-    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+    Ok(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn verify_idle_target(
@@ -528,6 +558,7 @@ mod tests {
 
     fn sample_pending() -> Pending {
         Pending {
+            sender_instance: Some("inst-sender".into()),
             recipient_instance: "inst-a".into(),
             expected_conversation_id: "conv-a".into(),
             message_id: "msg-1".into(),

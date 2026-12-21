@@ -83,7 +83,9 @@ pub(super) fn send(
     };
     let wake = Wake::bind(&ticket)?;
     let created_ms = now_ms()?;
+    let sender = sender_member(binding, recipient);
     ticket.publish(&Pending {
+        sender_instance: Some(sender.context.instance.clone()),
         recipient_instance: recipient.context.instance.clone(),
         expected_conversation_id: session.into(),
         message_id: message_id.into(),
@@ -92,6 +94,14 @@ pub(super) fn send(
         expires_ms: expiry(created_ms, transport.ticket_ttl()),
     })?;
     submit(binding, recipient, &ticket, &wake, transport)
+}
+
+fn sender_member<'a>(binding: &'a Binding, recipient: &Member) -> &'a Member {
+    if recipient.context.instance == binding.worker.context.instance {
+        &binding.dispatcher
+    } else {
+        &binding.worker
+    }
 }
 
 fn expiry(created_ms: u64, lifetime: Duration) -> u64 {
@@ -365,6 +375,7 @@ mod tests {
 
     fn pending(instance: &str, expires_ms: u64) -> Pending {
         Pending {
+            sender_instance: Some("sender".into()),
             recipient_instance: instance.into(),
             expected_conversation_id: "conversation".into(),
             message_id: "m1".into(),

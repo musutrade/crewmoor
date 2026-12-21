@@ -160,21 +160,25 @@ impl std::error::Error for PostWriteError {
 struct RpcBudget<'a> {
     method: &'a str,
     limit: Duration,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 impl<'a> RpcBudget<'a> {
     fn start(method: &'a str, limit: Duration) -> Self {
         Self {
             method,
             limit,
-            deadline: Instant::now() + limit,
+            deadline: Instant::now().checked_add(limit),
         }
     }
-    fn remaining(&self) -> Result<Duration> {
-        self.deadline
+    fn remaining(&self) -> Result<Option<Duration>> {
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        let left = deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
-            .ok_or_else(|| rpc_timeout_error(self.method, self.limit).into())
+            .ok_or_else(|| rpc_timeout_error(self.method, self.limit))?;
+        Ok(Some(left))
     }
     fn read_timeout(&self) -> io::Error {
         rpc_timeout_error(self.method, self.limit)
@@ -208,7 +212,7 @@ pub fn exchange_within(
 fn connect_stream(socket: &std::path::Path, budget: RpcBudget<'_>) -> Result<UnixStream> {
     let first = budget.remaining()?;
     let stream = UnixStream::connect(socket)?;
-    stream.set_write_timeout(Some(first))?;
+    stream.set_write_timeout(first)?;
     Ok(stream)
 }
 fn write_request(stream: &mut impl Write, mut bytes: &[u8]) -> Result<()> {
@@ -263,7 +267,24 @@ fn decode_reply(reply: Value) -> Result<Value> {
 fn post_write(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
     Box::new(PostWriteError::new(error))
 }
-fn read_line_until(stream: &mut UnixStream, budget: RpcBudget<'_>) -> Result<Vec<u8>> {
+trait TimedRead {
+    fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+    fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+}
+impl TimedRead for UnixStream {
+    fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+    fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read(buf)
+    }
+}
+enum ReadStep {
+    Eof,
+    Interrupted,
+    Bytes(usize),
+}
+fn read_line_until(stream: &mut impl TimedRead, budget: RpcBudget<'_>) -> Result<Vec<u8>> {
     const LIMIT: usize = 1_048_576;
     let mut line = Vec::new();
     let mut chunk = [0u8; 16_384];
@@ -274,30 +295,33 @@ fn read_line_until(stream: &mut UnixStream, budget: RpcBudget<'_>) -> Result<Vec
     }
 }
 fn read_line_step(
-    stream: &mut UnixStream,
+    stream: &mut impl TimedRead,
     line: &mut Vec<u8>,
     chunk: &mut [u8],
     budget: RpcBudget<'_>,
     limit: usize,
 ) -> Result<bool> {
-    stream.set_read_timeout(Some(budget.remaining()?))?;
-    let Some(read) = read_chunk(stream, chunk, budget)? else {
-        return Ok(true);
-    };
-    append_chunk(line, &chunk[..read], limit)
+    stream.set_timeout(budget.remaining()?)?;
+    let step = read_chunk(stream, chunk, budget)?;
+    apply_read_step(step, line, chunk, limit)
+}
+fn apply_read_step(step: ReadStep, line: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<bool> {
+    match step {
+        ReadStep::Eof => Ok(true),
+        ReadStep::Interrupted => Ok(false),
+        ReadStep::Bytes(read) => append_chunk(line, &chunk[..read], limit),
+    }
 }
 fn read_chunk(
-    stream: &mut UnixStream,
+    stream: &mut impl TimedRead,
     chunk: &mut [u8],
     budget: RpcBudget<'_>,
-) -> Result<Option<usize>> {
-    loop {
-        match stream.read(chunk) {
-            Ok(0) => return Ok(None),
-            Ok(count) => return Ok(Some(count)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(map_read_error(error, budget).into()),
-        }
+) -> Result<ReadStep> {
+    match stream.read_bytes(chunk) {
+        Ok(0) => Ok(ReadStep::Eof),
+        Ok(count) => Ok(ReadStep::Bytes(count)),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(ReadStep::Interrupted),
+        Err(error) => Err(map_read_error(error, budget).into()),
     }
 }
 fn map_read_error(error: io::Error, budget: RpcBudget<'_>) -> io::Error {
@@ -601,5 +625,76 @@ mod tests {
         }
         let other = map_read_error(io::Error::from(io::ErrorKind::ConnectionReset), budget);
         assert_eq!(other.kind(), io::ErrorKind::ConnectionReset);
+        assert!(
+            RpcBudget::start("terminal.send", Duration::MAX)
+                .remaining()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    struct ScriptedTimedReader {
+        steps: VecDeque<io::Result<Vec<u8>>>,
+        sleep_per_read: Duration,
+        timeouts: Vec<Option<Duration>>,
+    }
+    impl TimedRead for ScriptedTimedReader {
+        fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.timeouts.push(timeout);
+            Ok(())
+        }
+        fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.sleep_per_read.is_zero() {
+                std::thread::sleep(self.sleep_per_read);
+            }
+            let next = self
+                .steps
+                .pop_front()
+                .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::Interrupted)))?;
+            let count = next.len().min(buf.len());
+            buf[..count].copy_from_slice(&next[..count]);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn read_line_until_refreshes_timeout_and_enforces_deadline_across_interrupted_retries() {
+        let mut recovered = ScriptedTimedReader {
+            steps: VecDeque::from([
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(b"{\"ok\":true}\n".to_vec()),
+            ]),
+            sleep_per_read: Duration::from_millis(5),
+            timeouts: Vec::new(),
+        };
+        let line = read_line_until(
+            &mut recovered,
+            RpcBudget::start("terminal.send", Duration::from_secs(2)),
+        )
+        .unwrap();
+        assert_eq!(line, b"{\"ok\":true}\n");
+        assert_eq!(recovered.timeouts.len(), 3);
+        assert!(recovered.timeouts[0].unwrap() >= recovered.timeouts[1].unwrap());
+        assert!(recovered.timeouts[1].unwrap() >= recovered.timeouts[2].unwrap());
+
+        let mut looping_eintr = ScriptedTimedReader {
+            steps: VecDeque::new(),
+            sleep_per_read: Duration::from_millis(20),
+            timeouts: Vec::new(),
+        };
+        let started = Instant::now();
+        let err = read_line_until(
+            &mut looping_eintr,
+            RpcBudget::start("terminal.send", Duration::from_millis(80)),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert!(looping_eintr.timeouts.len() >= 2);
+        assert!(
+            err.to_string()
+                .contains("core RPC terminal.send timed out after 80ms waiting for response"),
+            "{err}"
+        );
     }
 }

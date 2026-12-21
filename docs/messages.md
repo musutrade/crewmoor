@@ -437,16 +437,21 @@ reports `message submission unconfirmed: ...; do not automatically resend`
 
 **Core `terminal.send` timeout alignment & explicit read-timeout errors (Issue #135).**
 On `runtime = "core"`, `hc 0.1.23` `terminal.send` may hold delivery for up to
-`draft_wait` (default 60 s in `~/.config/herdr-core/config.toml`) plus ~3 s of
-quiet and `SendResult.started` observation, and cancels a queued send if the
-client disconnects early. Ordinary CLI sends (`Native`) therefore give `core`
-`terminal.send` a read budget of `max(60 s, configured draft_wait) + 15 s`
+`draft_wait` (default 60 s in `~/.config/herdr-core/config.toml`; any finite
+duration supported by `hc` is honored without truncating long valid configs)
+plus ~3 s of quiet and `SendResult.started` observation, and cancels a queued
+send if the client disconnects early. Ordinary CLI sends (`Native`) therefore
+give `core` `terminal.send` a read budget of `max(60 s, configured draft_wait) + 15 s`
 (at least 75 s by default; overridable in milliseconds via
 `CREWMOOR_CORE_SEND_TIMEOUT_MS`), while fast `server.status`/`terminal.get`
 calls keep 10 s and Hook forwards (`Bounded`) keep their 8 s default shared
-budget unchanged. If a `herdr-core` RPC read still hits `WouldBlock` or
-`TimedOut` (Linux `SO_RCVTIMEO` `EAGAIN` / `os error 11`), CrewMoor maps it to
-an explicit `TimedOut` error (`core RPC <method> timed out after <N>s waiting for response`,
+budget unchanged. `herdr-core/config.toml` is read safely as a regular file up
+to 4 MiB; if an existing config file is non-regular, unreadable, or exceeds
+that safety limit, `reconcile` fails closed rather than silently shortening the
+required `draft_wait` window. If a `herdr-core` RPC read still hits `WouldBlock`
+or `TimedOut` (Linux `SO_RCVTIMEO` `EAGAIN` / `os error 11`), or its wall
+deadline expires across `EINTR` retries, CrewMoor maps it to an explicit
+`TimedOut` error (`core RPC <method> timed out after <N>s waiting for response`,
 classified as `failure_kind: timeout` in `.receipts.jsonl`) while preserving
 `PostWriteError` / `message submission unconfirmed` semantics so `.pending`
 tickets are never prematurely revoked.
@@ -462,18 +467,22 @@ Antigravity ticket (for example after `herdr-core` cancelled delivery), you can
 reconcile and revoke that single ticket without `team rotate` or `team stop`.
 Every check before the single atomic `remove_file(<token>.pending)` is
 read-only: `reconcile` requires a unique matching `.pending` ticket for
-`MESSAGE_ID` in the bound pair, verifies that the `draft_wait` window has
+`MESSAGE_ID` whose recorded `(sender_instance, recipient_instance)` pair proves
+it belongs to this exact `BINDING` (rejecting tickets owned by other bindings
+sharing the same dispatcher/registry as well as legacy tickets lacking
+`sender_instance` provenance), verifies that the `draft_wait` window has
 elapsed (`max(60 s, configured draft_wait) + 5 s`, at least 65 s on Core; 15 s
 on TUI), confirms unchanged socket, core instance, terminal/process identity
 and native session, verifies the bound receiver is native-reported `idle` or
 `done` (not `working`, `blocked`, or unknown) with no in-flight `PreInvocation`
 (`agy-invocation.json` newer than latest idle `Stop` or foreign conversation),
-and then atomically unlinks `.pending`. If a Hook claims the ticket first,
-`reconcile` detects the concurrent settlement and reports an error without
-claiming revocation (`at-most-once` preserved). After atomic revocation, it
-records a `ticket_revoked` (`orphan_ticket_revoked`) audit fact in
-`<binding>.receipts.jsonl` (preserving historical `unconfirmed` receipts and
-honestly reporting `receipt_recorded` if the binding directory is read-only).
+and then atomically unlinks `.pending` before recording `revoked_ms`. If a Hook
+claims the ticket first, `reconcile` detects the concurrent settlement and
+reports an error without claiming revocation (`at-most-once` preserved). After
+atomic revocation, it records a `ticket_revoked` (`orphan_ticket_revoked`)
+audit fact in `<binding>.receipts.jsonl` (preserving historical `unconfirmed`
+receipts and honestly reporting `receipt_recorded` if the binding directory is
+read-only).
 
 After a confirmed trigger submission, the sender waits for the Hook
 settlement (up to 10 s for `message send`; up to 6 s for a Hook forward from

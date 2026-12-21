@@ -41,6 +41,9 @@ const WRITE_UNCONFIRMED: &str =
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pending {
+    /// Bound sender feedback instance UUID recorded at send time (absent in pre-#135 tickets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sender_instance: Option<String>,
     pub(super) recipient_instance: String,
     pub(super) expected_conversation_id: String,
     pub(super) message_id: String,

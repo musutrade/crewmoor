@@ -27,9 +27,10 @@ const DEFAULT_HERDR_CORE_DRAFT_WAIT: Duration = Duration::from_secs(60);
 const CORE_SEND_MARGIN: Duration = Duration::from_secs(15);
 /// Margin added on top of `draft_wait` before orphan `.pending` ticket reconciliation is allowed.
 const CORE_RECONCILE_QUIET_MARGIN: Duration = Duration::from_secs(5);
-/// Upper clamp for configured `herdr-core` `draft_wait` seconds to prevent overflow or runaway waits.
-const MAX_HERDR_CORE_DRAFT_WAIT_SECS: u64 = 3600;
-const MAX_HERDR_CORE_CONFIG_BYTES: u64 = 64 * 1024;
+/// Safety upper bound for reading `herdr-core/config.toml` (large enough for heavily commented
+/// configs while still preventing unbounded memory reads; oversized/unreadable configs fail closed
+/// during `reconcile` rather than silently shortening `draft_wait`).
+const MAX_HERDR_CORE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum post-submit wait of a Hook forward (`SessionStart`, `Stop`, `SessionEnd`,
 /// `PreInvocation`) for the Antigravity claim, further bounded by the shared forwarding
 /// deadline (8s default) so recheck, revocation, unconfirmed note and native reply finish
@@ -57,7 +58,8 @@ pub fn core_send_timeout() -> Duration {
 
 /// Minimum age a core Antigravity `.pending` ticket must reach before orphan reconciliation
 /// may assume any `herdr-core` `draft_wait` hold has elapsed (`>= 65s`).
-pub(crate) fn core_reconcile_wait() -> Duration {
+/// Fails closed if `herdr-core/config.toml` exists but cannot be safely read.
+pub(crate) fn core_reconcile_wait() -> Result<Duration> {
     reconcile_wait_for_config(herdr_core_config_path().as_deref())
 }
 
@@ -65,15 +67,18 @@ fn resolve_core_send_timeout(raw_env: Option<&str>, config_path: Option<&Path>) 
     if let Some(override_timeout) = parse_timeout_env(raw_env) {
         return override_timeout;
     }
-    effective_draft_wait(config_path).saturating_add(CORE_SEND_MARGIN)
+    let draft_wait =
+        read_herdr_core_draft_wait(config_path).unwrap_or(DEFAULT_HERDR_CORE_DRAFT_WAIT);
+    draft_wait
+        .max(DEFAULT_HERDR_CORE_DRAFT_WAIT)
+        .saturating_add(CORE_SEND_MARGIN)
 }
 
-fn reconcile_wait_for_config(config_path: Option<&Path>) -> Duration {
-    effective_draft_wait(config_path).saturating_add(CORE_RECONCILE_QUIET_MARGIN)
-}
-
-fn effective_draft_wait(config_path: Option<&Path>) -> Duration {
-    read_herdr_core_draft_wait(config_path).max(DEFAULT_HERDR_CORE_DRAFT_WAIT)
+fn reconcile_wait_for_config(config_path: Option<&Path>) -> Result<Duration> {
+    let draft_wait = read_herdr_core_draft_wait(config_path)?;
+    Ok(draft_wait
+        .max(DEFAULT_HERDR_CORE_DRAFT_WAIT)
+        .saturating_add(CORE_RECONCILE_QUIET_MARGIN))
 }
 
 fn parse_timeout_env(raw: Option<&str>) -> Option<Duration> {
@@ -98,20 +103,33 @@ fn herdr_core_config_path_from(
     Some(home.join(".config/herdr-core/config.toml"))
 }
 
-fn read_herdr_core_draft_wait(path: Option<&Path>) -> Duration {
-    path.and_then(read_regular_config_text)
-        .and_then(|text| parse_draft_wait_toml(&text))
-        .unwrap_or(DEFAULT_HERDR_CORE_DRAFT_WAIT)
+fn read_herdr_core_draft_wait(path: Option<&Path>) -> Result<Duration> {
+    let Some(path) = path else {
+        return Ok(DEFAULT_HERDR_CORE_DRAFT_WAIT);
+    };
+    let Some(text) = read_regular_config_text(path)? else {
+        return Ok(DEFAULT_HERDR_CORE_DRAFT_WAIT);
+    };
+    Ok(parse_draft_wait_toml(&text).unwrap_or(DEFAULT_HERDR_CORE_DRAFT_WAIT))
 }
 
-fn read_regular_config_text(path: &Path) -> Option<String> {
-    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
-        return None;
+fn read_regular_config_text(path: &Path) -> Result<Option<String>> {
+    match fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(format!("herdr-core config {} unreadable: {error}", path.display()).into())
+        }
+        Ok(meta) => read_existing_config_text(path, &meta).map(Some),
     }
-    let file = fs::File::open(path).ok()?;
-    let bytes =
-        crate::fs_util::read_bounded(file, MAX_HERDR_CORE_CONFIG_BYTES, "herdr-core").ok()?;
-    String::from_utf8(bytes).ok()
+}
+
+fn read_existing_config_text(path: &Path, meta: &fs::Metadata) -> Result<String> {
+    if !meta.is_file() {
+        return Err(format!("herdr-core config {} is not a regular file", path.display()).into());
+    }
+    let file = fs::File::open(path)?;
+    let bytes = crate::fs_util::read_bounded(file, MAX_HERDR_CORE_CONFIG_BYTES, "herdr-core")?;
+    Ok(String::from_utf8(bytes)?)
 }
 
 fn parse_draft_wait_toml(text: &str) -> Option<Duration> {
@@ -121,11 +139,7 @@ fn parse_draft_wait_toml(text: &str) -> Option<Duration> {
 
 fn parse_draft_wait_value(value: &toml::Value) -> Option<Duration> {
     match value {
-        toml::Value::Integer(secs) => Some(Duration::from_secs(
-            u64::try_from(*secs)
-                .unwrap_or(0)
-                .min(MAX_HERDR_CORE_DRAFT_WAIT_SECS),
-        )),
+        toml::Value::Integer(secs) => Some(Duration::from_secs(u64::try_from(*secs).unwrap_or(0))),
         toml::Value::Float(secs) => parse_draft_wait_float(*secs),
         _ => None,
     }
@@ -135,8 +149,10 @@ fn parse_draft_wait_float(secs: f64) -> Option<Duration> {
     if !secs.is_finite() {
         return None;
     }
-    let clamped = secs.clamp(0.0, MAX_HERDR_CORE_DRAFT_WAIT_SECS as f64);
-    Duration::try_from_secs_f64(clamped).ok()
+    if secs <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(secs).ok()
 }
 pub trait Transport {
     fn call(&self, config: &Config, args: &[String]) -> Result<Value>;
@@ -242,19 +258,38 @@ mod tests {
             Duration::from_secs(75)
         );
         assert_eq!(
-            reconcile_wait_for_config(Some(&missing)),
+            reconcile_wait_for_config(Some(&missing)).unwrap(),
+            Duration::from_secs(65)
+        );
+        assert_eq!(
+            reconcile_wait_for_config(None).unwrap(),
             Duration::from_secs(65)
         );
 
+        // Long valid draft_wait (7200s) must not be silently truncated to 3600s.
         let cfg = dir.path().join("config.toml");
-        fs::write(&cfg, "draft_wait = 90\nnotes = false\n").unwrap();
+        fs::write(&cfg, "draft_wait = 7200\nnotes = false\n").unwrap();
         assert_eq!(
             resolve_core_send_timeout(None, Some(&cfg)),
-            Duration::from_secs(105)
+            Duration::from_secs(7215)
         );
         assert_eq!(
-            reconcile_wait_for_config(Some(&cfg)),
-            Duration::from_secs(95)
+            reconcile_wait_for_config(Some(&cfg)).unwrap(),
+            Duration::from_secs(7205)
+        );
+
+        // Large valid config (> 64 KiB of comments) must still be parsed accurately.
+        let mut commented = "# comment line padding\n".repeat(4000);
+        commented.push_str("draft_wait = 120\n");
+        assert!(commented.len() > 64 * 1024);
+        fs::write(&cfg, commented).unwrap();
+        assert_eq!(
+            resolve_core_send_timeout(None, Some(&cfg)),
+            Duration::from_secs(135)
+        );
+        assert_eq!(
+            reconcile_wait_for_config(Some(&cfg)).unwrap(),
+            Duration::from_secs(125)
         );
 
         fs::write(&cfg, "draft_wait = 5.5\n").unwrap();
@@ -283,13 +318,18 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert_eq!(
-            parse_draft_wait_toml("draft_wait = 999999"),
-            Some(Duration::from_secs(MAX_HERDR_CORE_DRAFT_WAIT_SECS))
+            parse_draft_wait_toml("draft_wait = -1.5"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_draft_wait_toml("draft_wait = 7200"),
+            Some(Duration::from_secs(7200))
         );
         assert_eq!(
             parse_draft_wait_toml("draft_wait = 12.5"),
             Some(Duration::from_millis(12_500))
         );
+        assert_eq!(parse_draft_wait_toml("draft_wait = 1e30"), None);
         assert_eq!(parse_draft_wait_toml("draft_wait = nan"), None);
         assert_eq!(parse_draft_wait_toml("draft_wait = \"60\""), None);
         assert_eq!(parse_draft_wait_toml("not toml = ["), None);
@@ -302,6 +342,16 @@ mod tests {
             Some(PathBuf::from("/home/u/.config/herdr-core/config.toml"))
         );
         assert_eq!(herdr_core_config_path_from(None, None), None);
-        assert!(read_regular_config_text(Path::new("/tmp")).is_none());
+        // Non-regular config (directory) must fail closed for reconcile rather than silently shortening.
+        assert!(reconcile_wait_for_config(Some(Path::new("/tmp"))).is_err());
+        // Oversized config (> 4 MiB) must also fail closed for reconcile.
+        let dir = tempfile::tempdir().unwrap();
+        let huge = dir.path().join("huge.toml");
+        fs::write(
+            &huge,
+            vec![b'#'; (MAX_HERDR_CORE_CONFIG_BYTES + 16) as usize],
+        )
+        .unwrap();
+        assert!(reconcile_wait_for_config(Some(&huge)).is_err());
     }
 }

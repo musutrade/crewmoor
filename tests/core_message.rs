@@ -1640,3 +1640,55 @@ fn core_reconcile_detects_concurrent_claim_ambiguity_and_halted_session() {
     assert!(halt_err.contains("halted"), "{halt_err}");
     assert!(p_halt.exists());
 }
+
+#[test]
+fn core_reconcile_honors_long_draft_wait_config_and_records_post_unlink_revoked_ms() {
+    let fixture = Fixture::with_worker(crewmoor::config::AgentKind::Antigravity);
+    let binding = fixture.bind();
+    let binding_path = write_binding_file(&fixture, &binding, "long-wait-binding.json");
+    let (pending_path, _) = plant_orphan_ticket(&fixture, &binding, "long-wait-1", 70_000);
+    set_antigravity_status(&fixture, "idle");
+
+    // Configure herdr-core draft_wait = 7200s via XDG_CONFIG_HOME: 70s-old ticket MUST be refused.
+    let xdg = fixture.dir.path().join("xdg");
+    let hc_dir = xdg.join("herdr-core");
+    fs::create_dir_all(&hc_dir).unwrap();
+    fs::write(hc_dir.join("config.toml"), "draft_wait = 7200\n").unwrap();
+    let refused = run_cli_with_env(
+        &[
+            "message",
+            "reconcile",
+            "--json",
+            binding_path.to_str().unwrap(),
+            "long-wait-1",
+        ],
+        &[("XDG_CONFIG_HOME", xdg.to_str().unwrap())],
+    );
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("7205s"), "{stderr}");
+    assert!(pending_path.exists());
+
+    // Measure post-RPC timestamp to prove `revoked_ms` is captured AFTER atomic unlink, not before RPCs.
+    let post_rpc_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let post_rpc_clone = std::sync::Arc::clone(&post_rpc_ms);
+    let slow_get = RaceOnGet {
+        action: std::cell::RefCell::new(Some(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            post_rpc_clone.store(now, std::sync::atomic::Ordering::SeqCst);
+        })),
+    };
+    let report = message::reconcile(&binding_path, &binding, "long-wait-1", &slow_get).unwrap();
+    let rpc_done = post_rpc_ms.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(rpc_done > 0);
+    assert!(
+        report.revoked_ms >= rpc_done,
+        "revoked_ms ({}) must be captured after RPCs/unlink ({rpc_done})",
+        report.revoked_ms
+    );
+    assert!(!pending_path.exists());
+}
