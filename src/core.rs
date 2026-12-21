@@ -102,10 +102,10 @@ pub fn launch_argv(r: &Record) -> Vec<String> {
     if r.config.agent == crate::config::AgentKind::OpenCode {
         return crate::opencode::prepare::core_argv(r);
     }
-    match r.config.app {
-        Some(_) => crate::app::child_argv(&r.config),
-        None => r.config.argv(),
+    if r.config.app.is_some() || r.config.auto_compact_override.is_some() {
+        return crate::app::child_argv(&r.config);
     }
+    r.config.argv()
 }
 pub fn target(r: &Record, runner: &impl Runner) -> Result<Value> {
     let handle = r.handle.as_deref().ok_or("missing returned terminal")?;

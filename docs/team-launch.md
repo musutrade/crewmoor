@@ -34,15 +34,46 @@ across both `tui` and `core` teams using local records only:
   (dispatcher first, then workers). Default output is structured JSON (identical
   to `--json`); `--compact` prints one concise line per role. Duplicate,
   conflicting (`--compact --json`), or unknown options are rejected.
-- **Launch & feedback summary**: reports launch `phase`, `handle`, `accepted`,
+- **Launch, feedback summary & read-only native context**: reports launch `phase`, `handle`, `accepted`,
   and `process_verified` labeled as `facts_scope: "recorded_at_launch"`, with
   `agent_state: "unknown"` always. Reuses `feedback show --summary` streaming
   logic for `native_session`, session-matched `latest_native_event` (including
-  OpenCode `native-api`/`native-sse`), and strict separation of `halt.status`
+  OpenCode `native-api`/`native-sse`, and tri-state `fully_idle: true|false|null`
+  on native `Stop` events—rendered in `--compact` as
+  `event=Stop(native-hook,fully_idle=true|false|unknown)` to diagnose `team compact`
+  readiness), and strict separation of `halt.status`
   (`session-rejected.flag` or `native-hook` `session-rejected`) from explicit
-  `feedback report` rejections and `hook-rejected`. Sensitive fields (`events`,
-  raw `native` payloads, report bodies, `agent_args`, `initial_prompt`, ticket
-  bodies, and credentials) are omitted.
+  `feedback report` rejections and `hook-rejected`. Also attaches a zero-write,
+  bounded tail-read (1 MiB) `context` field (`scope: "single_step_native_request_fields_only"`)
+  strictly scoped to the registered `native_session` with zero directory
+  enumeration, zero symlink following, no screen scraping, and no occupancy-ratio
+  estimation:
+  - **Antigravity**: reads the deterministic single path
+    `<appDataDir>/brain/<native_session>/.system_generated/logs/transcript.jsonl`
+    (`ANTIGRAVITY_APP_DATA_DIR`, falling back to `$HOME/.gemini/antigravity-cli`),
+    rejecting symlinks on path segments (`brain`, `<native_session>`,
+    `.system_generated`, `logs`) and symlinks/non-regular files (such as FIFOs)
+    on `transcript.jsonl` (degrading safely to `unknown` without setting
+    `incomplete`). Reports the latest completed `PLANNER_RESPONSE`
+    (`input_tokens`, `cache_read_tokens`, `output_tokens`, `step_index`; compact
+    `ctx=step(idx=...,in=...,cache_read=...,out=...)` or `ctx=step(in=...,out=...)`
+    when `step_index` is absent) and latest `SYSTEM/CHECKPOINT` (`status`,
+    `created_at`). If the latest completed `PLANNER_RESPONSE` lacks required
+    token fields, reports `unknown` without falling back to older records; if
+    the latest `CHECKPOINT` is newer than the latest `PLANNER_RESPONSE`, omits
+    pre-compaction token counts and reports `status: "compacted_awaiting_request"`
+    (compact `ctx=compacted(<status>,awaiting_request)`).
+  - **Codex, Claude, OpenCode**: because CrewMoor does not persist
+    `transcript_path` in feedback journals and performs zero directory
+    enumeration (`read_dir`) across session directories, `team status` honestly
+    reports `context.status: "unknown"` (compact `ctx=unknown`).
+  - Missing/unreadable/symlink/FIFO logs or records outside the bounded tail
+    window always report `context.status: "unknown"` (compact `ctx=unknown`)
+    without failing the command or claiming an occupancy ratio or universal
+    safety threshold.
+  Sensitive fields (`events`, raw `native` payloads, report bodies, `agent_args`,
+  `initial_prompt`, transcript message content, ticket bodies, and
+  credentials) are omitted.
 - **Binding integrity**: `dispatcher` reports `not_applicable`; each worker
   verifies both `roles/<role>/binding.json` and
   `<feedback_registry>/instances/<instance>/binding-ref.json` plus both peers'
@@ -264,6 +295,9 @@ agent_executable = "/absolute/bin/codex"
 agent_args = ["--no-alt-screen"]
 # Optional session-only folder trust for new worktree cwds (Antigravity/Codex only; default false).
 # trust_cwd = true
+# Optional per-session AGY_CLI_AUTO_COMPACT_OVERRIDE for Antigravity roles only
+# (positive integer e.g. "120000", positive K/M shorthand e.g. "120K"/"0.5M", or "1%".."100%").
+# auto_compact_override = "120K"
 initial_prompt = "You are the worker. Wait for a team message before acting."
 # Optional receiving-role constraint in each envelope; <=16384 UTF-8 bytes.
 # Newlines are allowed; omit or use blank text to disable. Persisted, so no secrets.
@@ -703,7 +737,17 @@ terminal screen text or screen detection:
   unclaimed `.pending` tickets for that instance are checked first (unreadable or
   corrupt pending files fail closed), followed by `agy-invocation.json` (any
   `PreInvocation` newer than that `Stop` or belonging to a different conversation
-  is refused).
+  is refused). Note: `crewmoor team status` exposes `latest_native_event.fully_idle`
+  directly (`true`/`false`/`null`); a lingering Antigravity `schedule(TimerCondition="any")`
+  watchdog is not auto-cancelled by terminal-injected user/`CM-` messages and keeps
+  `fully_idle: false` until cancelled explicitly via `manage_task(kill)`. For
+  proactive per-session auto-compaction without relaxing the `fully_idle: true`
+  gate, configure role-level `auto_compact_override` on Antigravity roles.
+- **Hallucination / forgery red line**: if any role shows signs of hallucination or
+  forged protocol output (such as fabricated `CM-...` tickets or fake handoff
+  text), halt dispatch immediately and verify the ledger with
+  `crewmoor message query` using the original request ID; context compaction never
+  substitutes for verification.
 - If the container reports authoritative native status (`reported: true` on Core,
   or `screen_detection_skipped: true` on TUI) as `working` or `blocked`, compact
   is refused before submission.

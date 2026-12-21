@@ -12,6 +12,7 @@ mod rotate;
 mod start;
 mod status;
 mod status_checks;
+mod status_context;
 mod stop;
 mod tabs;
 

@@ -18,7 +18,7 @@ pub use model::{
     BindingRef, Context, Evidence, Registration, load_binding_ref, register, write_binding_ref,
 };
 pub use repair::repair;
-pub use summary::{FeedbackSummary, show_summary};
+pub use summary::{FeedbackSummary, NativeEventBrief, show_summary};
 pub const INSTANCE_ENV: &str = "CREWMOOR_FEEDBACK_INSTANCE";
 
 use crate::{Result, message::Transport};

@@ -220,6 +220,118 @@ fn trust_cwd_emits_session_only_native_flags_for_antigravity_and_codex_only() {
         assert!(cfg.native_args().is_empty());
     }
 }
+
+#[test]
+fn auto_compact_override_validates_format_and_injects_isolated_env_for_antigravity_only() {
+    let (dir, mut agy_core, _) = common::setup(Runtime::Core);
+    agy_core.agent = AgentKind::Antigravity;
+    for valid in [
+        "1", "120000", "120K", "120k", "0.5M", "0.5m", "1%", "50%", "100%",
+    ] {
+        agy_core.auto_compact_override = Some(valid.into());
+        agy_core.validate().expect(valid);
+    }
+    for invalid in [
+        "",
+        " ",
+        "120K ",
+        " 120K",
+        "120 K",
+        "120K\n",
+        "120K\0",
+        "0",
+        "-100",
+        "+100",
+        "0K",
+        "0.0M",
+        ".5M",
+        "5.M",
+        "1.2.3M",
+        "0.0001K",
+        "0%",
+        "101%",
+        "50.5%",
+        "-5%",
+        "%",
+        "K",
+        "M",
+        "abc",
+        "1e5",
+        "1000000000000000000000000000000000",
+    ] {
+        agy_core.auto_compact_override = Some(invalid.into());
+        assert!(
+            agy_core.validate().is_err(),
+            "expected rejection for {invalid:?}"
+        );
+    }
+
+    // Non-Antigravity agents must reject auto_compact_override.
+    for unsupported in [AgentKind::Codex, AgentKind::Claude, AgentKind::OpenCode] {
+        let (_d, mut cfg, _) = common::setup(Runtime::Tui);
+        cfg.agent = unsupported;
+        cfg.auto_compact_override = Some("120K".into());
+        assert!(cfg.validate().is_err());
+    }
+
+    // Core App and private Core launch_argv unset inherited marker and inject only when configured.
+    agy_core.auto_compact_override = Some("120000".into());
+    let record_with = Record::prepare(agy_core.clone(), &dir.path().join("with-override")).unwrap();
+    let argv_with = crewmoor::core::launch_argv(&record_with);
+    assert!(argv_with.windows(2).any(|w| {
+        w == [
+            "-u",
+            crewmoor::config::ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV,
+        ]
+    }));
+    assert!(argv_with.contains(&"AGY_CLI_AUTO_COMPACT_OVERRIDE=120000".into()));
+
+    agy_core.auto_compact_override = None;
+    agy_core.store = dir.path().join("bindings-without");
+    agy_core.app = Some(crewmoor::app::Binding {
+        session: "s".into(),
+        socket: dir.path().join("s.sock"),
+        core_id: "c1".into(),
+        machine: "m1".into(),
+        space_id: Some("sp".into()),
+        tab_id: Some("tb".into()),
+    });
+    let record_without = Record::prepare(agy_core, &dir.path().join("without-override")).unwrap();
+    let argv_without = crewmoor::core::launch_argv(&record_without);
+    assert!(argv_without.windows(2).any(|w| {
+        w == [
+            "-u",
+            crewmoor::config::ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV,
+        ]
+    }));
+    assert!(
+        !argv_without
+            .iter()
+            .any(|a| a.starts_with("AGY_CLI_AUTO_COMPACT_OVERRIDE="))
+    );
+
+    // TUI workspace_args and tab_args inject --env only when configured.
+    let (dir_tui, mut agy_tui, _) = common::setup(Runtime::Tui);
+    agy_tui.agent = AgentKind::Antigravity;
+    agy_tui.auto_compact_override = Some("0.5M".into());
+    let rec_tui = Record::prepare(agy_tui.clone(), &dir_tui.path().join("tui-with")).unwrap();
+    let ws_args = crewmoor::tui::workspace_args(&rec_tui);
+    let tab_args = crewmoor::tui::tab_args(&rec_tui, "w1");
+    for args in [ws_args, tab_args] {
+        assert!(
+            args.windows(2)
+                .any(|w| { w == ["--env", "AGY_CLI_AUTO_COMPACT_OVERRIDE=0.5M"] })
+        );
+    }
+    agy_tui.auto_compact_override = None;
+    agy_tui.store = dir_tui.path().join("bindings-tui-none");
+    let rec_tui_none = Record::prepare(agy_tui, &dir_tui.path().join("tui-none")).unwrap();
+    assert!(
+        !crewmoor::tui::workspace_args(&rec_tui_none)
+            .iter()
+            .any(|a| a.contains("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+    );
+}
 #[test]
 fn ambiguous_start_does_not_resend_and_process_location_is_independent() {
     for runtime in [Runtime::Tui, Runtime::Core] {

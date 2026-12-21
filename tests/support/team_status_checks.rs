@@ -1207,3 +1207,259 @@ pub fn unpaired_fifos_do_not_block_team_status() {
     fs::remove_file(&owner_binding).unwrap();
     fs::write(&owner_binding, &orig_owner).unwrap();
 }
+
+pub fn stop_fully_idle_and_readonly_native_context_observation() {
+    let dir = common::directory();
+    let socket = dir.path().join("core.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let fakes = make_core_fakes(4);
+    let team_cfg = build_four_agent_core_team(dir.path(), &socket);
+    let mut next = 0;
+    let mut core_layout = |_: &crewmoor::app::Binding| {
+        Ok(
+            json!({"version":1,"value":{"spaces":[{"id":"sp-existing","tabs":[{"id":"tb-existing"}]}]}}),
+        )
+    };
+    team::start(team_cfg, dir.path(), &mut core_layout, &mut |cfg, root| {
+        let host = CoreHost(&fakes[next]);
+        next += 1;
+        launch_core_role(cfg, root, &host)
+    })
+    .unwrap();
+
+    let team_dir = dir.path().join("teams/core-quad");
+    let base = dir.path().canonicalize().unwrap();
+    let registry = base.join("registry");
+    let agy_app_data = base.join("agy-app-data");
+    let lead_inst = role_instance(&team_dir, "lead");
+    let audit_inst = role_instance(&team_dir, "audit");
+
+    let agy_start = json!({"conversationId":"agy-ctx-1","cwd":base,"hookEventName":"SessionStart"});
+    feedback::ingest(
+        &registry,
+        &lead_inst,
+        &AgentKind::Antigravity,
+        &serde_json::to_vec(&agy_start).unwrap(),
+    )
+    .unwrap();
+    let codex_start = json!({"session_id":"codex-ctx-1","cwd":base,"hook_event_name":"SessionStart","source":"startup"});
+    feedback::ingest(
+        &registry,
+        &audit_inst,
+        &AgentKind::Codex,
+        &serde_json::to_vec(&codex_start).unwrap(),
+    )
+    .unwrap();
+    let codex_stop = json!({"session_id":"codex-ctx-1","cwd":base,"hook_event_name":"Stop"});
+    feedback::ingest(
+        &registry,
+        &audit_inst,
+        &AgentKind::Codex,
+        &serde_json::to_vec(&codex_stop).unwrap(),
+    )
+    .unwrap();
+
+    let agy_log = agy_app_data.join("brain/agy-ctx-1/.system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(agy_log.parent().unwrap()).unwrap();
+    let planner = json!({
+        "step_index": 12,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "input_tokens": 2413,
+        "cache_read_tokens": 118000,
+        "output_tokens": 640,
+        "content": "SECRET_TRANSCRIPT_BODY",
+        "thinking": "SECRET_THINKING_BODY"
+    });
+    fs::write(&agy_log, format!("{planner}\n")).unwrap();
+
+    // 1. Antigravity Stop fullyIdle=false + observed native context (zero writes under 0o500);
+    // Codex/Claude/OpenCode report unknown without directory enumeration.
+    let agy_stop_busy =
+        json!({"conversationId":"agy-ctx-1","cwd":base,"hookEventName":"Stop","fullyIdle":false});
+    feedback::ingest(
+        &registry,
+        &lead_inst,
+        &AgentKind::Antigravity,
+        &serde_json::to_vec(&agy_stop_busy).unwrap(),
+    )
+    .unwrap();
+    set_tree_mode(&agy_app_data, 0o500);
+    let (doc_busy, compact_busy) = run_status_with_agy_root(&team_dir, &agy_app_data);
+    set_tree_mode(&agy_app_data, 0o700);
+
+    assert_eq!(doc_busy["incomplete"], false);
+    assert_eq!(
+        doc_busy["roles"][0]["feedback"]["latest_native_event"]["fully_idle"],
+        false
+    );
+    assert_eq!(doc_busy["roles"][0]["context"]["status"], "observed");
+    assert_eq!(
+        doc_busy["roles"][0]["context"]["scope"],
+        "single_step_native_request_fields_only"
+    );
+    assert_eq!(
+        doc_busy["roles"][0]["context"]["antigravity"]["input_tokens"],
+        2413
+    );
+    assert_eq!(
+        doc_busy["roles"][0]["context"]["antigravity"]["cache_read_tokens"],
+        118000
+    );
+    assert_eq!(
+        doc_busy["roles"][0]["context"]["antigravity"]["output_tokens"],
+        640
+    );
+    assert_eq!(
+        doc_busy["roles"][0]["context"]["antigravity"]["step_index"],
+        12
+    );
+    assert_eq!(doc_busy["roles"][1]["context"]["status"], "unknown");
+    assert_eq!(doc_busy["roles"][2]["context"]["status"], "unknown");
+    assert_eq!(doc_busy["roles"][3]["context"]["status"], "unknown");
+    assert!(compact_busy.contains("event=Stop(native-hook,fully_idle=false)"));
+    assert!(compact_busy.contains("ctx=step(idx=12,in=2413,cache_read=118000,out=640)"));
+    let codex_line = compact_busy
+        .lines()
+        .find(|line| line.starts_with("audit (codex) "))
+        .unwrap();
+    assert!(codex_line.contains("ctx=unknown"));
+    for secret in ["SECRET_TRANSCRIPT_BODY", "SECRET_THINKING_BODY"] {
+        assert!(!doc_busy.to_string().contains(secret));
+        assert!(!compact_busy.contains(secret));
+    }
+
+    // 2. Antigravity Stop fullyIdle=true + newer SYSTEM/CHECKPOINT drops stale pre-compaction tokens.
+    let agy_stop_idle =
+        json!({"conversationId":"agy-ctx-1","cwd":base,"hookEventName":"Stop","fullyIdle":true});
+    feedback::ingest(
+        &registry,
+        &lead_inst,
+        &AgentKind::Antigravity,
+        &serde_json::to_vec(&agy_stop_idle).unwrap(),
+    )
+    .unwrap();
+    let ckpt = json!({
+        "step_index": 13,
+        "source": "SYSTEM",
+        "type": "CHECKPOINT",
+        "status": "DONE",
+        "created_at": "2026-12-21T09:10:00Z"
+    });
+    fs::write(&agy_log, format!("{planner}\n{ckpt}\n")).unwrap();
+    let (doc_ckpt, compact_ckpt) = run_status_with_agy_root(&team_dir, &agy_app_data);
+    assert_eq!(
+        doc_ckpt["roles"][0]["feedback"]["latest_native_event"]["fully_idle"],
+        true
+    );
+    assert_eq!(
+        doc_ckpt["roles"][0]["context"]["status"],
+        "compacted_awaiting_request"
+    );
+    assert!(doc_ckpt["roles"][0]["context"]["antigravity"]["input_tokens"].is_null());
+    assert_eq!(
+        doc_ckpt["roles"][0]["context"]["antigravity"]["checkpoint"]["status"],
+        "DONE"
+    );
+    assert_eq!(
+        doc_ckpt["roles"][0]["context"]["antigravity"]["checkpoint"]["created_at"],
+        "2026-12-21T09:10:00Z"
+    );
+    assert!(compact_ckpt.contains("event=Stop(native-hook,fully_idle=true)"));
+    assert!(compact_ckpt.contains("ctx=compacted(DONE,awaiting_request)"));
+
+    // 3. Antigravity Stop missing fullyIdle + transcript entry outside 1 MiB tail window -> unknown.
+    let agy_stop_missing = json!({"conversationId":"agy-ctx-1","cwd":base,"hookEventName":"Stop"});
+    feedback::ingest(
+        &registry,
+        &lead_inst,
+        &AgentKind::Antigravity,
+        &serde_json::to_vec(&agy_stop_missing).unwrap(),
+    )
+    .unwrap();
+    let big_pad = format!(
+        "{{\"step_index\":14,\"type\":\"GENERIC\",\"content\":\"{}\"}}\n",
+        "p".repeat(65_536)
+    );
+    let mut oversized = format!("{planner}\n");
+    for _ in 0..18 {
+        oversized.push_str(&big_pad);
+    }
+    fs::write(&agy_log, oversized).unwrap();
+    let (doc_tail, compact_tail) = run_status_with_agy_root(&team_dir, &agy_app_data);
+    assert_eq!(doc_tail["incomplete"], false);
+    assert!(doc_tail["roles"][0]["feedback"]["latest_native_event"]["fully_idle"].is_null());
+    assert_eq!(doc_tail["roles"][0]["context"]["status"], "unknown");
+    assert!(compact_tail.contains("event=Stop(native-hook,fully_idle=unknown)"));
+    assert!(compact_tail.contains("ctx=unknown"));
+
+    // 4. Symlink and FIFO safety: never attribute foreign session usage or block, never set incomplete.
+    assert_antigravity_symlink_and_fifo_degrade_to_unknown(&team_dir, &agy_app_data, &planner);
+}
+
+fn assert_antigravity_symlink_and_fifo_degrade_to_unknown(
+    team_dir: &Path,
+    agy_app_data: &Path,
+    planner: &Value,
+) {
+    let foreign_log =
+        agy_app_data.join("brain/foreign-conv/.system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(foreign_log.parent().unwrap()).unwrap();
+    fs::write(&foreign_log, format!("{planner}\n")).unwrap();
+
+    // Symlink target `transcript.jsonl` -> unknown, incomplete=false.
+    let agy_log = agy_app_data.join("brain/agy-ctx-1/.system_generated/logs/transcript.jsonl");
+    fs::remove_file(&agy_log).unwrap();
+    std::os::unix::fs::symlink(&foreign_log, &agy_log).unwrap();
+    let (doc_sym_file, compact_sym_file) = run_status_with_agy_root(team_dir, agy_app_data);
+    assert_eq!(doc_sym_file["incomplete"], false);
+    assert_eq!(doc_sym_file["roles"][0]["context"]["status"], "unknown");
+    assert!(compact_sym_file.contains("ctx=unknown"));
+
+    // Unpaired FIFO at `transcript.jsonl` -> non-blocking unknown, incomplete=false.
+    fs::remove_file(&agy_log).unwrap();
+    make_fifo(&agy_log);
+    let (doc_fifo, _) = run_status_with_agy_root(team_dir, agy_app_data);
+    assert_eq!(doc_fifo["incomplete"], false);
+    assert_eq!(doc_fifo["roles"][0]["context"]["status"], "unknown");
+
+    // Symlink session directory `brain/agy-ctx-1` -> unknown, incomplete=false.
+    let session_dir = agy_app_data.join("brain/agy-ctx-1");
+    fs::remove_dir_all(&session_dir).unwrap();
+    std::os::unix::fs::symlink(agy_app_data.join("brain/foreign-conv"), &session_dir).unwrap();
+    let (doc_sym_dir, _) = run_status_with_agy_root(team_dir, agy_app_data);
+    assert_eq!(doc_sym_dir["incomplete"], false);
+    assert_eq!(doc_sym_dir["roles"][0]["context"]["status"], "unknown");
+}
+
+fn run_status_with_agy_root(team_dir: &Path, agy_app_data: &Path) -> (Value, String) {
+    let dir_str = team_dir.to_str().unwrap();
+    let mut json_cmd = Command::new(CREWMOOR);
+    json_cmd
+        .args(["team", "status", dir_str, "--json"])
+        .env_remove("TOOL_RULE_HOOK_EXECUTABLE")
+        .env("ANTIGRAVITY_APP_DATA_DIR", agy_app_data);
+    let json_out = json_cmd.output().unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+
+    let mut compact_cmd = Command::new(CREWMOOR);
+    compact_cmd
+        .args(["team", "status", dir_str, "--compact"])
+        .env_remove("TOOL_RULE_HOOK_EXECUTABLE")
+        .env("ANTIGRAVITY_APP_DATA_DIR", agy_app_data);
+    let compact_out = compact_cmd.output().unwrap();
+    assert!(
+        compact_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compact_out.stderr)
+    );
+    (
+        serde_json::from_slice(&json_out.stdout).unwrap(),
+        String::from_utf8(compact_out.stdout).unwrap(),
+    )
+}

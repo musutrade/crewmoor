@@ -2015,3 +2015,80 @@ fn assert_summary_corrupt_session_and_non_regular_journal(registry: &std::path::
     assert_eq!(doc["incomplete"], true);
     assert_eq!(doc["halt"]["status"], "unknown");
 }
+
+#[test]
+fn feedback_show_summary_preserves_stop_fully_idle_tristate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = registration(dir.path());
+    reg.agent = AgentKind::Antigravity;
+    let ctx = feedback::register(dir.path(), reg).unwrap();
+    let start = json!({
+        "conversationId": "agy-conv-idle",
+        "cwd": dir.path(),
+        "hookEventName": "SessionStart"
+    });
+    feedback::ingest(
+        dir.path(),
+        &ctx.instance,
+        &AgentKind::Antigravity,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let out_start = run_feedback_show_cli(dir.path(), &ctx.instance, &["--summary"]);
+    assert!(out_start.status.success());
+    let doc_start: Value = serde_json::from_slice(&out_start.stdout).unwrap();
+    assert_eq!(doc_start["latest_native_event"]["event"], "SessionStart");
+    assert!(doc_start["latest_native_event"]["fully_idle"].is_null());
+
+    for (raw_idle, expected) in [
+        (Some(false), json!(false)),
+        (Some(true), json!(true)),
+        (None, json!(null)),
+    ] {
+        let mut stop = json!({
+            "conversationId": "agy-conv-idle",
+            "cwd": dir.path(),
+            "hookEventName": "Stop"
+        });
+        if let Some(idle) = raw_idle {
+            stop["fullyIdle"] = json!(idle);
+        }
+        feedback::ingest(
+            dir.path(),
+            &ctx.instance,
+            &AgentKind::Antigravity,
+            &serde_json::to_vec(&stop).unwrap(),
+        )
+        .unwrap();
+        let out = run_feedback_show_cli(dir.path(), &ctx.instance, &["--summary"]);
+        assert!(out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["latest_native_event"]["event"], "Stop");
+        assert!(
+            doc["latest_native_event"]
+                .as_object()
+                .unwrap()
+                .contains_key("fully_idle")
+        );
+        assert_eq!(doc["latest_native_event"]["fully_idle"], expected);
+    }
+
+    feedback::report(
+        dir.path(),
+        &ctx.instance,
+        "agy-conv-idle",
+        "agent",
+        "progress",
+        "working",
+    )
+    .unwrap();
+    let out_rep = run_feedback_show_cli(dir.path(), &ctx.instance, &["--summary"]);
+    assert!(out_rep.status.success());
+    let doc_rep: Value = serde_json::from_slice(&out_rep.stdout).unwrap();
+    assert!(
+        !doc_rep["latest_business_report"]
+            .as_object()
+            .unwrap()
+            .contains_key("fully_idle")
+    );
+}

@@ -408,6 +408,7 @@ pub const CHILD_MARKERS: &[&str] = &[
     "ANTIGRAVITY_ROOT_CONVERSATION_ID",
     "ANTIGRAVITY_SOURCE_METADATA",
     "ANTIGRAVITY_TRAJECTORY_ID",
+    crate::config::ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV,
     "CODEX_THREAD_ID",
     "CODEX_SESSION_ID",
     "CODEX_TOOL_CALL_ID",
@@ -429,7 +430,7 @@ pub const CHILD_MARKERS: &[&str] = &[
     "FORCE_COLOR",
 ];
 pub const ENV_PROGRAM: &str = "/usr/bin/env";
-fn check_env_program() -> Result<()> {
+pub(crate) fn check_env_program() -> Result<()> {
     if !crate::fs_util::is_executable(std::path::Path::new(ENV_PROGRAM)) {
         return Err("App child environment executable unavailable".into());
     }
@@ -445,6 +446,12 @@ pub fn child_argv(config: &crate::config::Config) -> Vec<String> {
                 .into_iter()
                 .map(|(key, value)| format!("{key}={value}")),
         );
+    }
+    if let Some(value) = &config.auto_compact_override {
+        argv.push(format!(
+            "{}={value}",
+            crate::config::ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV
+        ));
     }
     argv.extend(config.argv());
     argv

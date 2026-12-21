@@ -198,6 +198,7 @@ mod tests {
             team_project: None,
             trust_cwd: false,
             defer_initial_prompt: true,
+            auto_compact_override: None,
         };
         let mut record = Record::prepare(config, &cwd.join("launch")).unwrap();
         record.handle = Some("t1".into());

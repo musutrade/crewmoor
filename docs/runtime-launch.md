@@ -64,7 +64,14 @@ compared against `agy --version` during launch. CrewMoor accepts
 Codex role explicitly passes session-only folder trust for that role's `cwd`
 (`--settings '{"trustedWorkspaces":["<cwd>"]}'` for Antigravity;
 `-c 'projects={"<cwd>"={trust_level="trusted"}}'` for Codex) without editing global
-user configuration. An optional `initial_prompt` uses `agy --prompt-interactive` on single-role
+user configuration. Setting optional `auto_compact_override` (Antigravity only;
+validated as a positive integer such as `"120000"`, positive `K`/`M` shorthand
+such as `"120K"`/`"0.5M"`, or `"1%"`..`"100%"`) injects
+`AGY_CLI_AUTO_COMPACT_OVERRIDE=<value>` only into that role's child process across
+core (`app::child_argv`), TUI (`--env`), and `team rotate`, while `CHILD_MARKERS`
+and native launch env sanitization strip any inherited
+`AGY_CLI_AUTO_COMPACT_OVERRIDE` from unconfigured roles without modifying global
+environment or shared servers. An optional `initial_prompt` uses `agy --prompt-interactive` on single-role
 `launch` (or when `CREWMOOR_ANTIGRAVITY_PROMPT_DELAY_MS=0` in `team start`);
 by default `team start` omits `--prompt-interactive` from launch argv
 (`defer_initial_prompt: true`) and submits `initial_prompt` once after the

@@ -42,6 +42,7 @@ pub fn config(base: &Path, runtime: Runtime) -> Config {
         team_project: None,
         trust_cwd: false,
         defer_initial_prompt: false,
+        auto_compact_override: None,
     }
 }
 #[derive(Default)]

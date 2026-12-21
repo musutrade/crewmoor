@@ -14,6 +14,7 @@ const REMOVED: &[&str] = &[
     "CODEX_SANDBOX",
     "CODEX_SANDBOX_NETWORK_DISABLED",
     "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE",
     "HERDR_SOCKET_PATH",
     "HERDR_SESSION",
     "HERDR_CONFIG_PATH",
@@ -122,6 +123,7 @@ fn app_direct_exec_strips_inherited_metadata_preserves_native_scope_and_execs_ex
     use crewmoor::{app, config::AgentKind, feedback::INSTANCE_ENV, native::strings};
     assert!(app::CHILD_MARKERS.contains(&"OSC7577_TOKEN"));
     assert!(app::CHILD_MARKERS.contains(&"ANTIGRAVITY_CONVERSATION_ID"));
+    assert!(app::CHILD_MARKERS.contains(&"AGY_CLI_AUTO_COMPACT_OVERRIDE"));
     assert!(!app::CHILD_MARKERS.contains(&"ANTIGRAVITY_CLI_CONFIG_DIR"));
     assert!(!app::CHILD_MARKERS.contains(&"ANTIGRAVITY_APP_DATA_DIR"));
     for agent in [AgentKind::Claude, AgentKind::Codex] {
@@ -194,4 +196,49 @@ fn app_direct_exec_strips_inherited_metadata_preserves_native_scope_and_execs_ex
             );
         }
     }
+    assert_app_auto_compact_override_isolation();
+}
+
+fn assert_app_auto_compact_override_isolation() {
+    use crewmoor::{app, config::AgentKind, native::strings};
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mut config, _) = common::setup(Runtime::Core);
+    let probe = dir.path().join("probe-compact.sh");
+    std::fs::write(
+        &probe,
+        "#!/bin/sh\nprintf '%s' \"${AGY_CLI_AUTO_COMPACT_OVERRIDE:-UNSET}\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    config.agent = AgentKind::Antigravity;
+    config.agent_executable = probe;
+    config.app = Some(super::app_checks::binding(dir.path()));
+
+    // Configured Antigravity role overrides poisoned parent marker with its own value.
+    config.auto_compact_override = Some("120K".into());
+    let rec_with = Record::prepare(config.clone(), &dir.path().join("app-agy-with")).unwrap();
+    let (_, params_with) = app::request(&rec_with, &strings(&["run"])).unwrap();
+    let argv_with: Vec<String> = serde_json::from_value(params_with["argv"].clone()).unwrap();
+    let out_with = Command::new(&argv_with[0])
+        .args(&argv_with[1..])
+        .env("AGY_CLI_AUTO_COMPACT_OVERRIDE", "999999")
+        .output()
+        .unwrap();
+    assert!(out_with.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_with.stdout), "120K");
+
+    // Unconfigured Antigravity role strips poisoned parent marker completely.
+    config.auto_compact_override = None;
+    config.store = dir.path().join("bindings-none");
+    let rec_none = Record::prepare(config, &dir.path().join("app-agy-none")).unwrap();
+    let (_, params_none) = app::request(&rec_none, &strings(&["run"])).unwrap();
+    let argv_none: Vec<String> = serde_json::from_value(params_none["argv"].clone()).unwrap();
+    let out_none = Command::new(&argv_none[0])
+        .args(&argv_none[1..])
+        .env("AGY_CLI_AUTO_COMPACT_OVERRIDE", "999999")
+        .output()
+        .unwrap();
+    assert!(out_none.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_none.stdout), "UNSET");
 }
