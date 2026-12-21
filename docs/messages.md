@@ -448,11 +448,12 @@ give `core` `terminal.send` a read budget of `max(60 s, configured draft_wait) +
 calls keep 10 s and Hook forwards (`Bounded`) keep their 8 s default shared
 budget unchanged. `herdr-core/config.toml` is read safely as a regular file up
 to 4 MiB; if an existing config file is non-regular, unreadable, exceeds that
-safety limit, or contains invalid TOML / invalid `draft_wait` without an
-explicit `CREWMOOR_CORE_SEND_TIMEOUT_MS` override, both senders (`message send`,
-including Antigravity without leaving orphan `.pending` tickets, and
-`team::prompt` deferred `initial_prompt`) and `reconcile` fail closed before
-submission/revocation rather than silently shortening the wait window. If a `herdr-core` RPC read still hits `WouldBlock`
+safety limit, or contains invalid TOML / invalid `draft_wait`, senders
+(`message send`, including Antigravity without leaving orphan `.pending`
+tickets, and `team::prompt` deferred `initial_prompt`) fail closed before
+submission unless `CREWMOOR_CORE_SEND_TIMEOUT_MS` is explicitly set, while
+`reconcile` always fails closed and requires a readable, valid
+`herdr-core/config.toml` to confirm the `draft_wait` window. If a `herdr-core` RPC read still hits `WouldBlock`
 or `TimedOut` (Linux `SO_RCVTIMEO` `EAGAIN` / `os error 11`), or its wall
 deadline expires across `EINTR` retries, CrewMoor maps it to an explicit
 `TimedOut` error (`core RPC <method> timed out after <N>s waiting for response`,

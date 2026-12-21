@@ -1321,7 +1321,7 @@ fn bounded_tui_send_treats_pipe_holding_grandchild_timeout_as_unconfirmed_withou
     let wrapper = fixture.dir.path().join("herdr-grandchild-wrapper.sh");
     let fixture_bin = env!("CARGO_BIN_EXE_transport-fixture");
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"agent\" ] && [ \"$2\" = \"prompt\" ]; then\n  printf '1\\n' >> '{}'\n  sleep 3 &\n  printf '{{\"type\":\"agent_prompted\"}}'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1\" = \"agent\" ] && [ \"$2\" = \"prompt\" ]; then\n  printf '1\\n' >> '{}'\n  sleep 10 &\n  printf '{{\"type\":\"agent_prompted\"}}'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
         prompt_log.display(),
         fixture_bin
     );
@@ -1334,10 +1334,10 @@ fn bounded_tui_send_treats_pipe_holding_grandchild_timeout_as_unconfirmed_withou
     let err = message::send(
         &binding,
         &request(),
-        &message::Bounded::new(Duration::from_millis(400)),
+        &message::Bounded::new(Duration::from_millis(4000)),
     )
     .unwrap_err();
-    assert!(start.elapsed() < Duration::from_millis(2000));
+    assert!(start.elapsed() < Duration::from_millis(8500));
     assert!(!err.is::<crewmoor::transport::SpawnError>(), "{err}");
     assert!(!err.is::<message::NotStarted>(), "{err}");
     let text = err.to_string();

@@ -75,6 +75,12 @@ pub(crate) fn core_reconcile_wait() -> Result<Duration> {
     reconcile_wait_for_config(herdr_core_config_path().as_deref())
 }
 
+#[derive(Clone, Copy)]
+enum ConfigPurpose {
+    Send,
+    Reconcile,
+}
+
 pub(crate) fn resolve_core_send_timeout(
     raw_env: Option<&str>,
     config_path: Option<&Path>,
@@ -82,14 +88,14 @@ pub(crate) fn resolve_core_send_timeout(
     if let Some(override_timeout) = parse_timeout_env(raw_env) {
         return Ok(override_timeout);
     }
-    let draft_wait = read_herdr_core_draft_wait(config_path)?;
+    let draft_wait = read_herdr_core_draft_wait(config_path, ConfigPurpose::Send)?;
     Ok(draft_wait
         .max(DEFAULT_HERDR_CORE_DRAFT_WAIT)
         .saturating_add(CORE_SEND_MARGIN))
 }
 
 fn reconcile_wait_for_config(config_path: Option<&Path>) -> Result<Duration> {
-    let draft_wait = read_herdr_core_draft_wait(config_path)?;
+    let draft_wait = read_herdr_core_draft_wait(config_path, ConfigPurpose::Reconcile)?;
     Ok(draft_wait
         .max(DEFAULT_HERDR_CORE_DRAFT_WAIT)
         .saturating_add(CORE_RECONCILE_QUIET_MARGIN))
@@ -117,39 +123,55 @@ fn herdr_core_config_path_from(
     Some(home.join(".config/herdr-core/config.toml"))
 }
 
-fn config_error(path: &Path, detail: &str) -> Box<dyn std::error::Error> {
-    Box::new(CoreTimeoutConfigError(format!(
-        "herdr-core config {} {detail}; fix the config or set {CORE_SEND_TIMEOUT_ENV} explicitly",
-        path.display()
-    )))
+fn config_error(path: &Path, detail: &str, purpose: ConfigPurpose) -> Box<dyn std::error::Error> {
+    match purpose {
+        ConfigPurpose::Send => Box::new(CoreTimeoutConfigError(format!(
+            "herdr-core config {} {detail}; fix the config or set {CORE_SEND_TIMEOUT_ENV} explicitly",
+            path.display()
+        ))),
+        ConfigPurpose::Reconcile => format!(
+            "herdr-core config {} {detail}; reconcile requires a readable, valid herdr-core/config.toml to confirm the draft_wait window",
+            path.display()
+        )
+        .into(),
+    }
 }
 
-fn read_herdr_core_draft_wait(path: Option<&Path>) -> Result<Duration> {
+fn read_herdr_core_draft_wait(path: Option<&Path>, purpose: ConfigPurpose) -> Result<Duration> {
     let Some(path) = path else {
         return Ok(DEFAULT_HERDR_CORE_DRAFT_WAIT);
     };
-    let Some(text) = read_regular_config_text(path)? else {
+    let Some(text) = read_regular_config_text(path, purpose)? else {
         return Ok(DEFAULT_HERDR_CORE_DRAFT_WAIT);
     };
-    parse_draft_wait_toml(&text).map_err(|detail| config_error(path, &detail))
+    parse_draft_wait_toml(&text).map_err(|detail| config_error(path, &detail, purpose))
 }
 
-fn read_regular_config_text(path: &Path) -> Result<Option<String>> {
+fn read_regular_config_text(path: &Path, purpose: ConfigPurpose) -> Result<Option<String>> {
     match fs::metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(config_error(path, &format!("unreadable ({error})"))),
-        Ok(meta) => read_existing_config_text(path, &meta).map(Some),
+        Err(error) => Err(config_error(
+            path,
+            &format!("unreadable ({error})"),
+            purpose,
+        )),
+        Ok(meta) => read_existing_config_text(path, &meta, purpose).map(Some),
     }
 }
 
-fn read_existing_config_text(path: &Path, meta: &fs::Metadata) -> Result<String> {
+fn read_existing_config_text(
+    path: &Path,
+    meta: &fs::Metadata,
+    purpose: ConfigPurpose,
+) -> Result<String> {
     if !meta.is_file() {
-        return Err(config_error(path, "is not a regular file"));
+        return Err(config_error(path, "is not a regular file", purpose));
     }
-    let file = fs::File::open(path).map_err(|error| config_error(path, &error.to_string()))?;
+    let file =
+        fs::File::open(path).map_err(|error| config_error(path, &error.to_string(), purpose))?;
     let bytes = crate::fs_util::read_bounded(file, MAX_HERDR_CORE_CONFIG_BYTES, "herdr-core")
-        .map_err(|error| config_error(path, &error.to_string()))?;
-    String::from_utf8(bytes).map_err(|error| config_error(path, &error.to_string()))
+        .map_err(|error| config_error(path, &error.to_string(), purpose))?;
+    String::from_utf8(bytes).map_err(|error| config_error(path, &error.to_string(), purpose))
 }
 
 fn parse_draft_wait_toml(text: &str) -> std::result::Result<Duration, String> {
@@ -373,7 +395,17 @@ mod tests {
         );
         assert_eq!(herdr_core_config_path_from(None, None), None);
         // Non-regular config (directory) must fail closed for BOTH send and reconcile.
-        assert!(reconcile_wait_for_config(Some(Path::new("/tmp"))).is_err());
+        let rec_dir_err = reconcile_wait_for_config(Some(Path::new("/tmp")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !rec_dir_err.contains(CORE_SEND_TIMEOUT_ENV),
+            "{rec_dir_err}"
+        );
+        assert!(
+            rec_dir_err.contains("reconcile requires a readable, valid herdr-core/config.toml"),
+            "{rec_dir_err}"
+        );
         let dir_err = resolve_core_send_timeout(None, Some(Path::new("/tmp"))).unwrap_err();
         assert!(dir_err.is::<CoreTimeoutConfigError>(), "{dir_err}");
         assert!(dir_err.to_string().contains(CORE_SEND_TIMEOUT_ENV));
@@ -385,17 +417,39 @@ mod tests {
             vec![b'#'; (MAX_HERDR_CORE_CONFIG_BYTES + 16) as usize],
         )
         .unwrap();
-        assert!(reconcile_wait_for_config(Some(&huge)).is_err());
+        let rec_huge_err = reconcile_wait_for_config(Some(&huge))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !rec_huge_err.contains(CORE_SEND_TIMEOUT_ENV),
+            "{rec_huge_err}"
+        );
+        assert!(
+            rec_huge_err.contains("reconcile requires a readable, valid herdr-core/config.toml"),
+            "{rec_huge_err}"
+        );
         let huge_err = resolve_core_send_timeout(None, Some(&huge)).unwrap_err();
         assert!(huge_err.is::<CoreTimeoutConfigError>(), "{huge_err}");
+        assert!(huge_err.to_string().contains(CORE_SEND_TIMEOUT_ENV));
         assert_eq!(
             resolve_core_send_timeout(Some("900"), Some(&huge)).unwrap(),
             Duration::from_millis(900)
         );
         let bad = dir.path().join("bad.toml");
         fs::write(&bad, "draft_wait = \"bad\"\n").unwrap();
-        assert!(reconcile_wait_for_config(Some(&bad)).is_err());
+        let rec_bad_err = reconcile_wait_for_config(Some(&bad))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !rec_bad_err.contains(CORE_SEND_TIMEOUT_ENV),
+            "{rec_bad_err}"
+        );
+        assert!(
+            rec_bad_err.contains("reconcile requires a readable, valid herdr-core/config.toml"),
+            "{rec_bad_err}"
+        );
         let bad_err = resolve_core_send_timeout(None, Some(&bad)).unwrap_err();
         assert!(bad_err.is::<CoreTimeoutConfigError>(), "{bad_err}");
+        assert!(bad_err.to_string().contains(CORE_SEND_TIMEOUT_ENV));
     }
 }
