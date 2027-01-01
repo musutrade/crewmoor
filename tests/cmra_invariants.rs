@@ -248,6 +248,7 @@ fn sample_role(name: &str, base: &Path, bin: &Path) -> team::Role {
         label: None,
         trust_cwd: false,
         auto_compact_override: None,
+        workspace_mode: crewmoor::config::WorkspaceMode::ReadWrite,
     }
 }
 

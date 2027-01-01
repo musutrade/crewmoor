@@ -85,13 +85,13 @@ fn send(binding_path: &str, message: &str, compact: bool, verify: bool) -> Resul
     let binding = super::receipt::load_binding_readonly(path)?;
     let message = read_message(message)?;
     if verify {
-        require_verified_handoff(&message)?;
+        require_verified_handoff(&binding, &message)?;
     }
     let result = super::send_with_receipts(path, &binding, &message, &Native);
     emit_send(&message, result, compact)
 }
-fn require_verified_handoff(message: &Message) -> Result<()> {
-    let report = super::verify_message_handoff(message)?;
+fn require_verified_handoff(binding: &Binding, message: &Message) -> Result<()> {
+    let report = super::verify_message_handoff_with_binding(binding, message)?;
     if report.overall != super::VerificationStatus::Verified {
         return Err(format!(
             "handoff verification did not pass ({}): {}",

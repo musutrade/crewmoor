@@ -30,7 +30,8 @@ pub use transport::{
 };
 pub use verify_handoff::{
     FactCheck, HandoffVerification, VerificationStatus, format_verification_compact,
-    verify_handoff, verify_message_handoff,
+    verify_handoff, verify_handoff_for_role, verify_message_handoff,
+    verify_message_handoff_with_binding,
 };
 /// Prefix of every send error raised after the native prompt call was made.
 pub const SUBMISSION_UNCONFIRMED: &str = "message submission unconfirmed";
@@ -223,7 +224,7 @@ fn do_send<'a>(
 ) -> Result<Receipt<'a>> {
     let recipient_constraints =
         resolve_recipient_constraints(binding, &message.to, feedback_view.is_some() || is_halt)?;
-    let handoff_verification = verify_business_handoff(message, feedback_view.is_none());
+    let handoff_verification = verify_business_handoff(binding, message, feedback_view.is_none());
     let envelope = Envelope {
         team: &binding.team,
         recipient_constraints,
@@ -243,11 +244,22 @@ fn resolve_recipient_constraints(binding: &Binding, to: &str, skip: bool) -> Res
     constraint::recipient(binding, to)
 }
 
-fn verify_business_handoff(message: &Message, is_business: bool) -> Option<HandoffVerification> {
+fn verify_business_handoff(
+    binding: &Binding,
+    message: &Message,
+    is_business: bool,
+) -> Option<HandoffVerification> {
     if !is_business {
         return None;
     }
-    message.handoff.as_ref().map(verify_handoff)
+    let claim = message.handoff.as_ref()?;
+    match verify_handoff::resolve_sender_workspace_mode(binding, &message.from) {
+        Ok(mode) => Some(verify_handoff_for_role(claim, mode)),
+        Err(err) => Some(verify_handoff::config_error_verification(
+            claim,
+            &err.to_string(),
+        )),
+    }
 }
 
 fn dispatch_agent_send<'a>(

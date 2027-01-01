@@ -13,7 +13,7 @@ pub const RULES_ENV: &str = "TOOL_RULE_HOOK_RULES";
 pub const VERIFY_ENV: &str = "TOOL_RULE_HOOK_VERIFY";
 pub const CONTEXT_ENV: &str = "TOOL_RULE_HOOK_CONTEXT";
 const OPENCODE: &[u8] = include_bytes!("../assets/opencode/index.ts");
-const USAGE: &str = "usage: tool-rule-hook hook|optional-hook|codex-hook|antigravity-hook|bridge; validate RULES; export-plugin|export-marketplace|export-opencode NEW_DIRECTORY; [codex-]session-bind|session-update|session-end|session-show STORE < REQUEST; bridge-session STORE REALM; rules-update DEST SOURCE";
+const USAGE: &str = "usage: tool-rule-hook --version; hook|optional-hook|codex-hook|antigravity-hook|bridge; validate RULES; export-plugin|export-marketplace|export-opencode NEW_DIRECTORY; [codex-]session-bind|session-update|session-end|session-show STORE < REQUEST; bridge-session STORE REALM; rules-update DEST SOURCE";
 #[derive(Debug, Serialize)]
 pub struct Decision {
     pub decision: &'static str,
@@ -30,6 +30,10 @@ pub fn cli(args: &[String]) -> Result<()> {
 }
 fn cli_hook(mode: &str) -> Result<()> {
     match mode {
+        "--version" => {
+            println!("tool-rule-hook {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "optional-hook" => emit_optional(),
         "codex-hook" => crate::codex::emit(),
         "antigravity-hook" => emit_antigravity(),
@@ -427,6 +431,11 @@ pub(crate) fn native_output(decision: &Decision) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_version_succeeds() {
+        cli(&["--version".into()]).unwrap();
+    }
 
     #[test]
     fn execute_bounds_stdout_reader_when_grandchild_holds_pipe_open() {

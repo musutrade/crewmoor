@@ -41,6 +41,9 @@ dispatcher 使用固定 worker binding 派工并接收回报，只设这一层�
 | `crewmoor team` | 发现配置事实、启动/停止团队、绑定 worker、零写入 `status`、受控换班 `rotate`、`compact`、`constraint`、`allow-rule`、`rename-tabs` |
 | `crewmoor message` | 绑定通道、`send`（文件或 `-` stdin 直传，可选 `--verify-handoff`）、零写入 `query` 回执、`reconcile` 撤销孤儿 Antigravity 票据、客观验真 `verify-handoff`、`source` |
 | `crewmoor trace` | 零写入、零建锁、FIFO 安全的统一因果时间线，跨角色归并 `receipts.jsonl`、`events.jsonl` 与 `rotations/`（支持 `--compact` / `--json` / `--sanitize`） |
+| `crewmoor project` | 校验官方版本化的 `.crewmoor/project.json` 仓库开发流契约（`validate PATH [--json]`） |
+| `crewmoor batch` | 原子化批次原语：`prepare`（独立 per-worktree git exclude + 失败全自动回滚）、零写入 `check` 与守卫式 `disband` |
+| `crewmoor trust-check` | 跨组件信任锚与协议握手（`crewmoor`、`tool-rule-hook`、`crewmoor-rattle-authority` SHA-256 与版本漂移检测） |
 | `crewmoor feedback` | 注册实例、处理 `hook`、查看 `show` / `show --summary`、`repair` 修复损坏日志、本地 `report`、管理 `hooks` |
 | `crewmoor issue` | 分配 GitHub Issue，查询完成状态，取下一项 |
 | `crewmoor app-target` | 从运行中的 herdr-core 生成 `app-target.toml` |
@@ -80,8 +83,14 @@ crewmoor team start /absolute/team.toml /absolute/state
 # 使用返回的 team_dir；可绑定单个 worker 或一次性绑定全部未绑 worker。
 crewmoor team bind /absolute/state/teams/sample-team worker
 crewmoor team bind /absolute/state/teams/sample-team --all
-# 为受限角色原子追加精确定向白名单（需提供可信 TOOL_RULE_HOOK_EXECUTABLE 锚点；若配置活跃 session_store 自动 CAS 刷新）：
-TOOL_RULE_HOOK_EXECUTABLE=/absolute/bin/tool-rule-hook crewmoor team allow-rule /absolute/state/teams/sample-team worker -- cargo test --locked --test team
+# 为受限角色原子追加可审计作用域白名单（支持 --reason / --for-message / --expires / --until-rotate，换班或到期自动收敛）：
+TOOL_RULE_HOOK_EXECUTABLE=/absolute/bin/tool-rule-hook crewmoor team allow-rule /absolute/state/teams/sample-team worker --reason "定向验证" --for-message req-001 --until-rotate -- cargo test --locked --test team
+# 校验仓库契约、原子化批次管理与跨组件信任锚握手：
+crewmoor project validate /absolute/repo/.crewmoor/project.json --json
+crewmoor batch prepare /absolute/batch-spec.json --json
+crewmoor batch check /absolute/batch-dir --json
+crewmoor batch disband /absolute/batch-dir --json
+crewmoor trust-check --compact
 # 零写入只读团队状态快照：
 crewmoor team status /absolute/state/teams/sample-team --compact
 # 受控换班或空闲压缩：

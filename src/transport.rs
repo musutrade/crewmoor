@@ -1,6 +1,6 @@
 use crate::{Result, failure::NativeFailure};
 use std::{
-    io::{ErrorKind, Read, Seek},
+    io::{ErrorKind, Read, Seek, Write},
     os::fd::{AsRawFd, RawFd},
     process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio},
     time::{Duration, Instant},
@@ -43,6 +43,27 @@ pub fn output_piped(cmd: &mut Command, limit: Duration) -> Result<Output> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| SpawnError(error.into()))?;
+    collect_piped(&mut child, limit)
+}
+/// Same as [`output_piped`], writing a small stdin payload (e.g. PreToolUse JSON) and
+/// closing stdin before draining stdout/stderr under one shared deadline.
+pub fn output_piped_with_stdin(
+    cmd: &mut Command,
+    stdin_bytes: &[u8],
+    limit: Duration,
+) -> Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| SpawnError(error.into()))?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(error) = stdin.write_all(stdin_bytes)
+    {
+        reap_child(&mut child);
+        return Err(error.into());
+    }
     collect_piped(&mut child, limit)
 }
 fn collect_piped(child: &mut Child, limit: Duration) -> Result<Output> {

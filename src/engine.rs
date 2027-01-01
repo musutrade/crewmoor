@@ -292,7 +292,7 @@ fn run_operate(
     }
     Record::load(&record.root)
 }
-const TOP_USAGE: &str = "usage: crewmoor <command> [args]\n\ncommands:\n  launch CONFIG STATE    launch one Agent container\n  inspect STATE          observe a recorded launch\n  stop STATE             stop a recorded launch\n  team ...               generate/start/status/bind/rotate/stop/compact/constraint/allow-rule/rename-tabs\n  message ...            bind/send/query/reconcile/verify-handoff/source team messages\n  trace TEAM_DIR         zero-write read-only causal timeline across roles and rotations\n  feedback ...           register/hook/show/repair/report/hooks\n  issue ...              assign/next/current/done GitHub issues\n  app-target ...         generate an App/core target file\n  tool-policy ...        verify role tool-rule-hook context\n  --version              print version\n  --help, -h             print this help";
+const TOP_USAGE: &str = "usage: crewmoor <command> [args]\n\ncommands:\n  launch CONFIG STATE    launch one Agent container\n  inspect STATE          observe a recorded launch\n  stop STATE             stop a recorded launch\n  team ...               generate/start/status/bind/rotate/stop/compact/constraint/allow-rule/rename-tabs\n  message ...            bind/send/query/reconcile/verify-handoff/source team messages\n  trace TEAM_DIR         zero-write read-only causal timeline across roles and rotations\n  project ...            validate .crewmoor/project.json repository workflow contracts\n  batch ...              atomic prepare/check/disband for isolated role worktrees\n  trust-check ...        cross-component SHA-256 and protocol trust handshake\n  feedback ...           register/hook/show/repair/report/hooks\n  issue ...              assign/next/current/done GitHub issues\n  app-target ...         generate an App/core target file\n  tool-policy ...        verify role tool-rule-hook context\n  --version              print version\n  --help, -h             print this help";
 
 pub(crate) fn print_help(args: &[String], usage: &str) -> bool {
     if let [flag] = args
@@ -307,14 +307,28 @@ pub fn cli(args: &[String]) -> Result<()> {
     let Some((cmd, rest)) = args.split_first() else {
         return lifecycle_cli(args);
     };
-    match cmd.as_str() {
-        "app-target" => crate::app_target::cli(rest),
-        "feedback" => crate::feedback::cli(rest),
-        "issue" => crate::issue::cli(rest),
-        "message" => crate::message::cli(rest),
-        "team" => crate::team::cli(rest),
+    if let Some(res) = dispatch_core_cli(cmd, rest) {
+        return res;
+    }
+    dispatch_ops_cli(cmd, rest, args)
+}
+fn dispatch_core_cli(cmd: &str, rest: &[String]) -> Option<Result<()>> {
+    match cmd {
+        "app-target" => Some(crate::app_target::cli(rest)),
+        "feedback" => Some(crate::feedback::cli(rest)),
+        "issue" => Some(crate::issue::cli(rest)),
+        "message" => Some(crate::message::cli(rest)),
+        "team" => Some(crate::team::cli(rest)),
+        _ => None,
+    }
+}
+fn dispatch_ops_cli(cmd: &str, rest: &[String], args: &[String]) -> Result<()> {
+    match cmd {
+        "batch" => crate::batch::cli(rest),
+        "project" => crate::project_contract::cli(rest),
         "tool-policy" => crate::tool_policy::cli(rest),
         "trace" => crate::trace::cli(rest),
+        "trust-check" => crate::trust::cli(rest),
         _ => lifecycle_cli(args),
     }
 }

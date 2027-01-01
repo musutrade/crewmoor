@@ -100,10 +100,40 @@ pub fn verify_message_handoff(message: &Message) -> Result<HandoffVerification> 
     Ok(verify_handoff(claim))
 }
 
+/// Verifies the optional `handoff` claim attached to a [`Message`] while enforcing the sender
+/// role's configured `workspace_mode` from `binding.config.team_config` when present.
+pub fn verify_message_handoff_with_binding(
+    binding: &super::Binding,
+    message: &Message,
+) -> Result<HandoffVerification> {
+    message.validate()?;
+    let claim = message
+        .handoff
+        .as_ref()
+        .ok_or("message does not contain a typed handoff claim")?;
+    let configured_mode = resolve_sender_workspace_mode(binding, &message.from)?;
+    Ok(verify_handoff_for_role(claim, configured_mode))
+}
+
 /// Runs all deterministic read-only git, file SHA-256, and CRAP-scope checks on a [`HandoffClaim`].
 pub fn verify_handoff(claim: &HandoffClaim) -> HandoffVerification {
+    verify_handoff_for_role(claim, None)
+}
+
+/// Runs [`verify_handoff`] while enforcing an optional configured sender `workspace_mode` from
+/// `team.json` so a `read_only` role cannot bypass cleanliness checks by omitting `workspace_mode`.
+pub fn verify_handoff_for_role(
+    claim: &HandoffClaim,
+    configured_mode: Option<crate::config::WorkspaceMode>,
+) -> HandoffVerification {
     let mut checks = Vec::new();
     let git = verify_git_claims(claim, &mut checks);
+    verify_workspace_mode(
+        &git.repo,
+        claim.workspace_mode,
+        configured_mode,
+        &mut checks,
+    );
     verify_evidence_files(&git.repo, &claim.evidence_files, &mut checks);
     verify_gate_checks(&git, claim, &mut checks);
     let overall = aggregate_overall(claim, &checks);
@@ -117,6 +147,75 @@ pub fn verify_handoff(claim: &HandoffClaim) -> HandoffVerification {
         business_completion: "unknown",
         note: VERIFY_NOTE,
         checks,
+    }
+}
+
+pub(super) fn resolve_sender_workspace_mode(
+    binding: &super::Binding,
+    sender: &str,
+) -> Result<Option<crate::config::WorkspaceMode>> {
+    let Some(team_path) = binding.config.team_config.as_deref() else {
+        return Ok(None);
+    };
+    let file = open_regular_nofollow(team_path)?;
+    let bytes = crate::fs_util::read_bounded(file, 1_048_576, "team config")?;
+    let team: crate::team::Team = serde_json::from_slice(&bytes)?;
+    Ok(Some(team.role(sender)?.workspace_mode))
+}
+
+pub(super) fn config_error_verification(claim: &HandoffClaim, detail: &str) -> HandoffVerification {
+    let mut report = verify_handoff_for_role(claim, None);
+    push_check(
+        &mut report.checks,
+        "workspace_mode_config",
+        VerificationStatus::Mismatch,
+        format!("cannot verify configured role workspace_mode from team.json: {detail}"),
+    );
+    report.overall = VerificationStatus::Mismatch;
+    report
+}
+
+fn verify_workspace_mode(
+    repo: &Path,
+    claim_mode: crate::config::WorkspaceMode,
+    configured_mode: Option<crate::config::WorkspaceMode>,
+    checks: &mut Vec<FactCheck>,
+) {
+    if configured_mode == Some(crate::config::WorkspaceMode::ReadOnly) {
+        if claim_mode != crate::config::WorkspaceMode::ReadOnly {
+            push_check(
+                checks,
+                "workspace_mode_claim",
+                VerificationStatus::Mismatch,
+                "configured read_only role claimed workspace_mode=read_write",
+            );
+        }
+        verify_read_only_workspace(repo, checks);
+    } else if claim_mode == crate::config::WorkspaceMode::ReadOnly {
+        verify_read_only_workspace(repo, checks);
+    }
+}
+
+fn verify_read_only_workspace(repo: &Path, checks: &mut Vec<FactCheck>) {
+    match git_output(repo, &["status", "--porcelain"]) {
+        Ok(out) if out.is_empty() => push_check(
+            checks,
+            "workspace_read_only",
+            VerificationStatus::Verified,
+            "read_only worktree has zero dirty or untracked writes",
+        ),
+        Ok(_) => push_check(
+            checks,
+            "workspace_read_only",
+            VerificationStatus::Mismatch,
+            "read_only worktree has dirty or untracked writes",
+        ),
+        Err(detail) => push_check(
+            checks,
+            "workspace_read_only",
+            VerificationStatus::Mismatch,
+            format!("cannot verify read_only worktree cleanliness: {detail}"),
+        ),
     }
 }
 
@@ -383,17 +482,30 @@ fn resolve_safe_path(repo: &Path, raw: &str) -> std::result::Result<PathBuf, Str
 /// verifies `S_ISREG` and size cap, and streams bytes into pure-Rust SHA-256.
 pub(crate) fn hash_regular_file_nofollow(path: &Path) -> std::result::Result<String, String> {
     let mut file = open_regular_nofollow(path)?;
+    hash_open_file(&mut file)
+}
+
+/// Streams an already-opened regular file descriptor into pure-Rust SHA-256 under the size cap.
+pub(crate) fn hash_open_file(file: &mut File) -> std::result::Result<String, String> {
+    hash_open_file_capped(file, MAX_EVIDENCE_FILE_BYTES)
+}
+
+/// Streams an already-opened regular file descriptor into pure-Rust SHA-256 under `max_bytes`.
+pub(crate) fn hash_open_file_capped(
+    file: &mut File,
+    max_bytes: u64,
+) -> std::result::Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     let mut total = 0u64;
     loop {
-        let n = read_retry_eintr(&mut file, &mut buf).map_err(|e| format!("read error: {e}"))?;
+        let n = read_retry_eintr(file, &mut buf).map_err(|e| format!("read error: {e}"))?;
         if n == 0 {
             break;
         }
         total = total.saturating_add(n as u64);
-        if total > MAX_EVIDENCE_FILE_BYTES {
-            return Err(format!("file exceeds {MAX_EVIDENCE_FILE_BYTES} bytes"));
+        if total > max_bytes {
+            return Err(format!("file exceeds {max_bytes} bytes"));
         }
         hasher.update(&buf[..n]);
     }
@@ -411,6 +523,13 @@ fn read_retry_eintr(src: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 pub(crate) fn open_regular_nofollow(path: &Path) -> std::result::Result<File, String> {
+    open_regular_nofollow_capped(path, MAX_EVIDENCE_FILE_BYTES)
+}
+
+pub(crate) fn open_regular_nofollow_capped(
+    path: &Path,
+    max_bytes: u64,
+) -> std::result::Result<File, String> {
     #[cfg(target_os = "linux")]
     {
         let cpath = CString::new(path.as_os_str().as_bytes())
@@ -423,11 +542,11 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> std::result::Result<File, St
         }
         // SAFETY: `raw` is a freshly opened valid file descriptor.
         let file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
-        verify_regular_fd(path, file)
+        verify_regular_fd(path, file, max_bytes)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = path;
+        let _ = (path, max_bytes);
         Err("nofollow regular-file verification requires Linux".into())
     }
 }
@@ -441,7 +560,7 @@ fn format_open_error(path: &Path, err: io::Error) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn verify_regular_fd(path: &Path, file: File) -> std::result::Result<File, String> {
+fn verify_regular_fd(path: &Path, file: File, max_bytes: u64) -> std::result::Result<File, String> {
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
@@ -451,9 +570,9 @@ fn verify_regular_fd(path: &Path, file: File) -> std::result::Result<File, Strin
             path.display()
         ));
     }
-    if meta.len() > MAX_EVIDENCE_FILE_BYTES {
+    if meta.len() > max_bytes {
         return Err(format!(
-            "file exceeds {MAX_EVIDENCE_FILE_BYTES} bytes: {}",
+            "file exceeds {max_bytes} bytes: {}",
             path.display()
         ));
     }

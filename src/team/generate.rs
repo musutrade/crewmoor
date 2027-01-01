@@ -65,6 +65,8 @@ struct RoleInput {
     trust_cwd: bool,
     #[serde(default)]
     auto_compact_override: Option<String>,
+    #[serde(default)]
+    workspace_mode: crate::config::WorkspaceMode,
 }
 
 struct Discovered {
@@ -235,6 +237,7 @@ fn role(input: RoleInput) -> Result<Role> {
         label: input.label,
         trust_cwd: input.trust_cwd,
         auto_compact_override: input.auto_compact_override,
+        workspace_mode: input.workspace_mode,
     })
 }
 fn validate_role_input(input: &RoleInput) -> Result<()> {

@@ -529,3 +529,17 @@ fn rules_update_reports_missing_destination_parent_without_creating_partial_rule
     assert!(!missing_parent.exists());
     assert_live_rules_unchanged(&fixture, &bytes, &decision);
 }
+
+#[test]
+fn version_flag_reports_package_version_and_exits_zero() {
+    let out = Command::new(env!("CARGO_BIN_EXE_tool-rule-hook"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        text.trim(),
+        concat!("tool-rule-hook ", env!("CARGO_PKG_VERSION"))
+    );
+}

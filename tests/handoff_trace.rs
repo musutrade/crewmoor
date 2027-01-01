@@ -129,6 +129,7 @@ fn valid_claim(repo: &SampleRepo) -> HandoffClaim {
             log_sha256: Some(repo.log_sha.clone()),
         }],
         verdict: HandoffVerdict::Pass,
+        workspace_mode: crewmoor::config::WorkspaceMode::ReadWrite,
     }
 }
 
@@ -907,6 +908,7 @@ fn make_role(role: &str, cwd: &Path, bin: &Path) -> Role {
         label: None,
         trust_cwd: false,
         auto_compact_override: None,
+        workspace_mode: crewmoor::config::WorkspaceMode::ReadWrite,
     }
 }
 
