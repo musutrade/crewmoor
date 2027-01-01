@@ -704,3 +704,314 @@ fn cover_remaining_decision_branches() {
         ReconcileVerdict::DenyNotIdleOrActiveInvocation
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wired_paths_fail_closed_under_broken_authority_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let reg = base.join("reg");
+    let broken_bin = base.join("missing-authority.elf");
+    let broken = broken_bin.to_str().unwrap();
+
+    verify_hook_paths_fail_closed(&base, &reg, broken);
+    verify_message_paths_fail_closed(&base, &reg, broken);
+}
+
+#[cfg(target_os = "linux")]
+fn verify_hook_paths_fail_closed(base: &Path, reg: &Path, broken: &str) {
+    use crewmoor::config::AgentKind as CfgAgent;
+    use crewmoor::feedback;
+
+    let agy_ctx = feedback::register(
+        reg,
+        feedback::Registration {
+            team: "alpha".into(),
+            role: "worker".into(),
+            task: "t1".into(),
+            cwd: base.to_path_buf(),
+            agent: CfgAgent::Antigravity,
+            agent_version: None,
+            evidence: feedback::Evidence::Synthetic,
+            native_session_id: Some("conv-1".into()),
+        },
+    )
+    .unwrap();
+    // 1. PreInvocation --deliver fails closed on broken authority (no silent fallback).
+    let deliver_in = serde_json::json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-1",
+        "rootConversationId": "conv-1",
+        "lastUserInput": "hello"
+    });
+    let out1 = run_crewmoor_broken(
+        &[
+            "feedback",
+            "hook",
+            "antigravity",
+            reg.to_str().unwrap(),
+            "--deliver",
+        ],
+        broken,
+        Some(&agy_ctx.instance),
+        Some(&serde_json::to_vec(&deliver_in).unwrap()),
+    );
+    assert!(!out1.status.success());
+
+    // 2. Native antigravity Stop ingest fails closed without recording to journal.
+    let stop_in = serde_json::json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "rootConversationId": "conv-1",
+        "cwd": base.to_str().unwrap(),
+        "fullyIdle": true
+    });
+    let out2 = run_crewmoor_broken(
+        &[
+            "feedback",
+            "hook",
+            "antigravity",
+            reg.to_str().unwrap(),
+            "--stop",
+        ],
+        broken,
+        Some(&agy_ctx.instance),
+        Some(&serde_json::to_vec(&stop_in).unwrap()),
+    );
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(err2.contains("Hook ingest failed"), "{err2}");
+    let shown = feedback::show(reg, &agy_ctx.instance).unwrap();
+    assert_eq!(shown["events"].as_array().unwrap().len(), 0);
+
+    // 3. Feedback forward classification (classify_forward_target) fails closed.
+    let claude_ctx = feedback::register(
+        reg,
+        feedback::Registration {
+            team: "alpha".into(),
+            role: "worker2".into(),
+            task: "t1".into(),
+            cwd: base.to_path_buf(),
+            agent: CfgAgent::Claude,
+            agent_version: None,
+            evidence: feedback::Evidence::Synthetic,
+            native_session_id: Some("sess-c".into()),
+        },
+    )
+    .unwrap();
+    let end_in = serde_json::json!({
+        "hook_event_name": "SessionEnd",
+        "session_id": "sess-c",
+        "cwd": base.to_str().unwrap()
+    });
+    let out3 = run_crewmoor_broken(
+        &["feedback", "hook", "claude", reg.to_str().unwrap()],
+        broken,
+        Some(&claude_ctx.instance),
+        Some(&serde_json::to_vec(&end_in).unwrap()),
+    );
+    let err3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(err3.contains("forward unconfirmed"), "{err3}");
+}
+
+#[cfg(target_os = "linux")]
+fn verify_message_paths_fail_closed(base: &Path, reg: &Path, broken: &str) {
+    use crewmoor::config::AgentKind as CfgAgent;
+    use crewmoor::feedback;
+
+    let disp = feedback::register(
+        reg,
+        feedback::Registration {
+            team: "alpha".into(),
+            role: "lead".into(),
+            task: "t1".into(),
+            cwd: base.to_path_buf(),
+            agent: CfgAgent::Codex,
+            agent_version: None,
+            evidence: feedback::Evidence::Synthetic,
+            native_session_id: Some("s-disp".into()),
+        },
+    )
+    .unwrap();
+    let work = feedback::register(
+        reg,
+        feedback::Registration {
+            team: "alpha".into(),
+            role: "worker".into(),
+            task: "t1".into(),
+            cwd: base.to_path_buf(),
+            agent: CfgAgent::Codex,
+            agent_version: None,
+            evidence: feedback::Evidence::Synthetic,
+            native_session_id: Some("s-work".into()),
+        },
+    )
+    .unwrap();
+
+    let binding_path = write_minimal_binding(base, reg, &disp, &work);
+    let receipts_path = base.join("binding.json.receipts.jsonl");
+    let rec1 = serde_json::json!({
+        "recorded_ms": 100,
+        "team": "alpha",
+        "dispatcher_instance": disp.instance,
+        "worker_instance": work.instance,
+        "id": "m-recorded",
+        "from": "lead",
+        "to": "worker",
+        "delivery": "channel_accepted",
+        "transport": "accepted"
+    });
+    let rec2 = serde_json::json!({
+        "recorded_ms": 200,
+        "team": "alpha",
+        "dispatcher_instance": disp.instance,
+        "worker_instance": work.instance,
+        "id": "m-reply",
+        "from": "worker",
+        "to": "lead",
+        "reply_to": "m-orphan",
+        "delivery": "channel_accepted",
+        "transport": "accepted"
+    });
+    fs::write(&receipts_path, format!("{}\n{}\n", rec1, rec2)).unwrap();
+
+    // 4a. message query on recorded message hits fold_receipt_timeline -> fails closed.
+    let q_rec = run_crewmoor_broken(
+        &[
+            "message",
+            "query",
+            binding_path.to_str().unwrap(),
+            "m-recorded",
+        ],
+        broken,
+        None,
+        None,
+    );
+    assert!(!q_rec.status.success());
+
+    // 4b. message query on orphan reply hits summarize_orphan_replies -> fails closed.
+    let q_orp = run_crewmoor_broken(
+        &[
+            "message",
+            "query",
+            binding_path.to_str().unwrap(),
+            "m-orphan",
+        ],
+        broken,
+        None,
+        None,
+    );
+    assert!(!q_orp.status.success());
+
+    // 5. message send (--compact) hits send_with_receipts / record_outcome / format_send_error_ref -> fails closed.
+    let send_msg = serde_json::json!({
+        "id": "m-fail",
+        "from": "lead",
+        "to": "worker",
+        "content": "hi"
+    });
+    let send_out = run_crewmoor_broken(
+        &[
+            "message",
+            "send",
+            "--compact",
+            binding_path.to_str().unwrap(),
+            "-",
+        ],
+        broken,
+        None,
+        Some(&serde_json::to_vec(&send_msg).unwrap()),
+    );
+    assert!(!send_out.status.success());
+    let send_err = String::from_utf8_lossy(&send_out.stderr);
+    assert!(send_err.contains("authority"), "{send_err}");
+}
+
+#[cfg(target_os = "linux")]
+fn write_minimal_binding(
+    base: &Path,
+    reg: &Path,
+    disp: &crewmoor::feedback::Context,
+    work: &crewmoor::feedback::Context,
+) -> PathBuf {
+    use crewmoor::config::Runtime;
+    use crewmoor::message::{self, Binding, Member, Peer};
+
+    let d_member = Member {
+        context: disp.clone(),
+        handle: "p-disp".into(),
+        terminal_id: None,
+        workspace_id: None,
+        core: None,
+        native_session: Some("s-disp".into()),
+        process: None,
+        opencode: None,
+    };
+    let w_member = Member {
+        context: work.clone(),
+        handle: "p-work".into(),
+        terminal_id: None,
+        workspace_id: None,
+        core: None,
+        native_session: Some("s-work".into()),
+        process: None,
+        opencode: None,
+    };
+    let binding = Binding {
+        team: "alpha".into(),
+        socket_device: 0,
+        socket_inode: 0,
+        config: message::Config {
+            runtime: Runtime::Tui,
+            core_id: None,
+            core_version: None,
+            runtime_binary: base.join("herdr"),
+            socket: base.join("sock"),
+            feedback_registry: reg.to_path_buf(),
+            team_config: None,
+            worker_constraint: None,
+            dispatcher: Peer {
+                instance: disp.instance.clone(),
+                handle: "p-disp".into(),
+                agent_executable: None,
+                launch: None,
+            },
+            worker: Peer {
+                instance: work.instance.clone(),
+                handle: "p-work".into(),
+                agent_executable: None,
+                launch: None,
+            },
+        },
+        dispatcher: d_member,
+        worker: w_member,
+    };
+    let path = base.join("binding.json");
+    fs::write(&path, serde_json::to_vec(&binding).unwrap()).unwrap();
+    path
+}
+
+#[cfg(target_os = "linux")]
+fn run_crewmoor_broken(
+    args: &[&str],
+    broken_authority: &str,
+    instance: Option<&str>,
+    stdin_bytes: Option<&[u8]>,
+) -> std::process::Output {
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crewmoor"));
+    cmd.args(args)
+        .env(crewmoor::authority::ENV_AUTHORITY_BIN, broken_authority)
+        .env_remove(crewmoor::authority::ENV_AUTHORITY_SHA256)
+        .env_remove(crewmoor::authority::ENV_AUTHORITY_MODE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(inst) = instance {
+        cmd.env(crewmoor::feedback::INSTANCE_ENV, inst);
+    }
+    let mut child = cmd.spawn().unwrap();
+    if let Some(bytes) = stdin_bytes {
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}

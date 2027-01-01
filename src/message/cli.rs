@@ -208,7 +208,7 @@ fn emit_send(message: &Message, result: Result<super::Receipt<'_>>, compact: boo
             println!("{}", super::format_receipt(&receipt));
             Ok(())
         }
-        Err(error) => Err(super::format::format_send_error_ref(message, error.as_ref()).into()),
+        Err(error) => Err(super::format::format_send_error_ref(message, error.as_ref())?.into()),
     }
 }
 fn source(path: &str, dir: &str) -> Result<()> {

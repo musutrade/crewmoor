@@ -31,7 +31,7 @@ struct PreInvocation {
     invocation_num: Option<u64>,
 }
 impl PreInvocation {
-    fn is_subagent(&self) -> bool {
+    fn is_subagent(&self) -> Result<bool> {
         feedback::event::is_antigravity_subagent(
             self.parent_conversation_id.as_deref(),
             self.root_conversation_id.as_deref(),
@@ -68,18 +68,28 @@ fn handle_hook(
     output: &mut impl Write,
     transport: &impl Transport,
 ) -> Result<()> {
+    let is_subagent = input.is_subagent()?;
     let Some(tokens) = input.last_user_input.as_deref().and_then(ticket_batch) else {
-        observe_ordinary(registry, context, &input, transport);
+        observe_ordinary(registry, context, &input, is_subagent, transport);
         return reply(output, &json!({}));
     };
     // A pure ticket batch never reaches the model as text.
-    handle_ticket_batch(registry, context, &input, &tokens, output, transport)
+    handle_ticket_batch(
+        registry,
+        context,
+        &input,
+        is_subagent,
+        &tokens,
+        output,
+        transport,
+    )
 }
 
 fn handle_ticket_batch(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
     output: &mut impl Write,
     transport: &impl Transport,
@@ -91,7 +101,7 @@ fn handle_ticket_batch(
     let session_differs =
         feedback::session_differs_readonly(registry, context, &input.conversation_id);
     let plan = crate::authority::runtime::decide_pre_invocation_ticket_batch(
-        input.is_subagent(),
+        is_subagent,
         live_count,
         matching.len() as u64,
         mismatched.len() as u64,
@@ -102,6 +112,7 @@ fn handle_ticket_batch(
         registry,
         context,
         input,
+        is_subagent,
         tokens,
     };
     execute_ticket_plan(plan, &ctx, matching, mismatched, output, transport)
@@ -111,6 +122,7 @@ struct HookRun<'a> {
     registry: &'a Path,
     context: &'a feedback::Context,
     input: &'a PreInvocation,
+    is_subagent: bool,
     tokens: &'a [String],
 }
 
@@ -128,6 +140,7 @@ fn execute_ticket_plan(
             ctx.registry,
             ctx.context,
             ctx.input,
+            ctx.is_subagent,
             ctx.tokens,
             output,
             transport,
@@ -142,17 +155,25 @@ fn execute_ticket_plan(
                 ctx.registry,
                 ctx.context,
                 ctx.input,
+                ctx.is_subagent,
                 ctx.tokens,
                 matching,
                 output,
             )
         }
         TicketBatchPlan::ClaimAllAndInject => {
-            observe_root_session(ctx.registry, ctx.context, ctx.input, transport);
+            observe_root_session(
+                ctx.registry,
+                ctx.context,
+                ctx.input,
+                ctx.is_subagent,
+                transport,
+            );
             claim_and_inject(
                 ctx.registry,
                 ctx.context,
                 ctx.input,
+                ctx.is_subagent,
                 ctx.tokens,
                 matching,
                 output,
@@ -175,12 +196,24 @@ fn refuse_all_and_terminate_first(
         "CrewMoor task refused because the Antigravity conversation changed.",
     );
     // 3. Record root session mismatch / halt only after wait-waking and terminating.
-    observe_root_session(ctx.registry, ctx.context, ctx.input, transport);
+    observe_root_session(
+        ctx.registry,
+        ctx.context,
+        ctx.input,
+        ctx.is_subagent,
+        transport,
+    );
     if crate::authority::runtime::should_remember_terminated_batch(
-        ctx.input.is_subagent(),
+        ctx.is_subagent,
         crate::decisions::message_protocol::TerminateReason::Refused,
     )? {
-        remember_terminated(ctx.registry, ctx.context, ctx.input, ctx.tokens);
+        remember_terminated(
+            ctx.registry,
+            ctx.context,
+            ctx.input,
+            ctx.is_subagent,
+            ctx.tokens,
+        );
     }
     reply_result
 }
@@ -201,6 +234,7 @@ fn claim_and_inject(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
     tickets: Vec<(Ticket, Pending)>,
     output: &mut impl Write,
@@ -210,7 +244,7 @@ fn claim_and_inject(
         .filter(|(ticket, _)| ticket.finish(CLAIMED))
         .collect();
     if claimed.is_empty() {
-        remember_unavailable_if_allowed(registry, context, input, tokens)?;
+        remember_unavailable_if_allowed(registry, context, input, is_subagent, tokens)?;
         return reject(
             output,
             "CrewMoor task unavailable. The delivery can no longer be claimed.",
@@ -223,19 +257,20 @@ fn handle_unavailable(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
     output: &mut impl Write,
     transport: &impl Transport,
 ) -> Result<()> {
-    if allow_stale_batch(registry, context, input, tokens)? {
-        return pass_stale_batch(registry, context, input, output, transport);
+    if allow_stale_batch(registry, context, input, is_subagent, tokens)? {
+        return pass_stale_batch(registry, context, input, is_subagent, output, transport);
     }
     let reply_result = reject(
         output,
         "CrewMoor task unavailable. The delivery can no longer be claimed.",
     );
-    observe_root_session(registry, context, input, transport);
-    remember_unavailable_if_allowed(registry, context, input, tokens)?;
+    observe_root_session(registry, context, input, is_subagent, transport);
+    remember_unavailable_if_allowed(registry, context, input, is_subagent, tokens)?;
     reply_result
 }
 
@@ -243,6 +278,7 @@ fn remember_unavailable_if_allowed(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
 ) -> Result<()> {
     let refused = any_token_refused(registry, tokens);
@@ -252,8 +288,8 @@ fn remember_unavailable_if_allowed(
     } else {
         crate::decisions::message_protocol::TerminateReason::Unavailable
     };
-    if crate::authority::runtime::should_remember_terminated_batch(input.is_subagent(), reason)? {
-        remember_terminated(registry, context, input, tokens);
+    if crate::authority::runtime::should_remember_terminated_batch(is_subagent, reason)? {
+        remember_terminated(registry, context, input, is_subagent, tokens);
     }
     Ok(())
 }
@@ -262,11 +298,12 @@ fn pass_stale_batch(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     output: &mut impl Write,
     transport: &impl Transport,
 ) -> Result<()> {
     if feedback::require_unchanged(registry, context).is_ok() {
-        observe_root_session(registry, context, input, transport);
+        observe_root_session(registry, context, input, is_subagent, transport);
     }
     if feedback::require_unchanged(registry, context).is_ok() {
         turn_starts(registry, context, &input.conversation_id);
@@ -278,6 +315,7 @@ fn allow_stale_batch(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
 ) -> Result<bool> {
     let same_term =
@@ -285,7 +323,7 @@ fn allow_stale_batch(
     let any_refused = any_token_refused(registry, tokens);
     let session_changed = feedback::require_unchanged(registry, context).is_err();
     Ok(crate::authority::runtime::allow_stale_ticket_batch(
-        input.is_subagent(),
+        is_subagent,
         input.invocation_num,
         same_term,
         any_refused,
@@ -304,9 +342,10 @@ fn remember_terminated(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
 ) {
-    if !input.is_subagent() {
+    if !is_subagent {
         note_terminated_batch(registry, &context.instance, &input.conversation_id, tokens);
     }
 }
@@ -315,13 +354,14 @@ fn observe_ordinary(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     transport: &impl Transport,
 ) {
-    if input.is_subagent() {
+    if is_subagent {
         return;
     }
     clear_terminated_batch(registry, &context.instance);
-    observe_root_session(registry, context, input, transport);
+    observe_root_session(registry, context, input, is_subagent, transport);
     turn_starts(registry, context, &input.conversation_id);
 }
 
@@ -329,9 +369,10 @@ fn observe_root_session(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     transport: &impl Transport,
 ) {
-    if input.is_subagent() {
+    if is_subagent {
         return;
     }
     if let Err(error) =

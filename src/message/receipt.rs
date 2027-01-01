@@ -231,7 +231,7 @@ fn build_record(
     if !valid_record_message(message) {
         return Ok(None);
     }
-    let (delivery, transport, failure_kind) = classify_outcome(result);
+    let (delivery, transport, failure_kind) = classify_outcome(result)?;
     Ok(Some(ReceiptRecord {
         recorded_ms: now_ms()?,
         team: binding.team.clone(),
@@ -264,26 +264,39 @@ fn sanitized_reply_to(message: &Message) -> Option<String> {
 
 fn classify_outcome(
     result: &Result<Receipt<'_>>,
-) -> (DeliveryStatus, Option<String>, Option<String>) {
+) -> Result<(DeliveryStatus, Option<String>, Option<String>)> {
     match result {
         Ok(receipt) => classify_accepted_receipt(receipt.transport),
         Err(error) => classify_error(error.as_ref()),
     }
 }
 
-fn classify_accepted_receipt(transport: &str) -> (DeliveryStatus, Option<String>, Option<String>) {
+fn classify_accepted_receipt(
+    transport: &str,
+) -> Result<(DeliveryStatus, Option<String>, Option<String>)> {
     use crate::decisions::message_protocol::SendOutcome;
     let outcome = match transport {
         "ticket-queued" => SendOutcome::TicketQueued,
         "hook-injected" => SendOutcome::HookInjected,
         _ => SendOutcome::Accepted,
     };
-    let _ = crate::authority::runtime::map_send_outcome(outcome);
-    (
-        DeliveryStatus::ChannelAccepted,
+    let mapped = crate::authority::runtime::map_send_outcome(outcome)?;
+    Ok((
+        receipt_category_to_delivery(mapped.receipt_category),
         Some(transport.into()),
         None,
-    )
+    ))
+}
+
+fn receipt_category_to_delivery(
+    category: crate::decisions::message_protocol::ReceiptCategory,
+) -> DeliveryStatus {
+    use crate::decisions::message_protocol::ReceiptCategory;
+    match category {
+        ReceiptCategory::ChannelAccepted => DeliveryStatus::ChannelAccepted,
+        ReceiptCategory::RejectedBeforeSubmit => DeliveryStatus::RejectedBeforeSubmit,
+        ReceiptCategory::Unconfirmed => DeliveryStatus::Unconfirmed,
+    }
 }
 
 pub(crate) fn classify_send_error(
@@ -303,19 +316,14 @@ pub(crate) fn classify_send_error(
 
 fn classify_error(
     error: &(dyn std::error::Error + 'static),
-) -> (DeliveryStatus, Option<String>, Option<String>) {
-    use crate::decisions::message_protocol::ReceiptCategory;
+) -> Result<(DeliveryStatus, Option<String>, Option<String>)> {
     let (outcome, kind) = classify_send_error(error);
-    let category = crate::authority::runtime::map_send_outcome(outcome).map_or_else(
-        |_| crate::decisions::message_protocol::map_send_outcome(outcome).receipt_category,
-        |m| m.receipt_category,
-    );
-    let delivery = match category {
-        ReceiptCategory::ChannelAccepted => DeliveryStatus::ChannelAccepted,
-        ReceiptCategory::RejectedBeforeSubmit => DeliveryStatus::RejectedBeforeSubmit,
-        ReceiptCategory::Unconfirmed => DeliveryStatus::Unconfirmed,
-    };
-    (delivery, None, Some(kind.into()))
+    let mapped = crate::authority::runtime::map_send_outcome(outcome)?;
+    Ok((
+        receipt_category_to_delivery(mapped.receipt_category),
+        None,
+        Some(kind.into()),
+    ))
 }
 
 fn classify_submission_outcome(
@@ -642,7 +650,7 @@ pub fn query(binding_path: &Path, binding: &Binding, message_id: &str) -> Result
     model::identifier(message_id)?;
     let path = log_path(binding_path)?;
     let (records, unterminated) = scan_receipt_log(&path, binding, message_id)?;
-    Ok(build_report(binding, message_id, records, unterminated))
+    build_report(binding, message_id, records, unterminated)
 }
 
 fn ensure_regular_required(path: &Path, label: &str) -> Result<()> {
@@ -793,16 +801,16 @@ fn build_report(
     message_id: &str,
     records: Vec<ReceiptRecord>,
     unterminated_trailing_line: bool,
-) -> QueryReport {
+) -> Result<QueryReport> {
     let origin: Vec<ReceiptRecord> = records
         .iter()
         .filter(|r| r.id == message_id)
         .cloned()
         .collect();
-    let directions = build_direction_groups(binding, message_id, &origin, &records);
+    let directions = build_direction_groups(binding, message_id, &origin, &records)?;
     let (from, to, delivery, reply) =
-        summarize_directions(binding, message_id, &origin, &records, &directions);
-    QueryReport {
+        summarize_directions(binding, message_id, &origin, &records, &directions)?;
+    Ok(QueryReport {
         team: binding.team.clone(),
         binding: binding_roles(binding),
         message_id: message_id.into(),
@@ -813,7 +821,7 @@ fn build_report(
         directions,
         business_completion: "unknown",
         unterminated_trailing_line,
-    }
+    })
 }
 
 fn build_direction_groups(
@@ -821,7 +829,7 @@ fn build_direction_groups(
     message_id: &str,
     origin: &[ReceiptRecord],
     all_records: &[ReceiptRecord],
-) -> Vec<DirectionGroup> {
+) -> Result<Vec<DirectionGroup>> {
     let keys = distinct_directions(origin);
     keys.into_iter()
         .map(|(from, to)| build_one_direction(binding, message_id, from, to, origin, all_records))
@@ -846,7 +854,7 @@ fn build_one_direction(
     to: String,
     origin: &[ReceiptRecord],
     all_records: &[ReceiptRecord],
-) -> DirectionGroup {
+) -> Result<DirectionGroup> {
     let bound_direction = is_bound_pair(&from, &to, binding);
     let receipts: Vec<ReceiptEntry> = origin
         .iter()
@@ -855,13 +863,13 @@ fn build_one_direction(
         .map(ReceiptEntry::from)
         .collect();
     let replies = collect_direction_replies(bound_direction, message_id, &from, &to, all_records);
-    DirectionGroup {
+    Ok(DirectionGroup {
         from,
         to,
         bound_direction,
-        delivery: build_delivery_fact(receipts),
+        delivery: build_delivery_fact(receipts)?,
         reply: build_reply_fact(replies),
-    }
+    })
 }
 
 fn collect_direction_replies(
@@ -888,26 +896,26 @@ fn summarize_directions(
     origin: &[ReceiptRecord],
     all_records: &[ReceiptRecord],
     directions: &[DirectionGroup],
-) -> (Option<String>, Option<String>, DeliveryFact, ReplyFact) {
+) -> Result<(Option<String>, Option<String>, DeliveryFact, ReplyFact)> {
     if directions.is_empty() {
         return summarize_orphan_replies(binding, message_id, all_records);
     }
     if let Some(primary) = unique_primary_direction(directions) {
-        return (
+        return Ok((
             Some(primary.from.clone()),
             Some(primary.to.clone()),
             primary.delivery.clone(),
             primary.reply.clone(),
-        );
+        ));
     }
-    summarize_multiple_directions(origin, directions)
+    Ok(summarize_multiple_directions(origin, directions))
 }
 
 fn summarize_orphan_replies(
     binding: &Binding,
     message_id: &str,
     all_records: &[ReceiptRecord],
-) -> (Option<String>, Option<String>, DeliveryFact, ReplyFact) {
+) -> Result<(Option<String>, Option<String>, DeliveryFact, ReplyFact)> {
     use crate::decisions::message_protocol::QueryReplyMode;
     let replies = collect_orphan_replies(binding, message_id, all_records);
     let reply_dirs = distinct_reply_directions(&replies);
@@ -916,15 +924,7 @@ fn summarize_orphan_replies(
         0,
         replies.len() as u64,
         reply_dirs.len() as u64,
-    )
-    .unwrap_or_else(|_| {
-        crate::decisions::message_protocol::decide_query_reply_mode(
-            0,
-            0,
-            replies.len() as u64,
-            reply_dirs.len() as u64,
-        )
-    });
+    )?;
     let reply_fact = match mode {
         QueryReplyMode::OrphanSingleDirectionReplies => build_reply_fact(replies),
         QueryReplyMode::OrphanMultipleDirectionReplies => ReplyFact {
@@ -935,7 +935,7 @@ fn summarize_orphan_replies(
         },
         _ => build_reply_fact(Vec::new()),
     };
-    (None, None, build_delivery_fact(Vec::new()), reply_fact)
+    Ok((None, None, build_delivery_fact(Vec::new())?, reply_fact))
 }
 
 fn collect_orphan_replies(
@@ -1060,20 +1060,18 @@ fn delivery_status_to_decision(
 
 fn fold_receipt_timeline(
     receipts: &[ReceiptEntry],
-) -> crate::decisions::message_protocol::TimelineState {
-    let mut state = crate::authority::runtime::timeline_init()
-        .unwrap_or_else(|_| crate::decisions::message_protocol::timeline_init());
+) -> Result<crate::decisions::message_protocol::TimelineState> {
+    let mut state = crate::authority::runtime::timeline_init()?;
     for entry in receipts {
         let next = delivery_status_to_decision(entry.delivery);
-        state = crate::authority::runtime::timeline_step(state, next)
-            .unwrap_or_else(|_| crate::decisions::message_protocol::timeline_step(state, next));
+        state = crate::authority::runtime::timeline_step(state, next)?;
     }
-    state
+    Ok(state)
 }
 
-fn build_delivery_fact(receipts: Vec<ReceiptEntry>) -> DeliveryFact {
+fn build_delivery_fact(receipts: Vec<ReceiptEntry>) -> Result<DeliveryFact> {
     let Some(latest) = receipts.last() else {
-        return DeliveryFact {
+        return Ok(DeliveryFact {
             status: "no_record",
             summary: "无可用记录（不推断成功或失败）",
             had_accepted: false,
@@ -1082,15 +1080,15 @@ fn build_delivery_fact(receipts: Vec<ReceiptEntry>) -> DeliveryFact {
             failure_kind: None,
             recorded_ms: None,
             receipts,
-        };
+        });
     };
-    let timeline = fold_receipt_timeline(&receipts);
+    let timeline = fold_receipt_timeline(&receipts)?;
     let (status, summary) = delivery_labels(
         latest.delivery,
         timeline.had_accepted,
         timeline.had_unconfirmed,
     );
-    DeliveryFact {
+    Ok(DeliveryFact {
         status,
         summary,
         had_accepted: timeline.had_accepted,
@@ -1099,7 +1097,7 @@ fn build_delivery_fact(receipts: Vec<ReceiptEntry>) -> DeliveryFact {
         failure_kind: latest.failure_kind.clone(),
         recorded_ms: Some(latest.recorded_ms),
         receipts,
-    }
+    })
 }
 
 fn delivery_labels(
@@ -1344,7 +1342,7 @@ mod tests {
                 .into(),
         );
         assert_eq!(
-            classify_error(post.as_ref()),
+            classify_error(post.as_ref()).unwrap(),
             (
                 DeliveryStatus::Unconfirmed,
                 None,
@@ -1356,7 +1354,7 @@ mod tests {
                 .into(),
         );
         assert_eq!(
-            classify_error(withdrawn.as_ref()),
+            classify_error(withdrawn.as_ref()).unwrap(),
             (
                 DeliveryStatus::Unconfirmed,
                 None,

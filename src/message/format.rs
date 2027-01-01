@@ -179,24 +179,21 @@ fn transport_label(transport: &str) -> &'static str {
 pub(crate) fn format_send_error_ref(
     message: &Message,
     error: &(dyn std::error::Error + 'static),
-) -> String {
+) -> crate::Result<String> {
     if let Some(reason) = error
         .downcast_ref::<super::SubmissionError>()
         .and_then(super::SubmissionError::pre_write_refusal)
     {
-        return format!(
+        return Ok(format!(
             "{} → {}  {}  已拒绝 · 目标终端等待确认对话框（{reason}）",
             message.from, message.to, message.id
-        );
+        ));
     }
     let (outcome, _) = super::receipt::classify_send_error(error);
-    let display = crate::authority::runtime::map_send_outcome(outcome).map_or_else(
-        |_| crate::decisions::message_protocol::map_send_outcome(outcome).cli_display,
-        |m| m.cli_display,
-    );
+    let display = crate::authority::runtime::map_send_outcome(outcome)?.cli_display;
     let text = error.to_string();
     let detail = summarize_error(&text);
-    format_by_cli_display(message, display, detail)
+    Ok(format_by_cli_display(message, display, detail))
 }
 
 fn format_by_cli_display(

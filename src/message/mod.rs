@@ -108,8 +108,12 @@ pub fn send_with_receipts<'a>(
     message: &'a Message,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
+    crate::authority::runtime::resolve_env()?;
     let result = send(binding, message, transport);
     if let Err(error) = receipt::record_outcome(binding_path, binding, message, &result) {
+        if error.is::<crate::authority::RattleAuthorityError>() {
+            return Err(error);
+        }
         eprintln!(
             "crewmoor warning: failed to persist message receipt for id={} ({}): {error}",
             message.id,

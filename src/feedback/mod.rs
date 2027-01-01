@@ -39,13 +39,13 @@ pub(crate) fn note_antigravity_invocation(
     }
     model::identifier(conversation)?;
     let (written, already_marked) = record_antigravity_mismatch(registry, context, conversation)?;
-    if let Some(error) = forward_written_with_dedup(
+    if let Some(error) = forward_written_checked(
         registry,
         &context.instance,
         &written,
         already_marked,
         transport,
-    ) {
+    )? {
         eprintln!("CrewMoor forward unconfirmed; not resent: {error}");
     }
     Ok(())
@@ -189,21 +189,39 @@ fn forward_written_with_dedup(
     already_marked: bool,
     transport: &impl Transport,
 ) -> Option<String> {
-    let (record, is_halt) = classify_forward_target(written, already_marked)?;
-    let mut error = try_forward(registry, instance, record, is_halt, transport)
-        .err()?
-        .to_string();
+    match forward_written_checked(registry, instance, written, already_marked, transport) {
+        Ok(err) => err,
+        Err(err) => Some(err.to_string()),
+    }
+}
+fn forward_written_checked(
+    registry: &Path,
+    instance: &str,
+    written: &Appended,
+    already_marked: bool,
+    transport: &impl Transport,
+) -> Result<Option<String>> {
+    let Some((record, is_halt)) = classify_forward_target(written, already_marked)? else {
+        return Ok(None);
+    };
+    let Some(err) = try_forward(registry, instance, record, is_halt, transport).err() else {
+        return Ok(None);
+    };
+    let mut error = err.to_string();
     if note_unconfirmed(registry, instance, record, is_halt, &error).is_err() {
         error.push_str("; unconfirmed note not written");
     }
-    Some(error)
+    Ok(Some(error))
 }
-fn classify_forward_target(written: &Appended, already_marked: bool) -> Option<(&Event, bool)> {
+fn classify_forward_target(
+    written: &Appended,
+    already_marked: bool,
+) -> Result<Option<(&Event, bool)>> {
     use crate::decisions::message_protocol::FeedbackForwardAction;
     let (event, matched_bound) = match written {
         Appended::Recorded(event) => (event, true),
         Appended::Rejected(event) => (event, false),
-        Appended::Refused => return None,
+        Appended::Refused => return Ok(None),
     };
     let is_end = should_forward_recorded(event);
     let action = crate::authority::runtime::decide_feedback_session_event(
@@ -212,21 +230,12 @@ fn classify_forward_target(written: &Appended, already_marked: bool) -> Option<(
         false,
         already_marked,
         is_end,
-    )
-    .unwrap_or_else(|_| {
-        crate::decisions::message_protocol::decide_feedback_session_event(
-            true,
-            matched_bound,
-            false,
-            already_marked,
-            is_end,
-        )
-    });
-    match action {
+    )?;
+    Ok(match action {
         FeedbackForwardAction::RecordAndForwardNormal => Some((event, false)),
         FeedbackForwardAction::RejectAndForwardHaltOnce => Some((event, true)),
         _ => None,
-    }
+    })
 }
 fn should_forward_recorded(event: &Event) -> bool {
     event.event == "SessionEnd"
