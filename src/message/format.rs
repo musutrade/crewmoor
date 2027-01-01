@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub(crate) const MESSAGE_PREFIX: &str = "【CrewMoor】";
 pub(crate) const SYSTEM_PREFIX: &str = "【CrewMoor 系统通知】";
+pub(crate) const HANDOFF_HEADER: &str = "── 结构化交接声明（未核验声明，须客观验真） ──";
 pub(crate) const CONSTRAINT_HEADER: &str = "── 角色约束 ──";
 pub(crate) const FACT_PREFIX: &str = "事实：";
 
@@ -26,6 +27,12 @@ fn render_business(envelope: &Envelope<'_>) -> String {
         meta_line(envelope),
         msg.content
     );
+    if let Some(claim) = &msg.handoff {
+        out.push_str("\n\n");
+        out.push_str(HANDOFF_HEADER);
+        out.push('\n');
+        out.push_str(&claim.render_summary());
+    }
     if !envelope.recipient_constraints.is_empty() {
         out.push_str("\n\n");
         out.push_str(CONSTRAINT_HEADER);
@@ -161,7 +168,13 @@ fn system_detail(role: &str, event: &str, is_halt: bool, fact: &Value) -> String
 pub fn format_receipt(receipt: &Receipt<'_>) -> String {
     let msg = receipt.envelope.message;
     let status = transport_label(receipt.transport);
-    format!("{} → {}  {}  {status}", msg.from, msg.to, msg.id)
+    match &receipt.handoff_verification {
+        Some(v) => format!(
+            "{} → {}  {}  {status} · 交接验真={}",
+            msg.from, msg.to, msg.id, v.overall
+        ),
+        None => format!("{} → {}  {}  {status}", msg.from, msg.to, msg.id),
+    }
 }
 
 fn transport_label(transport: &str) -> &'static str {

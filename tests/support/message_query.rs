@@ -37,6 +37,7 @@ fn query_shows_channel_accepted_without_reply_and_never_records_body_or_claims_c
         to: "worker".into(),
         reply_to: None,
         content: "SECRET_BODY_MARKER_74 must never enter receipt log".into(),
+        handoff: None,
     };
     let sent = send_stdin(&fixture, bp, &msg);
     assert!(sent.status.success());
@@ -93,6 +94,7 @@ fn query_preserves_unconfirmed_receipt_when_correlated_reply_arrives_and_isolate
         to: "worker".into(),
         reply_to: None,
         content: "dispatch under flaky connection".into(),
+        handoff: None,
     };
     let unc = send_stdin(&fixture, bp, &orig);
     assert!(!unc.status.success());
@@ -115,6 +117,7 @@ fn query_preserves_unconfirmed_receipt_when_correlated_reply_arrives_and_isolate
         to: "dispatcher".into(),
         reply_to: Some("req-74-unc".into()),
         content: "received original and replied".into(),
+        handoff: None,
     };
     assert!(send_stdin(&fixture, bp, &good_reply).status.success());
 
@@ -158,6 +161,7 @@ fn send_unrelated_and_wrong_direction(fixture: &Fixture, bp: &str) {
         to: "dispatcher".into(),
         reply_to: None,
         content: "unrelated worker status".into(),
+        handoff: None,
     };
     assert!(send_stdin(fixture, bp, &unrelated).status.success());
 
@@ -167,6 +171,7 @@ fn send_unrelated_and_wrong_direction(fixture: &Fixture, bp: &str) {
         to: "dispatcher".into(),
         reply_to: Some("some-other-req".into()),
         content: "reply to another request".into(),
+        handoff: None,
     };
     assert!(send_stdin(fixture, bp, &other_id).status.success());
 
@@ -176,6 +181,7 @@ fn send_unrelated_and_wrong_direction(fixture: &Fixture, bp: &str) {
         to: "worker".into(),
         reply_to: Some("req-74-unc".into()),
         content: "same sender cannot count as recipient reply".into(),
+        handoff: None,
     };
     assert!(send_stdin(fixture, bp, &wrong_dir).status.success());
 
@@ -192,6 +198,7 @@ fn send_unrelated_and_wrong_direction(fixture: &Fixture, bp: &str) {
         to: "dispatcher".into(),
         reply_to: Some("req-74-unc".into()),
         content: "blocked reply".into(),
+        handoff: None,
     };
     assert!(!send_stdin(fixture, bp, &rejected_reply).status.success());
 
@@ -212,6 +219,7 @@ fn inject_foreign_team_reply(binding_path: &Path, message_id: &str) {
         to: "worker".into(),
         reply_to: None,
         content: "same id in another binding".into(),
+        handoff: None,
     };
     assert!(
         send_stdin(&foreign_fixture, foreign_bp.to_str().unwrap(), &foreign_msg)
@@ -224,6 +232,7 @@ fn inject_foreign_team_reply(binding_path: &Path, message_id: &str) {
         to: "dispatcher".into(),
         reply_to: Some(message_id.into()),
         content: "foreign reply".into(),
+        handoff: None,
     };
     assert!(
         send_stdin(
@@ -296,6 +305,7 @@ fn query_separates_rejected_before_submit_from_no_record() {
         to: "worker".into(),
         reply_to: None,
         content: "should reject before submit".into(),
+        handoff: None,
     };
     assert!(!send_stdin(&fixture, bp, &rejected_msg).status.success());
     fixture.no_submission();
@@ -535,6 +545,7 @@ fn query_groups_multi_direction_and_same_direction_retries_without_hiding_unconf
         to: "worker".into(),
         reply_to: None,
         content: "first attempt".into(),
+        handoff: None,
     };
     assert!(!send_stdin(&fixture, bp, &m_worker).status.success());
 
@@ -546,6 +557,7 @@ fn query_groups_multi_direction_and_same_direction_retries_without_hiding_unconf
         to: "dispatcher".into(),
         reply_to: Some("m-multi-1".into()),
         content: "worker reply".into(),
+        handoff: None,
     };
     assert!(send_stdin(&fixture, bp, &reply).status.success());
 
@@ -555,6 +567,7 @@ fn query_groups_multi_direction_and_same_direction_retries_without_hiding_unconf
         to: "other".into(),
         reply_to: None,
         content: "misaddressed reuse".into(),
+        handoff: None,
     };
     assert!(!send_stdin(&fixture, bp, &m_other).status.success());
 
@@ -611,6 +624,7 @@ fn query_groups_multi_direction_and_same_direction_retries_without_hiding_unconf
         to: "dispatcher".into(),
         reply_to: None,
         content: "reverse reuse".into(),
+        handoff: None,
     };
     assert!(send_stdin(&fixture, bp, &m_reverse).status.success());
     let q3 = run_query(&["message", "query", bp, "m-multi-1"], &bad_tmp);
@@ -653,6 +667,7 @@ fn query_supports_dash_prefixed_message_ids_via_double_dash_terminator() {
             to: "worker".into(),
             reply_to: None,
             content: "dash-prefixed id".into(),
+            handoff: None,
         };
         assert!(send_stdin(&fixture, bp, &msg).status.success());
     }
@@ -722,6 +737,7 @@ fn tui_prompt_spawn_error_records_rejected_before_submit_through_full_send_wrapp
         to: "worker".into(),
         reply_to: None,
         content: "prompt spawn fails before child starts".into(),
+        handoff: None,
     };
     let err =
         message::send_with_receipts(&binding_path, &binding, &msg, &PromptSpawnErrorTransport)
@@ -820,6 +836,7 @@ fn antigravity_post_submit_withdrawal_and_hook_refusal_record_unconfirmed() {
         to: "worker".into(),
         reply_to: None,
         content: "trigger succeeds then recheck withdraws".into(),
+        handoff: None,
     };
     let err =
         message::send_with_receipts(&binding_path, &binding, &msg_withdraw, &withdraw_transport)
@@ -845,6 +862,7 @@ fn antigravity_post_submit_withdrawal_and_hook_refusal_record_unconfirmed() {
         to: "worker".into(),
         reply_to: None,
         content: "trigger succeeds then hook refuses".into(),
+        handoff: None,
     };
     let err_r =
         message::send_with_receipts(&binding_path, &binding, &msg_refuse, &refuse_transport)
@@ -871,6 +889,7 @@ fn antigravity_post_submit_withdrawal_and_hook_refusal_record_unconfirmed() {
         to: "worker".into(),
         reply_to: None,
         content: "ambiguous trigger while hook refuses".into(),
+        handoff: None,
     };
     let err_a = message::send_with_receipts(&binding_path, &binding, &msg_ambig, &ambig_transport)
         .unwrap_err()
@@ -1033,6 +1052,7 @@ fn core_native_unavailable_records_unconfirmed_while_pre_write_refusals_record_r
             to: "worker".into(),
             reply_to: None,
             content: "core phase classification test".into(),
+            handoff: None,
         };
         let err = message::send_with_receipts(&binding_path, &binding, &msg, &transport)
             .unwrap_err()
@@ -1137,6 +1157,7 @@ fn core_antigravity_unavailable_keeps_unconfirmed_for_pending_refused_and_accept
         to: "worker".into(),
         reply_to: None,
         content: "core antigravity unavailable classification".into(),
+        handoff: None,
     };
     let make_transport = |failure, ticket_ext| CoreAgyTransport {
         cwd: fixture.dir.path().to_path_buf(),

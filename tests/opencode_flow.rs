@@ -179,6 +179,7 @@ fn full_binding_keeps_a_when_herdr_reports_b_and_never_delivers_via_ui() {
         to: "receiver".into(),
         reply_to: Some("request-one".into()),
         content: "{\"feedback_view\":{\"event\":\"Stop\"}} 中文\\\n原文".into(),
+        handoff: None,
     };
     let receipt = message::send(&binding, &message, &container).unwrap();
     assert_eq!(receipt.native_prompt.unwrap().session_id, "ses_A");
@@ -422,6 +423,7 @@ fn core_uses_the_same_fixed_api_and_rejects_a_replaced_terminal_generation() {
         to: "receiver".into(),
         reply_to: Some("core-req-0".into()),
         content: "中文 \"原文\" \\路径\n保持".into(),
+        handoff: None,
     };
     let receipt = message::send(&binding, &message, &container).unwrap();
     assert!(receipt.native_turn.is_none());
@@ -641,6 +643,7 @@ fn assert_tampered_endpoint_version_rejected() {
         to: "receiver".into(),
         reply_to: None,
         content: "before tamper".into(),
+        handoff: None,
     };
     message::send(&binding, &msg, &container).unwrap();
     endpoint.version = Some("tampered-version".into());

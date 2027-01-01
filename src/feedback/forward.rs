@@ -43,6 +43,7 @@ pub(super) fn forward_hook_event(
         to: binding.dispatcher.context.registration.role.clone(),
         reply_to: None,
         content,
+        handoff: None,
     };
     let delivery = message::send_feedback(binding, &message, &fact, is_halt, transport)?;
     Ok(json!({"forwarded":true,"halt":is_halt,"delivery":delivery}))

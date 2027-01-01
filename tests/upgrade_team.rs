@@ -316,6 +316,7 @@ fn message(from: &str, to: &str) -> Message {
         to: to.into(),
         reply_to: None,
         content: "synthetic after a disk upgrade".into(),
+        handoff: None,
     }
 }
 fn assert_executables_moved(setup: &Setup) {

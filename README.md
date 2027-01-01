@@ -40,7 +40,8 @@ Existing sessions are not imported into this workflow.
 | Command | Responsibility |
 |---|---|
 | `crewmoor team` | Generate factual config, start/stop a team, bind workers, inspect read-only `status`, `rotate`, `compact`, `constraint`, `allow-rule`, `rename-tabs` |
-| `crewmoor message` | Bind pairs, `send` (file or `-` stdin), read-only `query` receipts, `reconcile` orphan Antigravity tickets, attach `source` |
+| `crewmoor message` | Bind pairs, `send` (file or `-` stdin, optional `--verify-handoff`), read-only `query` receipts, `reconcile` orphan Antigravity tickets, objective `verify-handoff`, attach `source` |
+| `crewmoor trace` | Zero-write, lock-free, FIFO-safe causal timeline across all roles, `receipts.jsonl`, `events.jsonl`, and `rotations/` (`--compact`, `--json`, `--sanitize`) |
 | `crewmoor feedback` | Register instances, ingest `hook` events, inspect `show` / `show --summary`, `repair` journals, write local `report`, manage `hooks` |
 | `crewmoor issue` | Assign a GitHub Issue, check completion, fetch next |
 | `crewmoor app-target` | Generate an `app-target.toml` from a running herdr-core |
@@ -145,9 +146,11 @@ printf '%s\n' '{"id":"request-001","from":"lead","to":"worker","reply_to":null,"
   crewmoor message send --compact /absolute/state/teams/sample-team/roles/worker/binding.json -
 # Or pass a JSON file:
 crewmoor message send /absolute/state/teams/sample-team/roles/worker/binding.json /absolute/request.json
-# Zero-write receipt query & safe Antigravity orphan ticket reconciliation:
+# Zero-write receipt query, safe Antigravity orphan ticket reconciliation, objective handoff verification, and team trace:
 crewmoor message query --compact -- /absolute/state/teams/sample-team/roles/worker/binding.json request-001
 crewmoor message reconcile --compact -- /absolute/state/teams/sample-team/roles/worker/binding.json request-001
+crewmoor message verify-handoff --compact /absolute/handoff-message.json
+crewmoor trace /absolute/state/teams/sample-team --compact --sanitize
 ```
 
 The dispatcher authors a flat request such as

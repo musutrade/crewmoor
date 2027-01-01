@@ -298,6 +298,7 @@ fn tui_worker_rotation_preserves_config_archives_owner_file_supports_multiple_ro
         to: "worker".into(),
         reply_to: None,
         content: "gen1 task".into(),
+        handoff: None,
     };
     let receipt1 = message::send_with_receipts(&binding_path, &binding1, &msg1, &Native).unwrap();
     assert_eq!(
@@ -410,6 +411,7 @@ fn tui_worker_rotation_preserves_config_archives_owner_file_supports_multiple_ro
         to: "worker".into(),
         reply_to: None,
         content: "gen2 short handoff".into(),
+        handoff: None,
     };
     let receipt2 = message::send_with_receipts(&binding_path, &binding2, &msg2, &Native).unwrap();
     assert_eq!(
@@ -747,6 +749,7 @@ fn core_worker_rotation_archives_core_owner_file_reuses_app_placement_and_suppor
         to: "worker".into(),
         reply_to: None,
         content: "hello core".into(),
+        handoff: None,
     };
     message::send_with_receipts(&binding_path, &b1, &msg1, &transport).unwrap();
 
@@ -764,6 +767,7 @@ fn core_worker_rotation_archives_core_owner_file_reuses_app_placement_and_suppor
         to: "worker".into(),
         reply_to: None,
         content: "gen2".into(),
+        handoff: None,
     };
     let receipt2 = message::send_with_receipts(&binding_path, &b2, &msg2, &transport).unwrap();
     assert_eq!(
@@ -966,6 +970,7 @@ fn unexpected_clear_still_halts_and_late_old_instance_events_or_receipts_never_a
             to: "worker".into(),
             reply_to: None,
             content: "gen1".into(),
+            handoff: None,
         },
         &Native,
     )
@@ -1024,6 +1029,7 @@ fn unexpected_clear_still_halts_and_late_old_instance_events_or_receipts_never_a
                 to: "lead".into(),
                 reply_to: Some("old-task-1".into()),
                 content: "stale".into(),
+                handoff: None,
             },
             &Native
         )
@@ -1046,6 +1052,7 @@ fn unexpected_clear_still_halts_and_late_old_instance_events_or_receipts_never_a
                 to: "worker".into(),
                 reply_to: None,
                 content: "gen2".into(),
+                handoff: None,
             },
             &Native
         )
@@ -1067,6 +1074,7 @@ fn unexpected_clear_still_halts_and_late_old_instance_events_or_receipts_never_a
             to: "worker".into(),
             reply_to: None,
             content: "blocked".into(),
+            handoff: None,
         },
         &Native,
     )

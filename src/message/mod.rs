@@ -4,17 +4,20 @@ mod cli;
 mod constraint;
 pub(crate) mod core;
 mod format;
+pub mod handoff;
 pub mod receipt;
 #[cfg(target_os = "linux")]
 mod size;
 mod transport;
 pub(crate) mod tui;
+pub mod verify_handoff;
 
 pub use antigravity::{ReconcileReport, format_reconcile_compact, reconcile};
 pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
 pub use format::{format_receipt, format_send_error};
+pub use handoff::{EvidenceFileClaim, GateCheckClaim, HandoffClaim, HandoffKind, HandoffVerdict};
 pub use receipt::{
     DeliveryFact, DeliveryStatus, DirectionGroup, QueryReport, ReceiptEntry, ReceiptRecord,
     ReplyFact, format_query_compact, log_path as receipt_log_path, query, record_outcome,
@@ -24,6 +27,10 @@ pub(crate) use transport::resolve_core_send_timeout;
 pub use transport::{
     Bounded, CORE_SEND_TIMEOUT_ENV, CoreTimeoutConfigError, Native, NotStarted, Transport,
     core_send_timeout,
+};
+pub use verify_handoff::{
+    FactCheck, HandoffVerification, VerificationStatus, format_verification_compact,
+    verify_handoff, verify_message_handoff,
 };
 /// Prefix of every send error raised after the native prompt call was made.
 pub const SUBMISSION_UNCONFIRMED: &str = "message submission unconfirmed";
@@ -40,6 +47,8 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffClaim>,
 }
 #[derive(Debug, Serialize)]
 pub struct Envelope<'a> {
@@ -71,12 +80,22 @@ pub struct Receipt<'a> {
     pub native_turn: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_prompt: Option<crate::opencode::api::PromptReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_verification: Option<HandoffVerification>,
 }
 impl Message {
     pub fn validate(&self) -> Result<()> {
         identifier(&self.id)?;
         crate::config::name(&self.from)?;
         crate::config::name(&self.to)?;
+        self.validate_reply_and_content()?;
+        if let Some(claim) = &self.handoff {
+            claim.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_reply_and_content(&self) -> Result<()> {
         if let Some(reply) = &self.reply_to {
             identifier(reply)?;
             if reply == &self.id {
@@ -202,11 +221,9 @@ fn do_send<'a>(
     is_halt: bool,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
-    let recipient_constraints = if feedback_view.is_some() || is_halt {
-        String::new()
-    } else {
-        constraint::recipient(binding, &message.to)?
-    };
+    let recipient_constraints =
+        resolve_recipient_constraints(binding, &message.to, feedback_view.is_some() || is_halt)?;
+    let handoff_verification = verify_business_handoff(message, feedback_view.is_none());
     let envelope = Envelope {
         team: &binding.team,
         recipient_constraints,
@@ -214,22 +231,50 @@ fn do_send<'a>(
         message,
     };
     let text = envelope.render()?;
+    let mut receipt = dispatch_agent_send(binding, recipient, envelope, &text, is_halt, transport)?;
+    receipt.handoff_verification = handoff_verification;
+    Ok(receipt)
+}
+
+fn resolve_recipient_constraints(binding: &Binding, to: &str, skip: bool) -> Result<String> {
+    if skip {
+        return Ok(String::new());
+    }
+    constraint::recipient(binding, to)
+}
+
+fn verify_business_handoff(message: &Message, is_business: bool) -> Option<HandoffVerification> {
+    if !is_business {
+        return None;
+    }
+    message.handoff.as_ref().map(verify_handoff)
+}
+
+fn dispatch_agent_send<'a>(
+    binding: &'a Binding,
+    recipient: &'a Member,
+    envelope: Envelope<'a>,
+    text: &str,
+    is_halt: bool,
+    transport: &impl Transport,
+) -> Result<Receipt<'a>> {
     match recipient.context.registration.agent {
         crate::config::AgentKind::OpenCode => {
-            return send_opencode(binding, recipient, envelope, &text, is_halt, transport);
+            send_opencode(binding, recipient, envelope, text, is_halt, transport)
         }
         crate::config::AgentKind::Antigravity => {
-            let outcome = antigravity::send(binding, recipient, &message.id, &text, transport)?;
-            return Ok(Receipt {
+            let outcome =
+                antigravity::send(binding, recipient, &envelope.message.id, text, transport)?;
+            Ok(Receipt {
                 envelope,
                 transport: outcome.transport(),
                 native_turn: None,
                 native_prompt: None,
-            });
+                handoff_verification: None,
+            })
         }
-        _ => {}
+        _ => send_terminal(binding, recipient, envelope, text, is_halt, transport),
     }
-    send_terminal(binding, recipient, envelope, &text, is_halt, transport)
 }
 #[derive(Debug)]
 pub(crate) struct SubmissionError {
@@ -312,6 +357,7 @@ fn send_terminal<'a>(
         transport: "accepted",
         native_turn,
         native_prompt: None,
+        handoff_verification: None,
     })
 }
 fn send_opencode<'a>(
@@ -342,6 +388,7 @@ fn send_opencode<'a>(
         transport: "accepted",
         native_turn: None,
         native_prompt: Some(verified),
+        handoff_verification: None,
     })
 }
 fn recheck_bound(binding: &Binding, is_halt: bool, transport: &impl Transport) -> Result<()> {

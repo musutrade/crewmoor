@@ -117,6 +117,7 @@ fn request() -> Message {
         to: "worker".into(),
         reply_to: None,
         content: "literal quotes ' \" and $(printf nope)\n你好".into(),
+        handoff: None,
     }
 }
 #[test]
@@ -144,6 +145,7 @@ fn same_entry_transports_request_and_explicit_reply_without_claiming_receipt_or_
         to: "dispatcher".into(),
         reply_to: Some(request.id.clone()),
         content: "Received; explicit synthetic reply".into(),
+        handoff: None,
     };
     let reply_receipt = message::send(&binding, &reply, &Native).unwrap();
     let reply_submitted = fixture.submitted();
@@ -479,6 +481,7 @@ fn unified_display_puts_rich_body_before_long_constraint_and_omits_empty_constra
         to: "dispatcher".into(),
         reply_to: Some("105-review".into()),
         content: body.into(),
+        handoff: None,
     };
     let receipt = message::send(&binding, &reply, &Native).unwrap();
     let wire = fixture.submitted()["args"][4].as_str().unwrap().to_owned();
@@ -543,6 +546,7 @@ fn compact_and_json_cli_receipts_match_outcomes_and_never_suggest_resend() {
         transport: "ticket-queued",
         native_turn: None,
         native_prompt: None,
+        handoff_verification: None,
     });
     assert!(queued.contains("已排队"), "{queued}");
     let injected = message::format_receipt(&message::Receipt {
@@ -555,6 +559,7 @@ fn compact_and_json_cli_receipts_match_outcomes_and_never_suggest_resend() {
         transport: "hook-injected",
         native_turn: None,
         native_prompt: None,
+        handoff_verification: None,
     });
     assert!(injected.contains("Hook 已注入"), "{injected}");
     let mismatch = message::format_send_error(
@@ -600,6 +605,7 @@ fn terminal_delivery_rejects_embedded_nul_and_paste_end_before_submission() {
         to: "worker".into(),
         reply_to: None,
         content: "before\0after".into(),
+        handoff: None,
     };
     let nul_err = message::send(&binding, &nul_msg, &Native)
         .unwrap_err()
@@ -614,6 +620,7 @@ fn terminal_delivery_rejects_embedded_nul_and_paste_end_before_submission() {
         to: "worker".into(),
         reply_to: None,
         content: "before\x1b[201~after".into(),
+        handoff: None,
     };
     let paste_err = message::send(&binding, &paste_end_msg, &Native)
         .unwrap_err()
@@ -628,6 +635,7 @@ fn terminal_delivery_rejects_embedded_nul_and_paste_end_before_submission() {
         to: "worker".into(),
         reply_to: None,
         content: "第一行\n```text\nliteral \\\\ backslash\n```".into(),
+        handoff: None,
     };
     message::send(&binding, &normal, &Native).unwrap();
     let wire = fixture.submitted()["args"][4].as_str().unwrap().to_owned();
@@ -642,6 +650,7 @@ fn message_header_disambiguates_ids_containing_separator() {
         to: "dispatcher".into(),
         reply_to: None,
         content: "body".into(),
+        handoff: None,
     };
     let msg_with_reply = Message {
         id: "a".into(),
@@ -649,6 +658,7 @@ fn message_header_disambiguates_ids_containing_separator() {
         to: "dispatcher".into(),
         reply_to: Some("b".into()),
         content: "body".into(),
+        handoff: None,
     };
     let env_sep = message::Envelope {
         team: "demo",
@@ -866,6 +876,7 @@ fn stdin_send_supports_compact_json_utf8_and_creates_no_files() {
         to: "dispatcher".into(),
         reply_to: Some("req-57".into()),
         content: "审计结论：PASS\n含 \"双引号\"、'单引号' 与 \\反斜杠\\，原样透传。".into(),
+        handoff: None,
     };
     let payload = serde_json::to_vec(&reply).unwrap();
 
@@ -993,6 +1004,7 @@ fn assert_content_limit_case(
         to: "worker".into(),
         reply_to: None,
         content,
+        handoff: None,
     };
     let bytes = serde_json::to_vec(&msg).unwrap();
     fs::write(msg_file, &bytes).unwrap();
@@ -1043,6 +1055,7 @@ fn stdin_and_file_modes_share_exact_utf8_content_byte_limit() {
         to: "worker".into(),
         reply_to: None,
         content: escaped_ok.clone(),
+        handoff: None,
     })
     .unwrap()
     .len();
