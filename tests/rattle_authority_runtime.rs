@@ -20,6 +20,9 @@ use crewmoor::authority::sha256::Sha256;
 use crewmoor::authority::spawn::{
     MAX_AUTHORITY_BINARY_BYTES, hash_file_sha256, spawn_authority_process,
 };
+use crewmoor::decisions::journal_repair::{
+    self as dj, BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
+};
 use crewmoor::decisions::lifecycle::{
     self as dl, AgentKind, BindingFacts, CompactAdmission, CompactAdmissionFacts, CompactErrorKind,
     ConfigCrossFieldError, ConfigFacts, FilePresence, OperateCommand, Phase, RuntimeKind,
@@ -229,7 +232,7 @@ fn check_fifo_oversized_and_elf_checks(dir: &Path) {
 
 #[test]
 fn protocol_validation_errors_and_client_dispatcher_fail_closed() {
-    let good_ack = [b'C', b'M', b'R', b'K', 2, 0, 0x07, 0x00];
+    let good_ack = [b'C', b'M', b'R', b'K', 3, 0, 0x0F, 0x00];
     assert!(validate_handshake_ack(&good_ack).is_ok());
 
     let mut bad_magic = good_ack;
@@ -435,6 +438,30 @@ fn verify_policy_kernel_codec_tags() {
     ] {
         assert!(dp::decode_ansi_c(bad_ansi).is_err());
     }
+    verify_journal_repair_codec_tags();
+}
+
+fn verify_journal_repair_codec_tags() {
+    let mut buf = Vec::new();
+    let huge = vec![b'x'; codec::MAX_JOURNAL_LINE_LEN + 1];
+    assert!(codec::enc_scan_object_spans(&mut buf, &huge).is_err());
+    assert!(codec::enc_has_rejection_fragment(&mut buf, &huge).is_err());
+    assert!(
+        codec::enc_compute_unrecovered_gaps(&mut buf, codec::MAX_JOURNAL_LINE_LEN + 1, &[])
+            .is_err()
+    );
+    assert!(codec::dec_spans(&mut Decoder::new(&[1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0])).is_ok());
+    assert!(codec::dec_spans(&mut Decoder::new(&[0xff, 0xff, 0x01, 0x00])).is_err());
+    assert!(codec::dec_repair_verdict(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_repair_verdict(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_blocked_quarantine_action(&mut Decoder::new(&[1])).is_ok());
+    assert!(codec::dec_blocked_quarantine_action(&mut Decoder::new(&[99])).is_err());
+    for tag in 0..=3 {
+        let _ = RepairVerdict::from_tag(tag);
+        let _ = BlockedQuarantineAction::from_tag(tag);
+    }
+    assert!(dj::compute_unrecovered_gaps(4, &[Span { start: 2, end: 5 }]).is_none());
+    assert!(dj::compute_unrecovered_gaps(4, &[Span { start: 2, end: 2 }]).is_none());
 }
 
 #[cfg(target_os = "linux")]
@@ -444,7 +471,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 0. Valid CMRK frame + clean exit -> Ok.
     let ok_child = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\001'",
+        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\001'",
     );
     assert_eq!(
         run_child_one_shot(ok_child, &req, 1, Duration::from_secs(2)).unwrap(),
@@ -453,7 +480,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 0b. Valid CMRK frame with brief post-output delay exercises wait_child_deadline loop.
     let slow_exit = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'; sleep 0.02",
+        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000'; sleep 0.02",
     );
     assert_eq!(
         run_child_one_shot(slow_exit, &req, 1, Duration::from_secs(2)).unwrap(),
@@ -472,14 +499,14 @@ fn one_shot_client_happy_path_and_fault_injection() {
     ));
 
     // 2. Bad handshake magic -> ProtocolViolation.
-    let bad_child = spawn_sh("cat >/dev/null; printf 'BAD!\\002\\000\\007\\000'");
+    let bad_child = spawn_sh("cat >/dev/null; printf 'BAD!\\003\\000\\017\\000'");
     assert!(matches!(
         run_child_one_shot(bad_child, &req, 1, Duration::from_secs(2)),
         Err(RattleAuthorityError::ProtocolViolation(_))
     ));
 
     // 3. Invalid response length (< 2) -> ProtocolViolation.
-    let bad_len = spawn_sh("cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\001\\000\\000\\000'");
+    let bad_len = spawn_sh("cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\001\\000\\000\\000'");
     assert!(matches!(
         run_child_one_shot(bad_len, &req, 1, Duration::from_secs(2)),
         Err(RattleAuthorityError::ProtocolViolation(_))
@@ -494,7 +521,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 5. Trailing bytes after valid frame -> ProtocolViolation.
     let trailing = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\001X'",
+        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\001X'",
     );
     assert!(matches!(
         run_child_one_shot(trailing, &req, 1, Duration::from_secs(2)),
@@ -503,7 +530,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 6. Non-zero exit after valid response -> ProtocolViolation.
     let nz_child = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'; exit 2",
+        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000'; exit 2",
     );
     assert!(matches!(
         run_child_one_shot(nz_child, &req, 1, Duration::from_secs(2)),
@@ -519,7 +546,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 8. Hung subprocess after closing stdout -> wait_child_deadline Timeout.
     let hung_exit = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'; exec >/dev/null; sleep 5",
+        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000'; exec >/dev/null; sleep 5",
     );
     assert!(matches!(
         run_child_one_shot(hung_exit, &req, 1, Duration::from_millis(60)),
@@ -595,7 +622,43 @@ fn runtime_live_enforce_and_shadow_entrypoints() {
     assert!(AuthorityDispatcher::rust().mode() == AuthorityMode::Rust);
 
     cover_policy_kernel_runtime_entrypoints();
+    cover_journal_repair_runtime_entrypoints();
     cover_remaining_decision_branches();
+}
+
+fn cover_journal_repair_runtime_entrypoints() {
+    let line = b"bad{\"a\":1}tail";
+    let spans = runtime::scan_object_spans(line).unwrap();
+    assert_eq!(spans, vec![Span { start: 3, end: 10 }]);
+    let gaps = runtime::compute_unrecovered_gaps(line.len(), &spans).unwrap();
+    assert_eq!(
+        gaps,
+        vec![Span { start: 0, end: 3 }, Span { start: 10, end: 14 }]
+    );
+    assert!(runtime::compute_unrecovered_gaps(4, &[Span { start: 3, end: 2 }]).is_err());
+    assert!(
+        runtime::has_rejection_fragment(b"{\"received_ms\":1,\"source\":\"session-rejec").unwrap()
+    );
+    assert!(
+        !runtime::has_rejection_fragment(
+            b"{\"received_ms\":1,\"source\":\"native-hook\",\"native\":{\"source\":\"s"
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        runtime::decide_repair_verdict(RepairDecisionFacts {
+            has_corrupt_fragments: true,
+            has_rejection_flag: false,
+            has_recovered_hook_rejection: false,
+            any_unrecovered_has_rejection_fragment: true,
+        })
+        .unwrap(),
+        RepairVerdict::BlockedRejectionFragment
+    );
+    assert_eq!(
+        runtime::decide_blocked_quarantine_action(true).unwrap(),
+        BlockedQuarantineAction::ReuseExisting
+    );
 }
 
 fn cover_policy_kernel_runtime_entrypoints() {
@@ -950,6 +1013,27 @@ fn verify_hook_paths_fail_closed(base: &Path, reg: &Path, broken: &str) {
     );
     let err3 = String::from_utf8_lossy(&out3.stderr);
     assert!(err3.contains("forward unconfirmed"), "{err3}");
+
+    // 4. Feedback journal repair (CMRA v3 //journal_repair) fails closed without silent fallback.
+    let repair_journal = reg
+        .join("instances")
+        .join(&claude_ctx.instance)
+        .join("events.jsonl");
+    fs::write(&repair_journal, b"corrupt{\"a\":1}\n").unwrap();
+    let out4 = run_crewmoor_broken(
+        &[
+            "feedback",
+            "repair",
+            reg.to_str().unwrap(),
+            &claude_ctx.instance,
+        ],
+        broken,
+        None,
+        None,
+    );
+    assert!(!out4.status.success());
+    let err4 = String::from_utf8_lossy(&out4.stderr);
+    assert!(err4.contains("authority"), "{err4}");
 }
 
 #[cfg(target_os = "linux")]

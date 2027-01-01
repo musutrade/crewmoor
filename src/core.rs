@@ -326,6 +326,7 @@ mod tests {
 
     fn test_record(dir: &std::path::Path, cwd: std::path::PathBuf) -> Record {
         let cfg = Config {
+            schema_version: None,
             team: "t".into(),
             role: "dev".into(),
             runtime: Runtime::Core,

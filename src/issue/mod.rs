@@ -69,15 +69,12 @@ pub fn label(value: &str) -> Result<()> {
 pub fn assign(registry: &Path, instance: &str, assignment: &Assignment) -> Result<()> {
     assignment.validate()?;
     model::load(registry, instance)?;
-    replace(
+    crate::fs_util::replace_atomic(
         &model::instance_dir(registry, instance)?,
         ASSIGNMENT_FILE,
         &serde_json::to_vec(assignment)?,
+        false,
     )
-}
-/// Stage a private file beside the record, then rename it over the record atomically.
-pub(crate) fn replace(directory: &Path, file: &str, bytes: &[u8]) -> Result<()> {
-    crate::fs_util::replace_atomic(directory, file, bytes, false)
 }
 /// The instance's current assignment; no record is an error, never a guess.
 pub fn current(registry: &Path, instance: &str) -> Result<Assignment> {

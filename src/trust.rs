@@ -11,7 +11,8 @@ use crate::{
         ENV_AUTHORITY_BIN, ENV_AUTHORITY_SHA256, PROTOCOL_VERSION, REQUIRED_CAPABILITIES,
         client::RattleAuthorityClient, codec,
     },
-    message::verify_handoff::{hash_open_file_capped, open_regular_nofollow_capped},
+    fs_util::open_regular_nofollow_capped,
+    message::verify_handoff::hash_open_file_capped,
 };
 use serde::Serialize;
 use std::{

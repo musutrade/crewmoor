@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, refl, take, true,
+    ℕ, ⊤, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≥◌
+from Rattle.journal_repair.crate.given use
+    compute_unrecovered_gaps-given, has_rejection_fragment-given, insert_maximal_span-given,
+    match_json_string-given, match_key_literal-given, next_non_ws-given, scan_object_spans-given,
+    skip_json_string-given, skip_ws-given
+from Rattle.journal_repair.specs use all-lt, spans-disjoint, spans-valid
+
+abbrev pub skip_ws {𝓁} : skip_ws-given {𝓁, _}
+skip_ws = record {
+  loop-pos = λ now. now.pos ≤ length now.buf.now;
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub next_non_ws {𝓁} : next_non_ws-given {𝓁, _}
+next_non_ws = record {
+  loop-i = λ now. now.i ≤ length now.buf.now;
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub insert_maximal_span {𝓁} : insert_maximal_span-given {𝓁, _}
+insert_maximal_span = record {
+  loop-spans = λ now.
+    spans-valid now.end now.spans.old
+      × spans-disjoint now.spans.old;
+  loop-spans-measure = λ now. length now.spans;
+}
+
+abbrev pub scan_object_spans {𝓁} : scan_object_spans-given {𝓁, _}
+scan_object_spans = record {
+  loop-pos = λ now.
+    (now.pos ≤ length now.buf.now)
+      × all-lt now.pos now.opens
+      × spans-valid now.pos now.spans
+      × spans-disjoint now.spans
+      × ((now.has_brace_in_str ≡ true) → now.last_brace_in_str < now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub compute_unrecovered_gaps {𝓁} : compute_unrecovered_gaps-given {𝓁, _}
+compute_unrecovered_gaps = record {
+  loop-i = λ now.
+    (now.i ≤ length now.recovered.now)
+      × (now.cursor ≤ now.total_len)
+      × spans-valid now.cursor now.gaps
+      × spans-disjoint now.gaps;
+  loop-i-measure = λ now. length now.recovered - now.i;
+}
+
+abbrev pub skip_json_string {𝓁} : skip_json_string-given {𝓁, _}
+skip_json_string = record {
+  loop-i = λ now. (now.start < now.i) × (now.i ≤ length now.buf.now);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub match_key_literal {𝓁} : match_key_literal-given {𝓁, _}
+match_key_literal = record {
+  loop-k = λ now. now.k ≤ length now.expected.now;
+  loop-k-measure = λ now. length now.expected - now.k;
+}
+
+abbrev pub match_json_string {𝓁} : match_json_string-given {𝓁, _}
+match_json_string = record {
+  loop-i = λ now. (now.start < now.i) × (now.i ≤ length now.buf.now);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub has_rejection_fragment {𝓁} : has_rejection_fragment-given {𝓁, _}
+has_rejection_fragment = record {
+  loop-pos = λ now. now.pos ≤ length now.buf.now;
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}

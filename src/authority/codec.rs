@@ -1,6 +1,9 @@
 //! `CMRA` v1 little-endian framed binary wire codec and validation helpers.
 
 use super::{PROTOCOL_VERSION, REQUIRED_CAPABILITIES, RattleAuthorityError};
+use crate::decisions::journal_repair::{
+    BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
+};
 use crate::decisions::lifecycle::{
     AgentKind, BindingFacts, BindingVerdict, CompactAdmission, CompactAdmissionFacts,
     CompactErrorKind, CompactFailureClass, ConfigCrossFieldError, ConfigFacts, OperateAction,
@@ -19,10 +22,12 @@ use crate::decisions::policy_kernel::{
 
 pub const REQ_MAGIC: &[u8; 4] = b"CMRA";
 pub const ACK_MAGIC: &[u8; 4] = b"CMRK";
-pub const MAX_FRAME_LEN: usize = 65536;
+pub const MAX_FRAME_LEN: usize = 1_052_672;
 pub const MAX_NAME_LEN: usize = 256;
 pub const MAX_POLICY_ARG_LEN: usize = 16384;
 pub const MAX_PATH_SEGS: usize = 1024;
+pub const MAX_JOURNAL_LINE_LEN: usize = 1_048_576;
+pub const MAX_JOURNAL_SPANS: usize = 65_536;
 
 /// Validates and lowercases a 64-hex-character SHA-256 digest string.
 pub fn normalize_sha256(raw: &str) -> Result<String, RattleAuthorityError> {
@@ -878,4 +883,96 @@ pub fn dec_session_admission(
 
 pub fn dec_npm_subcommand(d: &mut Decoder<'_>) -> Result<NpmSubcommand, RattleAuthorityError> {
     d.take_enum(NpmSubcommand::from_tag, "NpmSubcommand")
+}
+
+// ── //journal_repair encoders & decoders (`0x50..=0x54`) ─────────────────────
+
+fn push_len_u32_bytes(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    max_len: usize,
+    label: &str,
+) -> Result<(), RattleAuthorityError> {
+    if bytes.len() > max_len {
+        return Err(RattleAuthorityError::ProtocolViolation(format!(
+            "{label} exceeds {max_len} bytes ({})",
+            bytes.len()
+        )));
+    }
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+pub fn enc_scan_object_spans(out: &mut Vec<u8>, buf: &[u8]) -> Result<(), RattleAuthorityError> {
+    out.push(0x50);
+    push_len_u32_bytes(out, buf, MAX_JOURNAL_LINE_LEN, "journal line")
+}
+
+pub fn enc_compute_unrecovered_gaps(
+    out: &mut Vec<u8>,
+    total_len: usize,
+    recovered: &[Span],
+) -> Result<(), RattleAuthorityError> {
+    if total_len > MAX_JOURNAL_LINE_LEN || recovered.len() > MAX_JOURNAL_SPANS {
+        return Err(RattleAuthorityError::ProtocolViolation(
+            "journal gap inputs exceed protocol bounds".into(),
+        ));
+    }
+    out.push(0x51);
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(recovered.len() as u32).to_le_bytes());
+    for &s in recovered {
+        out.extend_from_slice(&(s.start as u32).to_le_bytes());
+        out.extend_from_slice(&(s.end as u32).to_le_bytes());
+    }
+    Ok(())
+}
+
+pub fn enc_has_rejection_fragment(
+    out: &mut Vec<u8>,
+    buf: &[u8],
+) -> Result<(), RattleAuthorityError> {
+    out.push(0x52);
+    push_len_u32_bytes(out, buf, MAX_JOURNAL_LINE_LEN, "journal fragment")
+}
+
+pub fn enc_decide_repair_verdict(out: &mut Vec<u8>, f: RepairDecisionFacts) {
+    out.extend_from_slice(&[
+        0x53,
+        u8::from(f.has_corrupt_fragments),
+        u8::from(f.has_rejection_flag),
+        u8::from(f.has_recovered_hook_rejection),
+        u8::from(f.any_unrecovered_has_rejection_fragment),
+    ]);
+}
+
+pub fn enc_decide_blocked_quarantine_action(out: &mut Vec<u8>, existing: bool) {
+    out.extend_from_slice(&[0x54, u8::from(existing)]);
+}
+
+pub fn dec_spans(d: &mut Decoder<'_>) -> Result<Vec<Span>, RattleAuthorityError> {
+    let count = d.take_u32_le()? as usize;
+    if count > MAX_JOURNAL_SPANS {
+        return Err(RattleAuthorityError::ProtocolViolation(format!(
+            "span count exceeds {MAX_JOURNAL_SPANS} ({count})"
+        )));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let start = d.take_u32_le()? as usize;
+        let end = d.take_u32_le()? as usize;
+        out.push(Span { start, end });
+    }
+    Ok(out)
+}
+
+pub fn dec_repair_verdict(d: &mut Decoder<'_>) -> Result<RepairVerdict, RattleAuthorityError> {
+    d.take_enum(RepairVerdict::from_tag, "RepairVerdict")
+}
+
+pub fn dec_blocked_quarantine_action(
+    d: &mut Decoder<'_>,
+) -> Result<BlockedQuarantineAction, RattleAuthorityError> {
+    d.take_enum(BlockedQuarantineAction::from_tag, "BlockedQuarantineAction")
 }

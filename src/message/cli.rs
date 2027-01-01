@@ -299,7 +299,7 @@ fn replace_binding(path: &Path, document: &serde_json::Value) -> Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("invalid binding filename")?;
-    crate::issue::replace(parent, file, &serde_json::to_vec_pretty(document)?)
+    crate::fs_util::replace_atomic(parent, file, &serde_json::to_vec_pretty(document)?, false)
 }
 fn print(value: &impl serde::Serialize) -> Result<()> {
     let encoded = serde_json::to_string_pretty(value)?;

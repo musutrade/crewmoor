@@ -6,8 +6,11 @@
 //! dispatcher's shared workspace/project placement. Never rotates the dispatcher, never
 //! auto-retries on uncertain stop/start outcomes, and never injects resume/fork history.
 use super::{
-    Clock, Role, Team, bind, context, launch_root, load, model::Shared, new_dir, prompt, role_dir,
-    start, stop,
+    Clock, Role, Team, bind,
+    cli::{OutputFormat, parse_positional_and_format},
+    context, launch_root, load,
+    model::Shared,
+    new_dir, prompt, role_dir, start, stop,
 };
 use crate::{
     Result,
@@ -57,12 +60,6 @@ struct Prepared {
     owner_binding_path: PathBuf,
     owner_binding_snapshot: Option<Vec<u8>>,
     seq: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutputFormat {
-    Json,
-    Compact,
 }
 
 /// Rotate one launched worker role with zero Antigravity prompt delay.
@@ -848,46 +845,11 @@ fn emit_result(result: &Value, format: OutputFormat) -> Result<()> {
 }
 
 fn parse_args(args: &[String]) -> Result<(&str, &str, OutputFormat)> {
-    let mut format = None;
-    let mut positional = Vec::new();
-    for arg in args {
-        apply_arg(arg, &mut format, &mut positional)?;
-    }
+    let (positional, format) = parse_positional_and_format(args, "rotate")?;
     let [dir, worker] = positional.as_slice() else {
         return Err(ROTATE_USAGE.into());
     };
-    Ok((dir, worker, format.unwrap_or(OutputFormat::Json)))
-}
-
-fn apply_arg<'a>(
-    arg: &'a str,
-    format: &mut Option<OutputFormat>,
-    positional: &mut Vec<&'a str>,
-) -> Result<()> {
-    if let Some(selected) = parse_format_flag(arg) {
-        return set_format(format, selected);
-    }
-    if arg.starts_with('-') {
-        return Err(format!("unknown team rotate option: {arg}").into());
-    }
-    positional.push(arg);
-    Ok(())
-}
-
-fn parse_format_flag(arg: &str) -> Option<OutputFormat> {
-    match arg {
-        "--compact" => Some(OutputFormat::Compact),
-        "--json" => Some(OutputFormat::Json),
-        _ => None,
-    }
-}
-
-fn set_format(slot: &mut Option<OutputFormat>, value: OutputFormat) -> Result<()> {
-    if slot.is_some() {
-        return Err("duplicate or conflicting output format option".into());
-    }
-    *slot = Some(value);
-    Ok(())
+    Ok((dir, worker, format))
 }
 
 #[cfg(test)]

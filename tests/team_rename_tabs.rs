@@ -167,6 +167,7 @@ fn sample_role_config(
     tab_id: &str,
 ) -> Config {
     Config {
+        schema_version: None,
         team: "core-tabs".into(),
         role: role.into(),
         runtime: Runtime::Core,

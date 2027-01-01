@@ -18,7 +18,7 @@ use std::{
     io::{ErrorKind, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const LOCK_WAIT: Duration = Duration::from_millis(200);
@@ -542,28 +542,7 @@ fn open_log_for_append(path: &Path) -> Result<File> {
 }
 
 fn acquire_lock(path: &Path) -> Result<File> {
-    ensure_regular_if_present(path, "message receipt lock")?;
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?;
-    lock_with_retry(&file, LOCK_WAIT)?;
-    Ok(file)
-}
-
-fn lock_with_retry(file: &File, wait: Duration) -> Result<()> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(error) => return Err(format!("message receipt log is locked: {error}").into()),
-        }
-    }
+    crate::fs_util::acquire_advisory_lock(path, LOCK_WAIT, "message receipt lock")
 }
 
 fn append_line_with(
@@ -601,8 +580,7 @@ fn reconcile_unterminated_tail(path: &Path, file: &mut File) -> Result<u64> {
 
 fn quarantine_and_truncate_tail(path: &Path, file: &mut File) -> Result<u64> {
     file.seek(SeekFrom::Start(0))?;
-    let mut all = Vec::new();
-    file.read_to_end(&mut all)?;
+    let all = crate::fs_util::read_bounded(&mut *file, 16 * 1024 * 1024, "message receipt log")?;
     let complete = all
         .iter()
         .rposition(|byte| *byte == b'\n')

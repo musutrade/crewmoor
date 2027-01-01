@@ -69,6 +69,7 @@ fn make_exec(path: &Path) -> PathBuf {
 fn sample_tui_config(dir: &Path, socket: &Path) -> Config {
     let bin = make_exec(&dir.join("agent-bin"));
     Config {
+        schema_version: None,
         team: "alpha".into(),
         role: "dev".into(),
         runtime: Runtime::Tui,
@@ -214,6 +215,7 @@ fn core_reserved_team_names_rejected_in_config_and_team_validation() {
 
 fn sample_core_team(base: &Path, bin: &Path, name: &str) -> team::Team {
     team::Team {
+        schema_version: None,
         team: name.into(),
         task: "task-140".into(),
         runtime: Runtime::Core,
@@ -930,4 +932,50 @@ fn register_agy(reg: &Path, base: &Path, role: &str, conv: &str) -> feedback::Co
         },
     )
     .unwrap()
+}
+
+#[test]
+fn schema_version_accepts_legacy_and_v1_and_rejects_zero_or_future_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let sock = base.join("host.sock");
+
+    let mut cfg = sample_tui_config(&base, &sock);
+    assert!(cfg.validate().is_ok());
+    cfg.schema_version = Some(crewmoor::config::CURRENT_SCHEMA_VERSION);
+    assert!(cfg.validate().is_ok());
+    for bad in [0, 2, 99] {
+        cfg.schema_version = Some(bad);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("schema_version"), "{err}");
+    }
+
+    let bin = make_exec(&base.join("team-bin"));
+    let mut team = sample_core_team(&base, &bin, "alpha");
+    assert!(team.validate().is_ok());
+    team.schema_version = Some(crewmoor::config::CURRENT_SCHEMA_VERSION);
+    assert!(team.validate().is_ok());
+    team.schema_version = Some(2);
+    assert!(team.validate().is_err());
+
+    // Record::prepare stamps schema_version=1; Record::load accepts omitted (legacy) and 1, rejects 2.
+    cfg.schema_version = None;
+    let launch_dir = base.join("launch");
+    let rec = Record::prepare(cfg, &launch_dir).unwrap();
+    assert_eq!(
+        rec.schema_version,
+        Some(crewmoor::config::CURRENT_SCHEMA_VERSION)
+    );
+    assert!(Record::load(&launch_dir).is_ok());
+
+    let rec_path = launch_dir.join("record.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&rec_path).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("schema_version");
+    fs::write(&rec_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert_eq!(Record::load(&launch_dir).unwrap().schema_version, None);
+
+    raw["schema_version"] = json!(2);
+    fs::write(&rec_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let err = Record::load(&launch_dir).unwrap_err().to_string();
+    assert!(err.contains("schema_version"), "{err}");
 }

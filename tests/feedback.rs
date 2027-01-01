@@ -1491,7 +1491,7 @@ fn normal_append_preserves_unterminated_complete_rejection_and_refuses_truncated
 }
 
 #[test]
-fn sandwiched_rejection_in_multi_fragment_bad_line_blocks_repair_and_normal_append() {
+fn sandwiched_rejection_in_multi_fragment_bad_line_preserves_halt_and_blocks_unrecoverable() {
     let dir = tempfile::tempdir().unwrap();
     let start = payload(dir.path(), "SessionStart");
     let stop = payload(dir.path(), "Stop");
@@ -1507,19 +1507,8 @@ fn sandwiched_rejection_in_multi_fragment_bad_line_blocks_repair_and_normal_appe
     let p15 = &ISSUE61_PARTIAL_PREFIX[..15];
     assert_eq!(p15, br#"{"received_ms":"#);
 
-    // (a) Explicit repair (no flag): MUST refuse and preserve original journal for 159B P,
-    // 15B colon-truncated P, truncated rejection after colon, comma-separated R after colon,
-    // closed non-event object before R, and truncated agent-report summary before R.
-    for prefix in [ISSUE61_PARTIAL_PREFIX, p15] {
-        let mut prbs = Vec::new();
-        prbs.extend_from_slice(prefix);
-        prbs.extend_from_slice(&rejection_json);
-        prbs.extend_from_slice(b"{");
-        prbs.extend_from_slice(ISSUE61_COMPLETE_STOP);
-        prbs.push(b'\n');
-        assert_multi_fragment_repair_blocked(dir.path(), &start, &prbs);
-    }
-
+    // (a) Unrecoverable sandwiched rejection fragments (truncated rejection or rejection embedded
+    // inside a broken wrapper value) MUST still refuse to commit repair and preserve original bytes.
     let mut p15_trunc_rej = Vec::new();
     p15_trunc_rej.extend_from_slice(p15);
     p15_trunc_rej.extend_from_slice(br#"{"received_ms":1,"source":"session-rejec"#);
@@ -1532,39 +1521,84 @@ fn sandwiched_rejection_in_multi_fragment_bad_line_blocks_repair_and_normal_appe
     p15_comma_rej.extend_from_slice(br#","source":"agent-report"}"#);
     p15_comma_rej.push(b'\n');
 
+    for bad_line in [p15_trunc_rej, p15_comma_rej] {
+        assert_multi_fragment_repair_blocked(dir.path(), &start, &bad_line);
+    }
+
+    // (b) Complete valid sandwiched rejection events between corrupt fragments are recovered
+    // verbatim into events.jsonl by the O(N) scanner, preserving the team halt without flag.
+    for prefix in [ISSUE61_PARTIAL_PREFIX, p15] {
+        let mut prbs = Vec::new();
+        prbs.extend_from_slice(prefix);
+        prbs.extend_from_slice(&rejection_json);
+        prbs.extend_from_slice(b"{");
+        prbs.extend_from_slice(ISSUE61_COMPLETE_STOP);
+        prbs.push(b'\n');
+        assert_sandwiched_complete_rejection_recovers_and_halts(dir.path(), &start, &prbs, 2);
+    }
+
     let mut closed_before_rej = Vec::new();
     closed_before_rej.extend_from_slice(br#"{"ok":1}"#);
     closed_before_rej.extend_from_slice(&rejection_json);
     closed_before_rej.extend_from_slice(b"{\n");
+    assert_sandwiched_complete_rejection_recovers_and_halts(
+        dir.path(),
+        &start,
+        &closed_before_rej,
+        1,
+    );
 
     let mut report_then_rej = Vec::new();
     report_then_rej
         .extend_from_slice(br#"{"received_ms":1,"source":"agent-report","summary":"half"#);
     report_then_rej.extend_from_slice(&rejection_json);
     report_then_rej.extend_from_slice(b"{\n");
+    assert_sandwiched_complete_rejection_recovers_and_halts(
+        dir.path(),
+        &start,
+        &report_then_rej,
+        1,
+    );
 
-    for bad_line in [
-        p15_trunc_rej,
-        p15_comma_rej,
-        closed_before_rej,
-        report_then_rej,
-    ] {
-        assert_multi_fragment_repair_blocked(dir.path(), &start, &bad_line);
-    }
-
-    // (b) Normal append with unterminated tails (no flag): MUST refuse to truncate
-    // and preserve original journal bytes verbatim for both 159B P and 15B P.
-    for prefix in [ISSUE61_PARTIAL_PREFIX, p15] {
-        let mut tail = Vec::new();
-        tail.extend_from_slice(prefix);
-        tail.extend_from_slice(&rejection_json);
-        tail.extend_from_slice(b"{");
-        assert_unterminated_tail_append_blocked(dir.path(), &start, &stop, &tail);
-    }
+    // (c) Normal append with an unrecoverable truncated rejection tail MUST refuse to truncate
+    // and preserve original journal bytes verbatim.
     let mut p15_trunc_tail = Vec::new();
     p15_trunc_tail.extend_from_slice(p15);
     p15_trunc_tail.extend_from_slice(br#"{"received_ms":1,"source":"session-rejec"#);
     assert_unterminated_tail_append_blocked(dir.path(), &start, &stop, &p15_trunc_tail);
+}
+
+fn assert_sandwiched_complete_rejection_recovers_and_halts(
+    registry: &std::path::Path,
+    start: &Value,
+    bad_line: &[u8],
+    expected_recovered: usize,
+) {
+    use std::io::Write;
+    let ctx = feedback::register(registry, registration(registry)).unwrap();
+    let root = instance_root(registry, &ctx.instance);
+    let journal = root.join("events.jsonl");
+    feedback::ingest(
+        registry,
+        &ctx.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(start).unwrap(),
+    )
+    .unwrap();
+    assert!(!root.join("session-rejected.flag").exists());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(bad_line)
+        .unwrap();
+    let report = feedback::repair(registry, &ctx.instance).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["recovered_records"], expected_recovered);
+    let halt = feedback::require_unchanged(registry, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(halt.contains("team halted"), "{halt}");
 }
 
 fn assert_unterminated_tail_append_blocked(
@@ -1694,7 +1728,8 @@ fn truncated_session_start_native_source_is_not_misclassified_as_rejection() {
     // (b) Spliced with complete Stop + LF (no flag): repair recovers Stop and quarantines prefix.
     assert_agent_report_prefix_repairs(dir.path(), &start, trunc_start);
 
-    // (c) Real rejection R spliced after `"native":{"source":"s` + `{` + Stop + LF is STILL blocked.
+    // (c) Real complete rejection R spliced after `"native":{"source":"s` + `{` + Stop + LF is
+    // recovered verbatim (keeping team halted), while a truncated rejection after it is blocked.
     let rejection_json = serde_json::to_vec(&feedback::Event {
         received_ms: 1_793_976_500_000,
         source: feedback::REJECTED.into(),
@@ -1710,7 +1745,103 @@ fn truncated_session_start_native_source_is_not_misclassified_as_rejection() {
     with_rej.extend_from_slice(b"{");
     with_rej.extend_from_slice(ISSUE61_COMPLETE_STOP);
     with_rej.push(b'\n');
-    assert_multi_fragment_repair_blocked(dir.path(), &start, &with_rej);
+    assert_sandwiched_complete_rejection_recovers_and_halts(dir.path(), &start, &with_rej, 2);
+
+    let mut with_trunc_rej = Vec::new();
+    with_trunc_rej.extend_from_slice(trunc_start);
+    with_trunc_rej.extend_from_slice(br#"{"received_ms":1,"source":"session-rejec"#);
+    with_trunc_rej.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    with_trunc_rej.push(b'\n');
+    assert_multi_fragment_repair_blocked(dir.path(), &start, &with_trunc_rej);
+}
+
+#[test]
+fn repair_recovers_sandwiched_valid_event_handles_large_line_and_dedups_blocked_quarantine() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let start = payload(dir.path(), "SessionStart");
+
+    // 1. Sandwiched valid event <corrupt_A><valid_Stop_B><corrupt_C> recovers Stop verbatim.
+    let ctx_mid = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root_mid = instance_root(dir.path(), &ctx_mid.instance);
+    feedback::ingest(
+        dir.path(),
+        &ctx_mid.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let mut mid_line = Vec::new();
+    mid_line.extend_from_slice(ISSUE61_PARTIAL_PREFIX);
+    mid_line.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    mid_line.extend_from_slice(b"{\"broken\":\n");
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(root_mid.join("events.jsonl"))
+        .unwrap()
+        .write_all(&mid_line)
+        .unwrap();
+    let report = feedback::repair(dir.path(), &ctx_mid.instance).unwrap();
+    assert_eq!(report["repaired"], true);
+    assert_eq!(report["recovered_records"], 1);
+    let view = feedback::show(dir.path(), &ctx_mid.instance).unwrap();
+    assert_eq!(view["events"].as_array().unwrap().len(), 2);
+    assert_eq!(view["latest_native_event"]["event"], "Stop");
+
+    // 2. Large adversarial spliced line (128 KiB of '{' + valid Stop) completes in O(N) time.
+    let ctx_big = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root_big = instance_root(dir.path(), &ctx_big.instance);
+    feedback::ingest(
+        dir.path(),
+        &ctx_big.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    let mut big_line = vec![b'{'; 131_072];
+    big_line.extend_from_slice(ISSUE61_COMPLETE_STOP);
+    big_line.push(b'\n');
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(root_big.join("events.jsonl"))
+        .unwrap()
+        .write_all(&big_line)
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    let big_rep = feedback::repair(dir.path(), &ctx_big.instance).unwrap();
+    assert_eq!(big_rep["repaired"], true);
+    assert_eq!(big_rep["recovered_records"], 1);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+
+    // 3. Repeated blocked repair reuses one content-hashed quarantine snapshot (zero disk bloat).
+    let ctx_dup = feedback::register(dir.path(), registration(dir.path())).unwrap();
+    let root_dup = instance_root(dir.path(), &ctx_dup.instance);
+    feedback::ingest(
+        dir.path(),
+        &ctx_dup.instance,
+        &AgentKind::Claude,
+        &serde_json::to_vec(&start).unwrap(),
+    )
+    .unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(root_dup.join("events.jsonl"))
+        .unwrap()
+        .write_all(b"{\"received_ms\":1,\"source\":\"session-rejec\n")
+        .unwrap();
+    for _ in 0..5 {
+        let err = feedback::repair(dir.path(), &ctx_dup.instance)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refusing to commit repair"), "{err}");
+    }
+    let qdirs: Vec<_> = std::fs::read_dir(root_dup.join("quarantine"))
+        .unwrap()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(qdirs.len(), 1);
+    let qname = qdirs[0].file_name().to_string_lossy().into_owned();
+    assert!(qname.starts_with("blocked-"), "{qname}");
 }
 
 #[test]

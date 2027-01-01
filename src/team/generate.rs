@@ -103,6 +103,7 @@ fn generate(input: Template) -> Result<String> {
         .map(role)
         .collect::<Result<Vec<_>>>()?;
     let team = Team {
+        schema_version: Some(crate::config::CURRENT_SCHEMA_VERSION),
         team: input.team,
         task: input.task,
         runtime: input.runtime,

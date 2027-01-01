@@ -119,7 +119,7 @@ fn parse_cli_args(args: &[String]) -> Result<(&str, &str)> {
 }
 
 fn prepare_from_file(spec_path: &Path) -> Result<BatchManifest> {
-    let file = crate::message::verify_handoff::open_regular_nofollow(spec_path)?;
+    let file = crate::fs_util::open_regular_nofollow(spec_path)?;
     let bytes = crate::fs_util::read_bounded(file, 1_048_576, "batch spec")?;
     let spec: BatchPrepareSpec = serde_json::from_slice(&bytes)?;
     prepare_batch(&spec)

@@ -1,12 +1,12 @@
-//! CrewMoor Rattle Authority (`CMRA` v2) pure Linux x86-64 ELF binary.
+//! CrewMoor Rattle Authority (`CMRA` v3) pure Linux x86-64 ELF binary.
 //!
 //! Short-lived, one-shot framed binary RPC over `stdin -> stdout` (zero daemon):
 //!   Request:
-//!     Header (8B): b"CMRA" + 2u16 LE + 0u16 LE
-//!     Frame:       frame_len (u32 LE, 2..=65536) + op_count (u16 LE) + ops...
+//!     Header (8B): b"CMRA" + 3u16 LE + 0u16 LE
+//!     Frame:       frame_len (u32 LE, 2..=1052672) + op_count (u16 LE) + ops...
 //!   Response:
-//!     Header (8B): b"CMRK" + 2u16 LE + 0x0007u16 LE
-//!                  (bit0=lifecycle, bit1=message_protocol, bit2=policy_kernel)
+//!     Header (8B): b"CMRK" + 3u16 LE + 0x000Fu16 LE
+//!                  (bit0=lifecycle, bit1=message_protocol, bit2=policy_kernel, bit3=journal_repair)
 //!     Frame:       resp_len (u32 LE) + op_count (u16 LE) + resps...
 //!
 //! Exits cleanly with code 0 immediately after flushing the single batch response.
@@ -18,6 +18,10 @@
 
 #![dialect(Rust)]
 
+use journal_repair::{
+    RepairDecisionFacts, Span, compute_unrecovered_gaps, decide_blocked_quarantine_action,
+    decide_repair_verdict, has_rejection_fragment, scan_object_spans,
+};
 use lifecycle::{
     BindingFacts, CompactAdmissionFacts, ConfigFacts, TeamFacts, can_stop_unstarted,
     classify_compact_failure, decide_binding_status, decide_compact_admission,
@@ -44,10 +48,12 @@ use policy_kernel::{
 };
 use std::io::{self, Read, Write};
 
-const MAX_FRAME_LEN: u32 = 65536;
+const MAX_FRAME_LEN: u32 = 1_052_672;
 const MAX_NAME_LEN: usize = 256;
 const MAX_POLICY_ARG_LEN: usize = 16384;
 const MAX_PATH_SEGS: usize = 1024;
+const MAX_JOURNAL_LINE_LEN: usize = 1_048_576;
+const MAX_JOURNAL_SPANS: usize = 65536;
 
 fn read_exact_or_exit(stdin: &mut io::Stdin, buf: &mut [u8]) {
     let mut filled = 0usize;
@@ -584,13 +590,94 @@ fn handle_policy_kernel(op: u8, req: &[u8], pos: &mut usize, resp: &mut Vec<u8>)
     }
 }
 
+fn take_slice_u32<'a>(req: &'a [u8], pos: &mut usize, max_len: usize) -> &'a [u8] {
+    let len = take_u32_le(req, pos) as usize;
+    if len > max_len || *pos + len > req.len() {
+        std::process::exit(2);
+    }
+    let start = *pos;
+    *pos += len;
+    &req[start..start + len]
+}
+
+fn push_u32_le(resp: &mut Vec<u8>, v: u32) {
+    let b = v.to_le_bytes();
+    resp.push(b[0]);
+    resp.push(b[1]);
+    resp.push(b[2]);
+    resp.push(b[3]);
+}
+
+fn push_spans(resp: &mut Vec<u8>, spans: &[Span]) {
+    push_u32_le(resp, spans.len() as u32);
+    let mut i = 0usize;
+    while i < spans.len() {
+        push_u32_le(resp, spans[i].start as u32);
+        push_u32_le(resp, spans[i].end as u32);
+        i += 1;
+    }
+}
+
+fn handle_journal_repair(op: u8, req: &[u8], pos: &mut usize, resp: &mut Vec<u8>) {
+    match op {
+        0x50 => {
+            let slice = take_slice_u32(req, pos, MAX_JOURNAL_LINE_LEN);
+            let spans = scan_object_spans(slice);
+            push_spans(resp, &spans);
+        }
+        0x51 => {
+            let total_len = take_u32_le(req, pos) as usize;
+            let count = take_u32_le(req, pos) as usize;
+            if total_len > MAX_JOURNAL_LINE_LEN || count > MAX_JOURNAL_SPANS {
+                std::process::exit(2);
+            }
+            let mut recovered: Vec<Span> = Vec::with_capacity(count);
+            let mut prev_end = 0usize;
+            let mut i = 0usize;
+            while i < count {
+                let start = take_u32_le(req, pos) as usize;
+                let end = take_u32_le(req, pos) as usize;
+                if start >= end || end > total_len || start < prev_end {
+                    std::process::exit(2);
+                }
+                prev_end = end;
+                recovered.push(Span { start, end });
+                i += 1;
+            }
+            let gaps = match compute_unrecovered_gaps(total_len, &recovered) {
+                Some(g) => g,
+                None => std::process::exit(2),
+            };
+            push_spans(resp, &gaps);
+        }
+        0x52 => {
+            let slice = take_slice_u32(req, pos, MAX_JOURNAL_LINE_LEN);
+            resp.push(bool_to_u8(has_rejection_fragment(slice)));
+        }
+        0x53 => {
+            let facts = RepairDecisionFacts {
+                has_corrupt_fragments: take_bool(req, pos),
+                has_rejection_flag: take_bool(req, pos),
+                has_recovered_hook_rejection: take_bool(req, pos),
+                any_unrecovered_has_rejection_fragment: take_bool(req, pos),
+            };
+            resp.push(decide_repair_verdict(facts) as u8);
+        }
+        0x54 => {
+            let existing = take_bool(req, pos);
+            resp.push(decide_blocked_quarantine_action(existing) as u8);
+        }
+        _ => std::process::exit(2),
+    }
+}
+
 fn main() {
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
 
     let mut hs = [0u8; 8];
     read_exact_or_exit(&mut stdin, &mut hs);
-    let expected_hs: [u8; 8] = [b'C', b'M', b'R', b'A', 2, 0, 0, 0];
+    let expected_hs: [u8; 8] = [b'C', b'M', b'R', b'A', 3, 0, 0, 0];
     if !eq_bytes_8(&hs, &expected_hs) {
         std::process::exit(2);
     }
@@ -621,6 +708,8 @@ fn main() {
             handle_message_protocol(op, &req_buf, &mut pos, &mut resp_payload);
         } else if op >= 0x40 && op <= 0x49 {
             handle_policy_kernel(op, &req_buf, &mut pos, &mut resp_payload);
+        } else if op >= 0x50 && op <= 0x54 {
+            handle_journal_repair(op, &req_buf, &mut pos, &mut resp_payload);
         } else {
             std::process::exit(2);
         }
@@ -631,7 +720,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let ack: [u8; 8] = [b'C', b'M', b'R', b'K', 2, 0, 0x07, 0x00];
+    let ack: [u8; 8] = [b'C', b'M', b'R', b'K', 3, 0, 0x0F, 0x00];
     let resp_len = (resp_payload.len() as u32).to_le_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(12 + resp_payload.len());
     let mut i = 0usize;

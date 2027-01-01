@@ -197,7 +197,7 @@ fn summarize_validation(path: &str, c: &ProjectContract) -> ValidationReport {
 
 /// Reads a `.crewmoor/project.json` file (FIFO/symlink safe, bounded) and validates its schema.
 pub fn load_and_validate(path: &Path) -> Result<ProjectContract> {
-    let file = crate::message::verify_handoff::open_regular_nofollow(path)?;
+    let file = crate::fs_util::open_regular_nofollow(path)?;
     let bytes = crate::fs_util::read_bounded(file, MAX_CONTRACT_BYTES, "project contract")?;
     let contract: ProjectContract = serde_json::from_slice(&bytes)?;
     contract.validate()?;

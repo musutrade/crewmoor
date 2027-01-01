@@ -324,7 +324,7 @@ fn ends_with_newline(file: &mut fs::File, len: u64) -> Result<bool> {
 
 fn apply_unterminated_tail(root: &Path, path: &Path, file: &mut fs::File) -> Result<u64> {
     let (all, complete) = read_journal_with_tail(file)?;
-    let plan = super::repair::plan_unterminated_tail(&all[complete..]);
+    let plan = super::repair::plan_unterminated_tail(&all[complete..])?;
     ensure_tail_safe(root, path, &plan)?;
     quarantine_tail_if_needed(root, plan.unrecovered.as_deref())?;
     rewrite_tail_boundary(root, path, file, &all[..complete], &plan.recovered_bytes)
@@ -384,8 +384,8 @@ fn replace_tail_with_recovered(
 
 fn read_journal_with_tail(file: &mut fs::File) -> Result<(Vec<u8>, usize)> {
     file.seek(SeekFrom::Start(0))?;
-    let mut all = Vec::new();
-    file.read_to_end(&mut all)?;
+    let all =
+        crate::fs_util::read_bounded(file, super::repair::MAX_JOURNAL_BYTES, "feedback journal")?;
     let complete = last_newline_end(&all);
     Ok((all, complete))
 }

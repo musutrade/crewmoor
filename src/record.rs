@@ -40,6 +40,8 @@ impl Phase {
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     pub crewmoor_version: String,
     pub config: Config,
     pub owner: String,
@@ -99,6 +101,7 @@ impl Record {
         let session = session(&config, &owner);
         let binding_scope = scope(&config, server_owned).into();
         let result = Self {
+            schema_version: Some(crate::config::CURRENT_SCHEMA_VERSION),
             crewmoor_version: env!("CARGO_PKG_VERSION").into(),
             session,
             config,
@@ -149,6 +152,7 @@ impl Record {
     }
     pub fn load(root: &Path) -> Result<Self> {
         let record: Self = serde_json::from_slice(&fs::read(root.join("record.json"))?)?;
+        crate::config::validate_schema_version(record.schema_version, "record")?;
         if record.root != root.canonicalize()? {
             return Err("state root mismatch".into());
         }
@@ -299,17 +303,12 @@ impl Lock {
     }
     /// Bounded retry over `try_lock` for brief concurrent writers without permanent stale locks.
     pub fn acquire(root: &Path, wait: std::time::Duration) -> Result<Self> {
-        let file = open_lock(root)?;
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self { file }),
-                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let file = crate::fs_util::acquire_advisory_lock(
+            &root.join("operation.lock"),
+            wait,
+            "operation lock",
+        )?;
+        Ok(Self { file })
     }
 }
 impl Drop for Lock {

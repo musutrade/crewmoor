@@ -12,7 +12,12 @@ pub fn update_constraint(dir: &Path, role: &str, content: &str) -> Result<()> {
     let index = role_index(&team, role)?;
     crate::message::validate_constraint(Some(content))?;
     document["roles"][index]["message_constraint"] = json!(content);
-    crate::issue::replace(dir, "team.json", &serde_json::to_vec_pretty(&document)?)
+    crate::fs_util::replace_atomic(
+        dir,
+        "team.json",
+        &serde_json::to_vec_pretty(&document)?,
+        true,
+    )
 }
 fn role_index(team: &Team, role: &str) -> Result<usize> {
     let index = team
