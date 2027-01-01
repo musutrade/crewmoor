@@ -10,6 +10,9 @@
 use crewmoor::authority::client::RattleAuthorityClient;
 use crewmoor::authority::codec::{self, Decoder};
 use crewmoor::authority::runtime::{self, AuthorityDispatcher, AuthorityMode};
+use crewmoor::decisions::journal_repair::{
+    self, BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
+};
 use crewmoor::decisions::lifecycle::{
     self, AgentKind, BindingFacts, CompactAdmissionFacts, CompactErrorKind, ConfigFacts,
     FilePresence, OperateCommand, Phase, RuntimeKind, TeamFacts,
@@ -1186,4 +1189,148 @@ fn check_session_theorems(disp: &AuthorityDispatcher) {
             assert_ne!(adm, SessionAdmission::EvaluatePolicy);
         }
     }
+}
+
+#[test]
+fn journal_repair_all_ops_differential_parity() {
+    let disp = active_shadow_dispatcher();
+    check_journal_span_and_gap_ops(&disp);
+    check_journal_rejection_and_verdict_ops(&disp);
+}
+
+fn check_journal_span_and_gap_ops(disp: &AuthorityDispatcher) {
+    let samples: &[&[u8]] = &[
+        b"",
+        b"{\"a\":1}",
+        b"corrupt{\"a\":1,\"b\":{\"c\":2}}tail",
+        b"{\"received_ms\":1,\"native\":{\"turn_id\":\"{\"received_ms\":2,\"event\":\"Stop\"}tail",
+        b"{\"a\":\"hello \\\"world\\\"\"}{\"b\":2}",
+        b"{{{{{{{{\"received_ms\":1,\"event\":\"Stop\"}trailing",
+    ];
+    for &sample in samples {
+        let mut buf = Vec::new();
+        codec::enc_scan_object_spans(&mut buf, sample).unwrap();
+        let spans = disp
+            .dispatch(
+                "scan_object_spans",
+                &buf,
+                || journal_repair::scan_object_spans(sample),
+                codec::dec_spans,
+            )
+            .unwrap();
+        let mut prev_end = 0usize;
+        for &s in &spans {
+            assert!(s.start < s.end && s.end <= sample.len());
+            assert!(prev_end <= s.start);
+            prev_end = s.end;
+        }
+        let mut gbuf = Vec::new();
+        codec::enc_compute_unrecovered_gaps(&mut gbuf, sample.len(), &spans).unwrap();
+        let gaps = disp
+            .dispatch(
+                "compute_unrecovered_gaps",
+                &gbuf,
+                || journal_repair::compute_unrecovered_gaps(sample.len(), &spans).unwrap(),
+                codec::dec_spans,
+            )
+            .unwrap();
+        let covered: usize = spans.iter().chain(&gaps).map(|s| s.end - s.start).sum();
+        assert_eq!(covered, sample.len());
+    }
+}
+
+fn check_journal_rejection_and_verdict_ops(disp: &AuthorityDispatcher) {
+    let samples: &[(&[u8], bool)] = &[
+        (
+            b"{\"received_ms\":1,\"source\":\"session-rejected\",\"event\":\"SessionStart\"}",
+            true,
+        ),
+        (b"{\"received_ms\":1,\"source\":\"session-rejec", true),
+        (
+            b"{\"received_ms\":{\"received_ms\":1,\"source\":\"session-rejected\"},\"source\":\"agent-report\"}",
+            true,
+        ),
+        (
+            b"{\"received_ms\":1,\"source\":\"\\u0073ession-rejected\"}",
+            true,
+        ),
+        (
+            b"{\"received_ms\":1,\"source\":\"native-hook\",\"event\":\"SessionStart\",\"native\":{\"source\":\"s",
+            false,
+        ),
+        (
+            b"{\"received_ms\":1,\"source\":\"agent-report\",\"summary\":\"{\\\"source\\\":\\\"session-rejected\\\"}\"}",
+            false,
+        ),
+        (b"garbage without braces", false),
+    ];
+    for &(sample, expected) in samples {
+        let mut buf = Vec::new();
+        codec::enc_has_rejection_fragment(&mut buf, sample).unwrap();
+        let got = disp
+            .dispatch(
+                "has_rejection_fragment",
+                &buf,
+                || journal_repair::has_rejection_fragment(sample),
+                codec::dec_bool,
+            )
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+    check_journal_verdict_and_quarantine_theorems(disp);
+}
+
+fn check_journal_verdict_and_quarantine_theorems(disp: &AuthorityDispatcher) {
+    for hc in [false, true] {
+        for hf in [false, true] {
+            for hrec in [false, true] {
+                for hrej in [false, true] {
+                    let facts = RepairDecisionFacts {
+                        has_corrupt_fragments: hc,
+                        has_rejection_flag: hf,
+                        has_recovered_hook_rejection: hrec,
+                        any_unrecovered_has_rejection_fragment: hrej,
+                    };
+                    let mut buf = Vec::new();
+                    codec::enc_decide_repair_verdict(&mut buf, facts);
+                    let verdict = disp
+                        .dispatch(
+                            "decide_repair_verdict",
+                            &buf,
+                            || journal_repair::decide_repair_verdict(facts),
+                            codec::dec_repair_verdict,
+                        )
+                        .unwrap();
+                    if !hc {
+                        assert_eq!(verdict, RepairVerdict::CleanNoOp);
+                    } else if hrej && !hf && !hrec {
+                        assert_eq!(verdict, RepairVerdict::BlockedRejectionFragment);
+                    }
+                }
+            }
+        }
+    }
+    for existing in [false, true] {
+        let mut buf = Vec::new();
+        codec::enc_decide_blocked_quarantine_action(&mut buf, existing);
+        let action = disp
+            .dispatch(
+                "decide_blocked_quarantine_action",
+                &buf,
+                || journal_repair::decide_blocked_quarantine_action(existing),
+                codec::dec_blocked_quarantine_action,
+            )
+            .unwrap();
+        assert_eq!(
+            action,
+            if existing {
+                BlockedQuarantineAction::ReuseExisting
+            } else {
+                BlockedQuarantineAction::WriteOnce
+            }
+        );
+    }
+    assert!(
+        journal_repair::compute_unrecovered_gaps(5, &[Span { start: 3, end: 2 }]).is_none()
+    );
 }

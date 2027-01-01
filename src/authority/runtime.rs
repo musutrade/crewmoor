@@ -8,6 +8,9 @@
 use super::client::RattleAuthorityClient;
 use super::codec::{self, Decoder, ensure_parity_eq};
 use super::{ENV_AUTHORITY_BIN, ENV_AUTHORITY_MODE, ENV_AUTHORITY_SHA256, RattleAuthorityError};
+use crate::decisions::journal_repair::{
+    self, BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
+};
 use crate::decisions::lifecycle::{
     self, AgentKind, BindingFacts, BindingVerdict, CompactAdmission, CompactAdmissionFacts,
     CompactErrorKind, CompactFailureClass, ConfigCrossFieldError, ConfigFacts, OperateAction,
@@ -861,6 +864,75 @@ pub fn classify_npm_subcommand(arg: &[u8]) -> Result<NpmSubcommand, RattleAuthor
         &req,
         || policy_kernel::classify_npm_subcommand(arg),
         codec::dec_npm_subcommand,
+    )
+}
+
+// ── //journal_repair runtime entrypoints (`0x50..=0x54`) ─────────────────────
+
+pub fn scan_object_spans(buf: &[u8]) -> Result<Vec<Span>, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(5 + buf.len());
+    codec::enc_scan_object_spans(&mut req, buf)?;
+    eval_global(
+        "scan_object_spans",
+        &req,
+        || journal_repair::scan_object_spans(buf),
+        codec::dec_spans,
+    )
+}
+
+pub fn compute_unrecovered_gaps(
+    total_len: usize,
+    recovered: &[Span],
+) -> Result<Vec<Span>, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(9 + recovered.len() * 8);
+    codec::enc_compute_unrecovered_gaps(&mut req, total_len, recovered)?;
+    let local = journal_repair::compute_unrecovered_gaps(total_len, recovered).ok_or_else(|| {
+        RattleAuthorityError::ProtocolViolation(
+            "invalid recovered span sequence for gap computation".into(),
+        )
+    })?;
+    eval_global(
+        "compute_unrecovered_gaps",
+        &req,
+        move || local,
+        codec::dec_spans,
+    )
+}
+
+pub fn has_rejection_fragment(buf: &[u8]) -> Result<bool, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(5 + buf.len());
+    codec::enc_has_rejection_fragment(&mut req, buf)?;
+    eval_global(
+        "has_rejection_fragment",
+        &req,
+        || journal_repair::has_rejection_fragment(buf),
+        codec::dec_bool,
+    )
+}
+
+pub fn decide_repair_verdict(
+    facts: RepairDecisionFacts,
+) -> Result<RepairVerdict, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(5);
+    codec::enc_decide_repair_verdict(&mut req, facts);
+    eval_global(
+        "decide_repair_verdict",
+        &req,
+        || journal_repair::decide_repair_verdict(facts),
+        codec::dec_repair_verdict,
+    )
+}
+
+pub fn decide_blocked_quarantine_action(
+    existing_same_hash_quarantine: bool,
+) -> Result<BlockedQuarantineAction, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(2);
+    codec::enc_decide_blocked_quarantine_action(&mut req, existing_same_hash_quarantine);
+    eval_global(
+        "decide_blocked_quarantine_action",
+        &req,
+        || journal_repair::decide_blocked_quarantine_action(existing_same_hash_quarantine),
+        codec::dec_blocked_quarantine_action,
     )
 }
 

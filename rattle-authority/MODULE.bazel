@@ -1,8 +1,8 @@
-"""CrewMoor verified authority kernels (CMRA v2) and pure Rattle ELF binary."""
+"""CrewMoor verified authority kernels (CMRA v3) and pure Rattle ELF binary."""
 
 module(
     name = "crewmoor_rattle_authority",
-    version = "0.2.0",
+    version = "0.3.0",
 )
 
 bazel_dep(name = "rattle")

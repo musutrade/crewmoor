@@ -104,6 +104,35 @@ pub(crate) fn read_bounded(reader: impl Read, limit: u64, label: &str) -> Result
     Ok(bytes)
 }
 
+/// Open an existing regular file without following symlinks or blocking on FIFOs,
+/// returning `Ok(None)` if missing or failing closed if non-regular or exceeding `limit`.
+pub(crate) fn read_regular_bounded_optional(
+    path: &Path,
+    limit: u64,
+    label: &str,
+) -> Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular_nofollow_optional(path, label)? else {
+        return Ok(None);
+    };
+    Ok(Some(read_bounded(file, limit, label)?))
+}
+
+fn open_regular_nofollow_optional(path: &Path, label: &str) -> Result<Option<fs::File>> {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let file = match OpenOptions::new().read(true).custom_flags(flags).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!("{label} must be a regular file").into());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(format!("{label} must be a regular file").into());
+    }
+    Ok(Some(file))
+}
+
 /// POSIX single-quoted shell word for a path (lossy UTF-8, infallible).
 pub(crate) fn quote_path(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
@@ -175,6 +204,24 @@ mod tests {
         assert!(quote_posix(Path::new("/tmp/bad\nline")).is_err());
         assert!(is_executable(Path::new("/bin/sh")));
         assert!(!is_executable(dir_missing()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        assert_eq!(
+            read_regular_bounded_optional(&missing, 16, "probe").unwrap(),
+            None
+        );
+        let reg = dir.path().join("ok.txt");
+        fs::write(&reg, b"hi").unwrap();
+        assert_eq!(
+            read_regular_bounded_optional(&reg, 16, "probe").unwrap(),
+            Some(b"hi".to_vec())
+        );
+        assert!(read_regular_bounded_optional(&reg, 1, "probe").is_err());
+        assert!(read_regular_bounded_optional(dir.path(), 16, "probe").is_err());
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+        assert!(read_regular_bounded_optional(&link, 16, "probe").is_err());
     }
 
     fn dir_missing() -> &'static Path {

@@ -1,0 +1,45 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, refl, take, true,
+    ℕ, ⊤, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≥◌
+from native.List use get_elem?
+from Rattle.journal_repair.types use
+    BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
+    BlockedRejectionFragment, CleanNoOp, CommitRepair, ReuseExisting, WriteOnce
+
+abbrev pub span-valid : ℕ → Span → Type 0
+span-valid limit s = (s.start < s.end) × (s.end ≤ limit)
+
+abbrev pub spans-valid : ℕ → List Span → Type 0
+spans-valid limit [] = ⊤
+spans-valid limit (s ∷ rest) = span-valid limit s × spans-valid limit rest
+
+abbrev pub spans-after : ℕ → List Span → Type 0
+spans-after _ [] = ⊤
+spans-after bound (s ∷ rest) = (bound ≤ s.start) × spans-after s.end rest
+
+abbrev pub spans-disjoint : List Span → Type 0
+spans-disjoint [] = ⊤
+spans-disjoint (s ∷ rest) = spans-after s.end rest
+
+abbrev pub spans-bounded-by : ℕ → List Span → Type 0
+spans-bounded-by limit [] = ⊤
+spans-bounded-by limit (s ∷ rest) = (s.end ≤ limit) × spans-bounded-by limit rest
+
+abbrev pub all-lt : ℕ → List ℕ → Type 0
+all-lt _ [] = ⊤
+all-lt limit (x ∷ rest) = (x < limit) × all-lt limit rest
+
+abbrev pub pop-last : {A : Type 0} → List A → List A
+pop-last xs = take (length xs - 1) xs
+
+abbrev pub decide-repair-verdict-spec : RepairDecisionFacts → RepairVerdict
+decide-repair-verdict-spec f =
+    cond (not f.has_corrupt_fragments) CleanNoOp
+      (cond (f.any_unrecovered_has_rejection_fragment && not f.has_rejection_flag && not f.has_recovered_hook_rejection)
+        BlockedRejectionFragment
+        CommitRepair)
+
+abbrev pub decide-blocked-quarantine-spec : Bool → BlockedQuarantineAction
+decide-blocked-quarantine-spec existing =
+    cond existing ReuseExisting WriteOnce

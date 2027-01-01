@@ -1,0 +1,167 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, not, refl,
+    take, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_take, drop_next, has_some, take_next
+from native.List use elements, get_elem?, lengths
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.journal_repair.types use
+    BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
+    BlockedRejectionFragment, CleanNoOp, CommitRepair, ReuseExisting, WriteOnce
+from Rattle.journal_repair.specs use
+    all-lt, decide-blocked-quarantine-spec, decide-repair-verdict-spec, span-valid,
+    spans-after, spans-disjoint, spans-valid
+
+-- Helper lemmas for single-pass span & stack invariants
+
+pub all-lt-mono : (a b : ℕ) (xs : List ℕ) → a ≤ b → all-lt a xs → all-lt b xs
+all-lt-mono _ _ [] _ _ = tt
+all-lt-mono a b (x ∷ xs) le (hx, hxs) = (omega (le, hx), all-lt-mono a b xs le hxs)
+
+pub all-lt-push : (limit x : ℕ) (xs : List ℕ) → x < limit → all-lt limit xs → all-lt limit (xs ++ [ x ])
+all-lt-push _ _ [] hx _ = (hx, tt)
+all-lt-push limit x (y ∷ xs) hx (hy, hxs) = (hy, all-lt-push limit x xs hx hxs)
+
+pub all-lt-take : (limit k : ℕ) (xs : List ℕ) → all-lt limit xs → all-lt limit (take k xs)
+all-lt-take _ zero _ _ = tt
+all-lt-take _ (suc _) [] _ = tt
+all-lt-take limit (suc k) (x ∷ xs) (hx, hxs) = (hx, all-lt-take limit k xs hxs)
+
+pub all-lt-at : (limit i x : ℕ) (xs : List ℕ) → all-lt limit xs → get_elem? xs i ≡ Some x → x < limit
+all-lt-at _ _ _ [] _ h = absurd (grind only (h))
+all-lt-at _ zero x (y ∷ _) (hy, _) h = grind only (hy, h)
+all-lt-at limit (suc i) x (_ ∷ xs) (_, hxs) h = all-lt-at limit i x xs hxs h
+
+pub spans-valid-mono : (a b : ℕ) (xs : List Span) → a ≤ b → spans-valid a xs → spans-valid b xs
+spans-valid-mono _ _ [] _ _ = tt
+spans-valid-mono a b (s ∷ xs) le ((h1, h2), hxs) = ((h1, omega (le, h2)), spans-valid-mono a b xs le hxs)
+
+pub spans-valid-push : (limit : ℕ) (s : Span) (xs : List Span) → span-valid limit s → spans-valid limit xs → spans-valid limit (xs ++ [ s ])
+spans-valid-push _ _ [] hs _ = (hs, tt)
+spans-valid-push limit s (y ∷ xs) hs (hy, hxs) = (hy, spans-valid-push limit s xs hs hxs)
+
+pub spans-valid-take : (limit k : ℕ) (xs : List Span) → spans-valid limit xs → spans-valid limit (take k xs)
+spans-valid-take _ zero _ _ = tt
+spans-valid-take _ (suc _) [] _ = tt
+spans-valid-take limit (suc k) (s ∷ xs) (hs, hxs) = (hs, spans-valid-take limit k xs hxs)
+
+pub spans-after-take : (bound k : ℕ) (xs : List Span) → spans-after bound xs → spans-after bound (take k xs)
+spans-after-take _ zero _ _ = tt
+spans-after-take _ (suc _) [] _ = tt
+spans-after-take bound (suc k) (s ∷ xs) (hs, hrest) = (hs, spans-after-take s.end k xs hrest)
+
+pub spans-disjoint-take : (k : ℕ) (xs : List Span) → spans-disjoint xs → spans-disjoint (take k xs)
+spans-disjoint-take zero _ _ = tt
+spans-disjoint-take (suc _) [] _ = tt
+spans-disjoint-take (suc k) (s ∷ xs) h = spans-after-take s.end k xs h
+
+pub spans-after-push : (bound : ℕ) (s : Span) (xs : List Span) → spans-valid s.start xs → spans-after bound xs → bound ≤ s.start → spans-after bound (xs ++ [ s ])
+spans-after-push _ _ [] _ _ hle = (hle, tt)
+spans-after-push bound s (y ∷ xs) ((_, hyend), hxs) (hby, hafter) _ =
+    (hby, spans-after-push y.end s xs hxs hafter hyend)
+
+pub spans-disjoint-push-bounded : (s : Span) (xs : List Span) → spans-valid s.start xs → spans-disjoint xs → spans-disjoint (xs ++ [ s ])
+spans-disjoint-push-bounded _ [] _ _ = tt
+spans-disjoint-push-bounded s (y ∷ xs) ((_, hyend), hxs) hafter =
+    spans-after-push y.end s xs hxs hafter hyend
+
+pub spans-valid-from-last-end : (bound : ℕ) (xs : List Span) (last : Span) →
+    spans-valid bound xs →
+    spans-disjoint xs →
+    get_elem? xs (length xs - 1) ≡ Some last →
+    spans-valid last.end xs
+spans-valid-from-last-end _ [] _ _ _ h = absurd (grind only (h))
+spans-valid-from-last-end _ (y ∷ []) last ((h1, _), _) _ h =
+    let eq : y ≡ last = grind only (h) in
+    ((h1, omega (ap (λ z. z.end) eq)), tt)
+spans-valid-from-last-end bound (y ∷ z ∷ xs) last ((h1, _), hrest) (hyz, hafter) h =
+    let step : length (y ∷ z ∷ xs) - 1 ≡ suc (length (z ∷ xs) - 1) = omega in
+    let h' : get_elem? (z ∷ xs) (length (z ∷ xs) - 1) ≡ Some last =
+        sym (ap (λ n. get_elem? (y ∷ z ∷ xs) n) step) ∙ h in
+    let rec : spans-valid last.end (z ∷ xs) = spans-valid-from-last-end bound (z ∷ xs) last hrest hafter h' in
+    let hz_le : z.end ≤ last.end = rec.0.1 in
+    let hy_le_z : y.end ≤ z.start = hyz in
+    let hz_lt : z.start < z.end = rec.0.0 in
+    ((h1, omega (hy_le_z, hz_lt, hz_le)), rec)
+
+pub spans-disjoint-push-after-last : (bound : ℕ) (s last : Span) (xs : List Span) →
+    spans-valid bound xs →
+    spans-disjoint xs →
+    get_elem? xs (length xs - 1) ≡ Some last →
+    last.end ≤ s.start →
+    spans-disjoint (xs ++ [ s ])
+spans-disjoint-push-after-last bound s last xs hv hd hlast hle =
+    spans-disjoint-push-bounded s xs
+        (spans-valid-mono last.end s.start xs hle (spans-valid-from-last-end bound xs last hv hd hlast))
+        hd
+
+pub spans-disjoint-push-empty : (s : Span) (xs : List Span) →
+    length xs ≡ 0 →
+    spans-disjoint (xs ++ [ s ])
+spans-disjoint-push-empty _ [] _ = tt
+spans-disjoint-push-empty _ (_ ∷ _) h = absurd (omega h)
+
+pub spans-valid-at : (limit i : ℕ) (xs : List Span) (s : Span) →
+    spans-valid limit xs →
+    get_elem? xs i ≡ Some s →
+    span-valid limit s
+spans-valid-at _ _ [] _ _ h = absurd (grind only (h))
+spans-valid-at limit zero (y ∷ _) s (hy, _) h = grind only (hy, h)
+spans-valid-at limit (suc i) (_ ∷ xs) s (_, hxs) h = spans-valid-at limit i xs s hxs h
+
+-- Core Formal Theorems for Issue #142 (journal_repair)
+
+pub thm_clean_journal_is_noop : (f : RepairDecisionFacts) →
+    f.has_corrupt_fragments ≡ false →
+    decide-repair-verdict-spec f ≡ CleanNoOp
+thm_clean_journal_is_noop f h = grind_qf only (h)
+
+pub thm_unrecovered_rejection_always_blocks : (f : RepairDecisionFacts) →
+    f.has_corrupt_fragments ≡ true →
+    f.any_unrecovered_has_rejection_fragment ≡ true →
+    f.has_rejection_flag ≡ false →
+    f.has_recovered_hook_rejection ≡ false →
+    decide-repair-verdict-spec f ≡ BlockedRejectionFragment
+thm_unrecovered_rejection_always_blocks f hc hr hf hrec = grind_qf only (hc, hr, hf, hrec)
+
+pub thm_unrecovered_rejection_never_commits : (f : RepairDecisionFacts) →
+    f.has_corrupt_fragments ≡ true →
+    f.any_unrecovered_has_rejection_fragment ≡ true →
+    f.has_rejection_flag ≡ false →
+    f.has_recovered_hook_rejection ≡ false →
+    decide-repair-verdict-spec f ≢ CommitRepair
+thm_unrecovered_rejection_never_commits f hc hr hf hrec = grind_qf only (hc, hr, hf, hrec)
+
+pub thm_repeated_blocked_reuses_quarantine : (existing : Bool) →
+    existing ≡ true →
+    decide-blocked-quarantine-spec existing ≡ ReuseExisting
+thm_repeated_blocked_reuses_quarantine existing h = grind_qf only (h)
+
+pub ruleset default_tactic = (
+    auto,
+    with_elements,
+    with_lists,
+    append-nil,
+    append_assoc,
+    all-lt-mono,
+    all-lt-push,
+    all-lt-take,
+    all-lt-at,
+    spans-valid-mono,
+    spans-valid-push,
+    spans-valid-take,
+    spans-after-take,
+    spans-disjoint-take,
+    spans-after-push,
+    spans-disjoint-push-bounded,
+    spans-valid-from-last-end,
+    spans-disjoint-push-after-last,
+    spans-disjoint-push-empty,
+    spans-valid-at
+)

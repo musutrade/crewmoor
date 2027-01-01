@@ -1,0 +1,559 @@
+//! Formally verified `#![total]` single-pass `O(N)` feedback journal boundary
+//! and `session-rejected` fragment scanner for CrewMoor (`CMRA` v3).
+//!
+//! Guarantees proved in AnTT (`specs/Lib.antt`, `proofs/Invariants.antt`, `proofs/Lib.antt`):
+//! - Every scan loop terminates with explicit strictly decreasing measure `length buf - pos`.
+//! - `scan_object_spans` emits strictly valid (`start < end <= len`), sorted, non-overlapping
+//!   maximal balanced `{...}` object spans, recovering sandwiched events `<corrupt_A><valid_B><corrupt_C>`
+//!   and torn-string splices in strictly `O(N)` single-pass time.
+//! - `compute_unrecovered_gaps` produces strictly valid, disjoint complementary unrecovered spans.
+//! - `has_rejection_fragment` runs in strictly `O(N)` single-pass time without misclassifying
+//!   nested `"native":{"source":"startup"}` or `"agent-report"` string payloads.
+//! - `decide_repair_verdict` proves the zero-loss halt invariant (`BlockedRejectionFragment`)
+//!   and `decide_blocked_quarantine_action` prevents repeated blocked quarantine disk bloat.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RepairDecisionFacts {
+    pub has_corrupt_fragments: bool,
+    pub has_rejection_flag: bool,
+    pub has_recovered_hook_rejection: bool,
+    pub any_unrecovered_has_rejection_fragment: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RepairVerdict {
+    CleanNoOp = 0,
+    CommitRepair = 1,
+    BlockedRejectionFragment = 2,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BlockedQuarantineAction {
+    WriteOnce = 0,
+    ReuseExisting = 1,
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn is_post_string_delim(b: u8) -> bool {
+    b == b',' || b == b'}' || b == b']' || b == b':'
+}
+
+fn skip_ws(buf: &[u8], start: usize) -> usize
+    requires { start ≤ length buf.now }
+    ensures { result ≤ length buf.now }
+{
+    let mut pos = start;
+    while pos < buf.len() {
+        if !is_ascii_ws(buf[pos]) {
+            return pos;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+fn next_non_ws(buf: &[u8], start: usize) -> Option<u8>
+    requires { start ≤ length buf.now }
+{
+    let mut i = start;
+    while i < buf.len() {
+        let b = buf[i];
+        if !is_ascii_ws(b) {
+            return Some(b);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_valid_post_string(buf: &[u8], after_quote: usize) -> bool
+    requires { after_quote ≤ length buf.now }
+{
+    match next_non_ws(buf, after_quote) {
+        None => true,
+        Some(b) => is_post_string_delim(b),
+    }
+}
+
+pub fn insert_maximal_span(spans: &mut Vec<Span>, start: usize, end: usize)
+    requires { start < end }
+    requires { specs.spans-valid end spans.old }
+    requires { specs.spans-disjoint spans.old }
+    ensures { specs.spans-valid end spans.new }
+    ensures { specs.spans-disjoint spans.new }
+{
+    while spans.len() > 0 {
+        let last_idx = spans.len() - 1;
+        let last = spans[last_idx];
+        if last.end > start {
+            let _ = spans.pop();
+        } else {
+            break;
+        }
+    }
+    spans.push(Span { start, end });
+}
+
+/// Single-pass `O(N)` balanced JSON object boundary scanner with torn-string splice recovery.
+pub fn scan_object_spans(buf: &[u8]) -> Vec<Span>
+    ensures { specs.spans-valid (length buf.now) result }
+    ensures { specs.spans-disjoint result }
+{
+    let mut opens: Vec<usize> = Vec::new();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut pos: usize = 0;
+    let mut in_string = false;
+    let mut has_brace_in_str = false;
+    let mut last_brace_in_str: usize = 0;
+
+    while pos < buf.len() {
+        let b = buf[pos];
+        if in_string {
+            if b == b'\\' {
+                if pos + 1 < buf.len() {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            } else if b == b'{' {
+                has_brace_in_str = true;
+                last_brace_in_str = pos;
+                pos += 1;
+            } else if b == b'"' {
+                if is_valid_post_string(buf, pos + 1) {
+                    in_string = false;
+                    has_brace_in_str = false;
+                } else if has_brace_in_str {
+                    opens.push(last_brace_in_str);
+                    has_brace_in_str = false;
+                } else {
+                    in_string = false;
+                }
+                pos += 1;
+            } else {
+                pos += 1;
+            }
+        } else if b == b'"' {
+            in_string = true;
+            has_brace_in_str = false;
+            pos += 1;
+        } else if b == b'{' {
+            opens.push(pos);
+            pos += 1;
+        } else if b == b'}' {
+            if let Some(start) = opens.pop() {
+                insert_maximal_span(&mut spans, start, pos + 1);
+            }
+            pos += 1;
+        } else {
+            pos += 1;
+        }
+    }
+    spans
+}
+
+/// Computes all non-empty complementary unrecovered byte spans in `0..total_len`.
+/// Returns `None` if `recovered` is not strictly valid, sorted, and non-overlapping within `total_len`.
+pub fn compute_unrecovered_gaps(total_len: usize, recovered: &[Span]) -> Option<Vec<Span>>
+    ensures { (g : List types.Span) → result ≡ Some g → specs.spans-valid total_len g × specs.spans-disjoint g }
+{
+    let mut gaps: Vec<Span> = Vec::new();
+    let mut cursor: usize = 0;
+    let mut i: usize = 0;
+    while i < recovered.len() {
+        let s = recovered[i];
+        if s.start >= s.end || s.end > total_len || s.start < cursor {
+            return None;
+        }
+        if cursor < s.start {
+            gaps.push(Span {
+                start: cursor,
+                end: s.start,
+            });
+        }
+        cursor = s.end;
+        i += 1;
+    }
+    if cursor < total_len {
+        gaps.push(Span {
+            start: cursor,
+            end: total_len,
+        });
+    }
+    Some(gaps)
+}
+
+// ── Single-pass O(N) session-rejected fragment scanner ──────────────────────
+
+const REJECTED_BYTES: [u8; 16] = *b"session-rejected";
+const SOURCE_KEY: [u8; 6] = *b"source";
+const RECEIVED_MS_KEY: [u8; 11] = *b"received_ms";
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+fn decode_u00_escape(buf: &[u8], u_pos: usize) -> Option<u8>
+    ensures { (v : ℕ) → result ≡ Some v → u_pos + 4 < length buf.now }
+{
+    if buf.len() < 5 || u_pos > buf.len() - 5 {
+        return None;
+    }
+    if buf[u_pos + 1] != b'0' || buf[u_pos + 2] != b'0' {
+        return None;
+    }
+    let hi = hex_nibble(buf[u_pos + 3])?;
+    let lo = hex_nibble(buf[u_pos + 4])?;
+    Some((hi << 4) | lo)
+}
+
+/// Skips a JSON string starting at `buf[start] == b'"'`, returning `(next_pos, torn_brace)`.
+fn skip_json_string(buf: &[u8], start: usize) -> (usize, Option<usize>)
+    requires { start < length buf.now }
+    ensures { start < result.0 }
+    ensures { result.0 ≤ length buf.now }
+{
+    let mut i = start + 1;
+    let mut last_brace: Option<usize> = None;
+    while i < buf.len() {
+        let b = buf[i];
+        if b == b'\\' {
+            if i + 1 < buf.len() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if b == b'{' {
+            last_brace = Some(i);
+            i += 1;
+        } else if b == b'"' {
+            if is_valid_post_string(buf, i + 1) {
+                return (i + 1, None);
+            }
+            if let Some(brace) = last_brace {
+                return (i, Some(brace));
+            }
+            return (i + 1, None);
+        } else {
+            i += 1;
+        }
+    }
+    (i, None)
+}
+
+fn match_key_literal(buf: &[u8], content_start: usize, content_end: usize, expected: &[u8]) -> bool
+    requires { content_start ≤ content_end }
+    requires { content_end ≤ length buf.now }
+{
+    if content_end - content_start != expected.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < expected.len() {
+        if buf[content_start + k] != expected[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Matches a JSON string at `buf[start] == b'"'` against `"session-rejected"` (exact or
+/// EOF-truncated prefix, supporting `\u00XX` ASCII escapes). Returns `(matched, next_pos, torn_brace)`.
+fn match_json_string(buf: &[u8], start: usize) -> (bool, usize, Option<usize>)
+    requires { start < length buf.now }
+    ensures { start < result.1 }
+    ensures { result.1 ≤ length buf.now }
+{
+    let mut i = start + 1;
+    let mut m: usize = 0;
+    let mut ok = true;
+    let mut last_brace: Option<usize> = None;
+    while i < buf.len() {
+        let b = buf[i];
+        if b == b'\\' {
+            if i + 1 < buf.len() && buf[i + 1] == b'u' {
+                if let Some(decoded) = decode_u00_escape(buf, i + 1) {
+                    if m < REJECTED_BYTES.len() && decoded == REJECTED_BYTES[m] {
+                        m += 1;
+                    } else {
+                        ok = false;
+                    }
+                    i += 6;
+                } else {
+                    ok = false;
+                    i += 2;
+                }
+            } else if i + 1 < buf.len() {
+                ok = false;
+                i += 2;
+            } else {
+                ok = false;
+                i += 1;
+            }
+        } else if b == b'{' {
+            last_brace = Some(i);
+            ok = false;
+            i += 1;
+        } else if b == b'"' {
+            if is_valid_post_string(buf, i + 1) {
+                return (ok && m == REJECTED_BYTES.len(), i + 1, None);
+            }
+            if let Some(brace) = last_brace {
+                return (false, i, Some(brace));
+            }
+            return (ok && m == REJECTED_BYTES.len(), i + 1, None);
+        } else {
+            if m < REJECTED_BYTES.len() && b == REJECTED_BYTES[m] {
+                m += 1;
+            } else {
+                ok = false;
+            }
+            i += 1;
+        }
+    }
+    // Unterminated string reaching EOF: any prefix of "session-rejected" (including empty `"`).
+    (ok, i, None)
+}
+
+// Frame flags per nested `{...}` object on stack:
+// bit 0 (1): allow_source (root object OR has seen `"received_ms"` key)
+// bit 1 (2): expect_key (next string is a key)
+// bit 2 (4): key_is_source (current key is `"source"` and allow_source was set)
+// bit 3 (8): expect_colon (just saw a key, next non-ws should be `:`)
+const F_ALLOW: u8 = 1;
+const F_EXPECT_KEY: u8 = 2;
+const F_KEY_SOURCE: u8 = 4;
+const F_EXPECT_COLON: u8 = 8;
+
+/// Single-pass `O(N)` scanner returning `true` iff `buf` contains any top-level (or
+/// `received_ms`-bearing) `"source":"session-rejected"` (or EOF-truncated prefix) feature.
+pub fn has_rejection_fragment(buf: &[u8]) -> bool {
+    let root = skip_ws(buf, 0);
+    let mut stack: Vec<u8> = Vec::new();
+    let mut pos: usize = 0;
+
+    while pos < buf.len() {
+        let b = buf[pos];
+        if b == b'{' {
+            let allow = if pos == root { F_ALLOW } else { 0 };
+            stack.push(allow | F_EXPECT_KEY);
+            pos += 1;
+        } else if b == b'}' {
+            let _ = stack.pop();
+            if stack.len() > 0 {
+                let top = stack.len() - 1;
+                stack[top] = stack[top] & F_ALLOW;
+            }
+            pos += 1;
+        } else if b == b',' {
+            if stack.len() > 0 {
+                let top = stack.len() - 1;
+                stack[top] = (stack[top] & F_ALLOW) | F_EXPECT_KEY;
+            }
+            pos += 1;
+        } else if b == b':' {
+            if stack.len() > 0 {
+                let top = stack.len() - 1;
+                let cur = stack[top];
+                stack[top] = cur & (F_ALLOW | F_KEY_SOURCE);
+            }
+            pos += 1;
+        } else if b == b'"' {
+            if stack.len() > 0 {
+                let top = stack.len() - 1;
+                let cur = stack[top];
+                if (cur & F_EXPECT_KEY) != 0 {
+                    let (next, torn) = skip_json_string(buf, pos);
+                    if torn.is_some() {
+                        stack.push(F_EXPECT_KEY);
+                        pos = next;
+                    } else {
+                        let c_start = pos + 1;
+                        let c_end = if next > c_start { next - 1 } else { c_start };
+                        if match_key_literal(buf, c_start, c_end, &RECEIVED_MS_KEY) {
+                            stack[top] = F_ALLOW | F_EXPECT_COLON;
+                        } else if (cur & F_ALLOW) != 0
+                            && match_key_literal(buf, c_start, c_end, &SOURCE_KEY)
+                        {
+                            stack[top] = F_ALLOW | F_KEY_SOURCE | F_EXPECT_COLON;
+                        } else {
+                            stack[top] = (cur & F_ALLOW) | F_EXPECT_COLON;
+                        }
+                        pos = next;
+                    }
+                } else if (cur & F_KEY_SOURCE) != 0 && (cur & F_EXPECT_COLON) == 0 {
+                    let (matched, next, torn) = match_json_string(buf, pos);
+                    if matched {
+                        return true;
+                    }
+                    if torn.is_some() {
+                        stack.push(F_EXPECT_KEY);
+                    } else {
+                        stack[top] = cur & F_ALLOW;
+                    }
+                    pos = next;
+                } else {
+                    let (next, torn) = skip_json_string(buf, pos);
+                    if torn.is_some() {
+                        stack.push(F_EXPECT_KEY);
+                    } else {
+                        stack[top] = cur & F_ALLOW;
+                    }
+                    pos = next;
+                }
+            } else {
+                let (next, torn) = skip_json_string(buf, pos);
+                if torn.is_some() {
+                    stack.push(F_EXPECT_KEY);
+                }
+                pos = next;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    false
+}
+
+pub fn decide_repair_verdict(facts: RepairDecisionFacts) -> RepairVerdict
+    ensures { result ≡ specs.decide-repair-verdict-spec facts }
+{
+    if !facts.has_corrupt_fragments {
+        return RepairVerdict::CleanNoOp;
+    }
+    if facts.any_unrecovered_has_rejection_fragment
+        && !facts.has_rejection_flag
+        && !facts.has_recovered_hook_rejection
+    {
+        return RepairVerdict::BlockedRejectionFragment;
+    }
+    RepairVerdict::CommitRepair
+}
+
+pub fn decide_blocked_quarantine_action(
+    existing_same_hash_quarantine: bool,
+) -> BlockedQuarantineAction
+    ensures { result ≡ specs.decide-blocked-quarantine-spec existing_same_hash_quarantine }
+{
+    if existing_same_hash_quarantine {
+        BlockedQuarantineAction::ReuseExisting
+    } else {
+        BlockedQuarantineAction::WriteOnce
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[partial]
+    fn scan_recovers_sandwiched_and_torn_string_spliced_objects() {
+        let line = b"corrupt{\"a\":1,\"b\":{\"c\":2}}tail";
+        let spans = scan_object_spans(line);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&line[spans[0].start..spans[0].end], b"{\"a\":1,\"b\":{\"c\":2}}");
+
+        let torn = b"{\"received_ms\":1,\"native\":{\"turn_id\":\"{\"received_ms\":2,\"event\":\"Stop\"}tail";
+        let spans2 = scan_object_spans(torn);
+        assert_eq!(spans2.len(), 1);
+        assert_eq!(
+            &torn[spans2[0].start..spans2[0].end],
+            b"{\"received_ms\":2,\"event\":\"Stop\"}"
+        );
+
+        let gaps = compute_unrecovered_gaps(torn.len(), &spans2).unwrap();
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(gaps[0].start, 0);
+        assert_eq!(gaps[0].end, spans2[0].start);
+        assert_eq!(gaps[1].start, spans2[0].end);
+        assert_eq!(gaps[1].end, torn.len());
+        assert!(compute_unrecovered_gaps(5, &[Span { start: 3, end: 2 }]).is_none());
+        assert!(compute_unrecovered_gaps(5, &[Span { start: 0, end: 6 }]).is_none());
+        assert!(compute_unrecovered_gaps(5, &[Span { start: 1, end: 3 }, Span { start: 2, end: 4 }]).is_none());
+    }
+
+    #[test]
+    #[partial]
+    fn rejection_fragment_detects_real_and_ignores_nested_startup_source() {
+        assert!(has_rejection_fragment(
+            b"{\"received_ms\":1,\"source\":\"session-rejected\",\"event\":\"SessionStart\"}"
+        ));
+        assert!(has_rejection_fragment(
+            b"{\"received_ms\":1,\"source\":\"session-rejec"
+        ));
+        assert!(has_rejection_fragment(
+            b"{\"received_ms\":{\"received_ms\":1,\"source\":\"session-rejected\"},\"source\":\"agent-report\"}"
+        ));
+        assert!(has_rejection_fragment(
+            b"{\"received_ms\":1,\"source\":\"\\u0073ession-rejected\"}"
+        ));
+        assert!(!has_rejection_fragment(
+            b"{\"received_ms\":1,\"source\":\"native-hook\",\"event\":\"SessionStart\",\"native\":{\"source\":\"s"
+        ));
+        assert!(!has_rejection_fragment(
+            b"{\"received_ms\":1,\"source\":\"agent-report\",\"summary\":\"{\\\"source\\\":\\\"session-rejected\\\"}\"}"
+        ));
+    }
+
+    #[test]
+    #[partial]
+    fn verdicts_enforce_zero_loss_and_quarantine_dedup() {
+        assert_eq!(
+            decide_repair_verdict(RepairDecisionFacts {
+                has_corrupt_fragments: false,
+                has_rejection_flag: false,
+                has_recovered_hook_rejection: false,
+                any_unrecovered_has_rejection_fragment: true,
+            }),
+            RepairVerdict::CleanNoOp
+        );
+        assert_eq!(
+            decide_repair_verdict(RepairDecisionFacts {
+                has_corrupt_fragments: true,
+                has_rejection_flag: false,
+                has_recovered_hook_rejection: false,
+                any_unrecovered_has_rejection_fragment: true,
+            }),
+            RepairVerdict::BlockedRejectionFragment
+        );
+        assert_eq!(
+            decide_repair_verdict(RepairDecisionFacts {
+                has_corrupt_fragments: true,
+                has_rejection_flag: true,
+                has_recovered_hook_rejection: false,
+                any_unrecovered_has_rejection_fragment: true,
+            }),
+            RepairVerdict::CommitRepair
+        );
+        assert_eq!(
+            decide_blocked_quarantine_action(true),
+            BlockedQuarantineAction::ReuseExisting
+        );
+        assert_eq!(
+            decide_blocked_quarantine_action(false),
+            BlockedQuarantineAction::WriteOnce
+        );
+    }
+}

@@ -28,10 +28,11 @@ pub const ENV_AUTHORITY_SHA256: &str = "CREWMOOR_RATTLE_AUTHORITY_SHA256";
 /// Optional mode when [`ENV_AUTHORITY_BIN`] is set: `"enforce"` (default) or `"shadow"`.
 pub const ENV_AUTHORITY_MODE: &str = "CREWMOOR_RATTLE_AUTHORITY_MODE";
 
-/// `CMRA` wire protocol version supported by Phase 2.
-pub const PROTOCOL_VERSION: u16 = 2;
-/// Required capability bitmask: bit 0 = `//lifecycle`, bit 1 = `//message_protocol`, bit 2 = `//policy_kernel`.
-pub const REQUIRED_CAPABILITIES: u16 = 0x0007;
+/// `CMRA` wire protocol version supported by Phase 3.
+pub const PROTOCOL_VERSION: u16 = 3;
+/// Required capability bitmask: bit 0 = `//lifecycle`, bit 1 = `//message_protocol`,
+/// bit 2 = `//policy_kernel`, bit 3 = `//journal_repair`.
+pub const REQUIRED_CAPABILITIES: u16 = 0x000F;
 
 /// Fail-closed error returned by the Rattle Authority client and runtime.
 #[derive(Debug)]
