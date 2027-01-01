@@ -94,6 +94,8 @@ fn make_sample_repo() -> SampleRepo {
     run_git(&root, &["add", "a.txt"]);
     run_git(&root, &["commit", "-m", "c3"]);
     let c3 = run_git(&root, &["rev-parse", "HEAD"]);
+    run_git(&root, &["branch", "base-branch", &c1]);
+    run_git(&root, &["branch", "mid-branch", &c2]);
 
     SampleRepo {
         _dir: dir,
@@ -261,11 +263,19 @@ fn objective_verifier_accepts_valid_claim_and_reports_unverified_when_logs_omitt
         VerificationStatus::Verified
     );
 
-    // Explicit valid range `c1..c3` verifies cleanly.
+    // Explicit valid range `c1..c3` and ref-with-slash range `refs/heads/base-branch..HEAD` verify cleanly.
     let mut explicit_range = valid_claim(&repo);
     explicit_range.gate_checks[0].command = format!("crap-diff {}..{}", repo.c1, repo.c3);
     assert_eq!(
         verify_handoff(&explicit_range).overall,
+        VerificationStatus::Verified
+    );
+
+    let mut slash_ref = valid_claim(&repo);
+    slash_ref.gate_checks[0].command = "crap-diff refs/heads/base-branch..HEAD".into();
+    slash_ref.gate_checks[0].scope = "refs/heads/base-branch..HEAD".into();
+    assert_eq!(
+        verify_handoff(&slash_ref).overall,
         VerificationStatus::Verified
     );
 
@@ -430,7 +440,40 @@ fn verify_crap_cheat_patterns(repo: &SampleRepo) {
         VerificationStatus::Mismatch
     );
 
-    // 13. Non-zero gate exit code with verdict=pass -> Mismatch.
+    // 13. Duplicate `--base` flag bypass (`--base <base_sha> --base HEAD` / `--base=HEAD`) -> Mismatch.
+    let mut dup_base = valid_claim(repo);
+    dup_base.gate_checks[0].command = format!("scripts/crap-check --base {} --base HEAD", repo.c1);
+    assert_eq!(
+        verify_handoff(&dup_base).overall,
+        VerificationStatus::Mismatch
+    );
+
+    let mut dup_base_eq = valid_claim(repo);
+    dup_base_eq.gate_checks[0].command =
+        format!("scripts/crap-check --base {} --base=HEAD", repo.c1);
+    assert_eq!(
+        verify_handoff(&dup_base_eq).overall,
+        VerificationStatus::Mismatch
+    );
+
+    // 14. Contradictory shrunk `gate.scope` (`HEAD..HEAD`) alongside valid `--base` -> Mismatch.
+    let mut bad_scope = valid_claim(repo);
+    bad_scope.gate_checks[0].scope = "HEAD..HEAD".into();
+    assert_eq!(
+        verify_handoff(&bad_scope).overall,
+        VerificationStatus::Mismatch
+    );
+
+    // 15. Shrunk ref-with-slash range (`refs/heads/mid-branch..HEAD` at c2) -> Mismatch.
+    let mut shrunk_slash = valid_claim(repo);
+    shrunk_slash.gate_checks[0].command = "crap-diff refs/heads/mid-branch..HEAD".into();
+    shrunk_slash.gate_checks[0].scope = "refs/heads/mid-branch..HEAD".into();
+    assert_eq!(
+        verify_handoff(&shrunk_slash).overall,
+        VerificationStatus::Mismatch
+    );
+
+    // 16. Non-zero gate exit code with verdict=pass -> Mismatch.
     let mut bad_exit = valid_claim(repo);
     bad_exit.gate_checks[0].exit_code = 1;
     let r_exit = verify_handoff(&bad_exit);

@@ -530,17 +530,36 @@ fn is_crap_or_diff_gate(gate: &GateCheckClaim) -> bool {
 fn verify_crap_scope(git: &GitContext, gate: &GateCheckClaim, checks: &mut Vec<FactCheck>) {
     let label = format!("gate_scope:{}", gate.name);
     let cmd_tokens: Vec<&str> = gate.command.split_whitespace().collect();
-    let base_arg = extract_base_flag(&cmd_tokens);
-    let range_arg = extract_dot_range(&cmd_tokens).or_else(|| extract_dot_range_str(&gate.scope));
-
-    if let Some(base_ref) = base_arg {
-        verify_incremental_base_ref(git, base_ref, &label, checks);
+    let base_flags = extract_base_flags(&cmd_tokens);
+    let scope_range = extract_dot_range_str(&gate.scope);
+    if !base_flags.is_empty() {
+        verify_all_base_flags(git, &base_flags, scope_range, &label, checks);
         return;
     }
+    let range_arg = extract_dot_range(&cmd_tokens).or(scope_range);
     if let Some((start_ref, end_ref)) = range_arg {
         verify_explicit_range(git, start_ref, end_ref, &label, checks);
         return;
     }
+    verify_fallback_crap_scope(gate, &label, checks);
+}
+
+fn verify_all_base_flags(
+    git: &GitContext,
+    base_flags: &[&str],
+    scope_range: Option<(&str, &str)>,
+    label: &str,
+    checks: &mut Vec<FactCheck>,
+) {
+    for &base_ref in base_flags {
+        verify_incremental_base_ref(git, base_ref, label, checks);
+    }
+    if let Some((start_ref, end_ref)) = scope_range {
+        verify_explicit_range(git, start_ref, end_ref, label, checks);
+    }
+}
+
+fn verify_fallback_crap_scope(gate: &GateCheckClaim, label: &str, checks: &mut Vec<FactCheck>) {
     if is_full_workspace_gate(&gate.command, &gate.scope) {
         push_check(
             checks,
@@ -572,16 +591,18 @@ fn is_full_workspace_gate(command: &str, scope: &str) -> bool {
     full_scope || full_cmd
 }
 
-fn extract_base_flag<'a>(tokens: &[&'a str]) -> Option<&'a str> {
+fn extract_base_flags<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
+    let mut flags = Vec::new();
     for (idx, tok) in tokens.iter().enumerate() {
         if let Some(val) = tok.strip_prefix("--base=") {
-            return Some(trim_shell_quotes(val));
-        }
-        if *tok == "--base" {
-            return tokens.get(idx + 1).map(|v| trim_shell_quotes(v));
+            flags.push(trim_shell_quotes(val));
+        } else if *tok == "--base"
+            && let Some(next) = tokens.get(idx + 1)
+        {
+            flags.push(trim_shell_quotes(next));
         }
     }
-    None
+    flags
 }
 
 fn extract_dot_range<'a>(tokens: &[&'a str]) -> Option<(&'a str, &'a str)> {
@@ -599,11 +620,18 @@ fn extract_dot_range_str(text: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_commit_range(tok: &str) -> Option<(&str, &str)> {
+    if tok.contains("://") {
+        return None;
+    }
     let (left, right) = tok.split_once("...").or_else(|| tok.split_once(".."))?;
-    if left.is_empty() || right.is_empty() || left.contains('/') || right.contains('/') {
+    if is_invalid_ref_token(left) || is_invalid_ref_token(right) {
         return None;
     }
     Some((left, right))
+}
+
+fn is_invalid_ref_token(part: &str) -> bool {
+    part.is_empty() || part.starts_with('.') || part.ends_with('/') || part.starts_with('/')
 }
 
 fn trim_shell_quotes(s: &str) -> &str {
