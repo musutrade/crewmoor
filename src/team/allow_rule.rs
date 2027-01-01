@@ -174,15 +174,15 @@ fn load_trusted_guard(
 
 /// Called by `team rotate` after archiving the previous generation: strips all `until_rotate`
 /// and expired entries from the role's shared rules file so temporary grants never leak across
-/// worker rotations.
+/// worker rotations, and carries forward unexpired non-`until_rotate` entries to the active role.
 pub(super) fn converge_on_rotate(
     dir: &Path,
     team: &Team,
     role: &str,
     archive_dir: &Path,
 ) -> Result<usize> {
-    let scoped_path = archive_dir.join(SCOPED_REGISTRY_FILE);
-    if !scoped_path.is_file() {
+    let entries = load_scoped_entries(archive_dir)?;
+    if entries.is_empty() {
         return Ok(0);
     }
     let spec = team.role(role)?;
@@ -197,16 +197,52 @@ pub(super) fn converge_on_rotate(
     let checker = status_checks::open_verified_checker(&resolved.checker, trusted.as_deref());
     let _rules_lock = acquire_rules_lock(&resolved.rules)?;
     let now = now_epoch_secs()?;
-    let _ = dir;
-    prune_scoped_entries_locked(
-        &team.team,
-        role,
-        archive_dir,
-        &resolved.rules,
-        checker.as_ref(),
+    apply_rotate_convergence(
+        &RotateTarget {
+            team: &team.team,
+            role,
+            active_role_dir: &role_dir(dir, role),
+            archive_dir,
+            rules: &resolved.rules,
+            checker: checker.as_ref(),
+        },
+        entries,
         now,
-        true,
     )
+}
+
+struct RotateTarget<'a> {
+    team: &'a str,
+    role: &'a str,
+    active_role_dir: &'a Path,
+    archive_dir: &'a Path,
+    rules: &'a Path,
+    checker: Option<&'a File>,
+}
+
+fn apply_rotate_convergence(
+    target: &RotateTarget<'_>,
+    entries: Vec<ScopedAllowEntry>,
+    now: u64,
+) -> Result<usize> {
+    let (removed, kept): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|e| should_converge_entry(e, now, true));
+    if !removed.is_empty() {
+        strip_entries_from_rules(target.rules, target.checker, &removed)?;
+        log_converged_entries(
+            target.team,
+            target.role,
+            target.archive_dir,
+            &removed,
+            now,
+            true,
+        )?;
+    }
+    if !kept.is_empty() {
+        save_kept_scoped_entries(target.active_role_dir, &kept)?;
+    }
+    Ok(removed.len())
 }
 
 fn env_trusted_checker() -> Option<PathBuf> {
@@ -235,6 +271,7 @@ fn apply_locked_allow_rule(
     let (record, rules, guard, checker) = load_trusted_guard(team, dir, role, trusted_checker)?;
     let _rules_lock = acquire_rules_lock(&rules)?;
     let now = now_epoch_secs()?;
+    reject_past_expiry(scope, now)?;
     let role_root = role_dir(dir, role);
     let _ = prune_scoped_entries_locked(
         &team.team,
@@ -449,13 +486,34 @@ fn validate_scope(scope: &AllowRuleScope) -> Result<()> {
     Ok(())
 }
 
+fn reject_past_expiry(scope: &AllowRuleScope, now_epoch_s: u64) -> Result<()> {
+    if let Some(exp) = scope.expires_epoch_s
+        && exp <= now_epoch_s
+    {
+        return Err(format!(
+            "allow-rule --expires {exp} must be in the future (now={now_epoch_s})"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn read_regular_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    label: &'static str,
+) -> Result<T> {
+    let file = crate::message::verify_handoff::open_regular_nofollow(path)?;
+    let bytes = crate::fs_util::read_bounded(file, 1_048_576, label)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 fn apply_rules_update(
     checker: &File,
     rules: &Path,
     argv: &[String],
     skip_source: bool,
 ) -> Result<()> {
-    let mut doc: Value = serde_json::from_slice(&fs::read(rules)?)?;
+    let mut doc: Value = read_regular_json(rules, "tool-rule-hook rules")?;
     patch_document(&mut doc, argv, skip_source)?;
     write_rules_via_checker(Some(checker), rules, &doc)
 }
@@ -546,6 +604,18 @@ fn record_grant_audit(
     append_audit_record(&role_root.join(AUDIT_LOG_FILE), &rec)?;
     if scope.expires_epoch_s.is_some() || scope.until_rotate {
         save_scoped_entry(role_root, argv, skip_source, scope, now_epoch_s)?;
+    } else {
+        drop_scoped_entry(role_root, argv)?;
+    }
+    Ok(())
+}
+
+fn drop_scoped_entry(role_root: &Path, argv: &[String]) -> Result<()> {
+    let mut entries = load_scoped_entries(role_root)?;
+    let before = entries.len();
+    entries.retain(|e| e.argv != argv);
+    if entries.len() != before {
+        save_kept_scoped_entries(role_root, &entries)?;
     }
     Ok(())
 }
@@ -574,10 +644,11 @@ fn save_scoped_entry(
 
 fn load_scoped_entries(dir: &Path) -> Result<Vec<ScopedAllowEntry>> {
     let path = dir.join(SCOPED_REGISTRY_FILE);
-    if !path.is_file() {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+        Ok(_) => read_regular_json(&path, "scoped allow-rules"),
     }
-    Ok(serde_json::from_slice(&fs::read(&path)?)?)
 }
 
 fn prune_scoped_entries_locked(
@@ -607,7 +678,7 @@ fn strip_entries_from_rules(
     checker: Option<&File>,
     removed: &[ScopedAllowEntry],
 ) -> Result<()> {
-    let mut doc: Value = serde_json::from_slice(&fs::read(rules)?)?;
+    let mut doc: Value = read_regular_json(rules, "tool-rule-hook rules")?;
     for entry in removed {
         remove_from_document(&mut doc, &entry.argv, entry.skip_source)?;
     }

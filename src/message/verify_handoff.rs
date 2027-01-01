@@ -100,13 +100,40 @@ pub fn verify_message_handoff(message: &Message) -> Result<HandoffVerification> 
     Ok(verify_handoff(claim))
 }
 
+/// Verifies the optional `handoff` claim attached to a [`Message`] while enforcing the sender
+/// role's configured `workspace_mode` from `binding.config.team_config` when present.
+pub fn verify_message_handoff_with_binding(
+    binding: &super::Binding,
+    message: &Message,
+) -> Result<HandoffVerification> {
+    message.validate()?;
+    let claim = message
+        .handoff
+        .as_ref()
+        .ok_or("message does not contain a typed handoff claim")?;
+    let configured_mode = resolve_sender_workspace_mode(binding, &message.from)?;
+    Ok(verify_handoff_for_role(claim, configured_mode))
+}
+
 /// Runs all deterministic read-only git, file SHA-256, and CRAP-scope checks on a [`HandoffClaim`].
 pub fn verify_handoff(claim: &HandoffClaim) -> HandoffVerification {
+    verify_handoff_for_role(claim, None)
+}
+
+/// Runs [`verify_handoff`] while enforcing an optional configured sender `workspace_mode` from
+/// `team.json` so a `read_only` role cannot bypass cleanliness checks by omitting `workspace_mode`.
+pub fn verify_handoff_for_role(
+    claim: &HandoffClaim,
+    configured_mode: Option<crate::config::WorkspaceMode>,
+) -> HandoffVerification {
     let mut checks = Vec::new();
     let git = verify_git_claims(claim, &mut checks);
-    if claim.workspace_mode == crate::config::WorkspaceMode::ReadOnly {
-        verify_read_only_workspace(&git.repo, &mut checks);
-    }
+    verify_workspace_mode(
+        &git.repo,
+        claim.workspace_mode,
+        configured_mode,
+        &mut checks,
+    );
     verify_evidence_files(&git.repo, &claim.evidence_files, &mut checks);
     verify_gate_checks(&git, claim, &mut checks);
     let overall = aggregate_overall(claim, &checks);
@@ -120,6 +147,52 @@ pub fn verify_handoff(claim: &HandoffClaim) -> HandoffVerification {
         business_completion: "unknown",
         note: VERIFY_NOTE,
         checks,
+    }
+}
+
+pub(super) fn resolve_sender_workspace_mode(
+    binding: &super::Binding,
+    sender: &str,
+) -> Result<Option<crate::config::WorkspaceMode>> {
+    let Some(team_path) = binding.config.team_config.as_deref() else {
+        return Ok(None);
+    };
+    let file = open_regular_nofollow(team_path)?;
+    let bytes = crate::fs_util::read_bounded(file, 1_048_576, "team config")?;
+    let team: crate::team::Team = serde_json::from_slice(&bytes)?;
+    Ok(Some(team.role(sender)?.workspace_mode))
+}
+
+pub(super) fn config_error_verification(claim: &HandoffClaim, detail: &str) -> HandoffVerification {
+    let mut report = verify_handoff_for_role(claim, None);
+    push_check(
+        &mut report.checks,
+        "workspace_mode_config",
+        VerificationStatus::Mismatch,
+        format!("cannot verify configured role workspace_mode from team.json: {detail}"),
+    );
+    report.overall = VerificationStatus::Mismatch;
+    report
+}
+
+fn verify_workspace_mode(
+    repo: &Path,
+    claim_mode: crate::config::WorkspaceMode,
+    configured_mode: Option<crate::config::WorkspaceMode>,
+    checks: &mut Vec<FactCheck>,
+) {
+    if configured_mode == Some(crate::config::WorkspaceMode::ReadOnly) {
+        if claim_mode != crate::config::WorkspaceMode::ReadOnly {
+            push_check(
+                checks,
+                "workspace_mode_claim",
+                VerificationStatus::Mismatch,
+                "configured read_only role claimed workspace_mode=read_write",
+            );
+        }
+        verify_read_only_workspace(repo, checks);
+    } else if claim_mode == crate::config::WorkspaceMode::ReadOnly {
+        verify_read_only_workspace(repo, checks);
     }
 }
 

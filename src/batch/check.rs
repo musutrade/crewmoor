@@ -3,7 +3,7 @@
 //! Never runs `git reset`, `git clean`, or deletes unrelated/unregistered branches or worktrees.
 
 use super::{BatchManifest, PreparedRole, prepare::git_run};
-use crate::{Result, config::WorkspaceMode, team};
+use crate::{Result, config::WorkspaceMode, record::Phase, team};
 use serde::Serialize;
 use std::{fs, path::Path};
 
@@ -48,7 +48,12 @@ pub fn check_batch(batch_dir: &Path) -> Result<BatchCheckReport> {
     let mut roles = Vec::with_capacity(manifest.roles.len());
     let mut violations = Vec::new();
     for role in &manifest.roles {
-        roles.push(check_one_role(role, &manifest.base_sha, &mut violations));
+        roles.push(check_one_role(
+            &manifest.repo,
+            role,
+            &manifest.base_sha,
+            &mut violations,
+        ));
     }
     if let Some(team_dir) = manifest.team_dir.as_deref() {
         check_linked_team(team_dir, &mut violations);
@@ -103,6 +108,7 @@ fn load_manifest(batch_dir: &Path) -> Result<BatchManifest> {
 }
 
 fn check_one_role(
+    repo: &Path,
     role: &PreparedRole,
     base_sha: &str,
     violations: &mut Vec<String>,
@@ -117,6 +123,7 @@ fn check_one_role(
     }
     let git_clean = check_worktree_clean(role, violations);
     let head_matches_base = check_read_only_head(role, base_sha, violations);
+    check_created_branch_merged(repo, role, base_sha, violations);
     RoleCheckReport {
         role: role.role.clone(),
         worktree: role.worktree.display().to_string(),
@@ -125,6 +132,30 @@ fn check_one_role(
         git_clean,
         head_matches_base,
     }
+}
+
+fn check_created_branch_merged(
+    repo: &Path,
+    role: &PreparedRole,
+    base_sha: &str,
+    violations: &mut Vec<String>,
+) {
+    if !role.created_branch {
+        return;
+    }
+    let Some(branch) = role.branch.as_deref() else {
+        return;
+    };
+    if !is_ancestor(repo, branch, base_sha) && !is_ancestor(repo, branch, "HEAD") {
+        violations.push(format!(
+            "role {} branch {} has unmerged commits",
+            role.role, branch
+        ));
+    }
+}
+
+fn is_ancestor(repo: &Path, branch: &str, target: &str) -> bool {
+    git_run(repo, &["merge-base", "--is-ancestor", branch, target]).is_ok()
 }
 
 fn missing_role_report(role: &PreparedRole) -> RoleCheckReport {
@@ -195,20 +226,44 @@ fn check_linked_team(team_dir: &Path, violations: &mut Vec<String>) {
 }
 
 fn check_linked_role(role: &team::RoleStatus, violations: &mut Vec<String>) {
-    if role.session_store.status == "bound" {
+    check_linked_launch(role, violations);
+    check_linked_session_store(role, violations);
+    check_linked_antigravity(role, violations);
+}
+
+fn check_linked_launch(role: &team::RoleStatus, violations: &mut Vec<String>) {
+    let safe = role.launch.status == "not_launched"
+        || (role.launch.status == "recorded"
+            && matches!(
+                role.launch.phase,
+                Some(Phase::Stopped | Phase::TargetRemoved | Phase::TargetStoppedHostRetained)
+            ));
+    if !safe {
         violations.push(format!(
-            "role {} still has an active bound session_store",
-            role.role
+            "role {} launch is active or unconfirmed (status={}, phase={:?})",
+            role.role, role.launch.status, role.launch.phase
         ));
     }
-    if role
-        .antigravity_pending_tickets
-        .as_ref()
-        .and_then(|t| t.has_pending)
-        == Some(true)
+}
+
+fn check_linked_session_store(role: &team::RoleStatus, violations: &mut Vec<String>) {
+    if !matches!(
+        role.session_store.status,
+        "ended" | "not_configured" | "unbound"
+    ) {
+        violations.push(format!(
+            "role {} session_store status is {} (must be ended/not_configured/unbound)",
+            role.role, role.session_store.status
+        ));
+    }
+}
+
+fn check_linked_antigravity(role: &team::RoleStatus, violations: &mut Vec<String>) {
+    if let Some(tickets) = &role.antigravity_pending_tickets
+        && tickets.has_pending != Some(false)
     {
         violations.push(format!(
-            "role {} still has orphan pending Antigravity tickets",
+            "role {} has pending or unreadable Antigravity tickets",
             role.role
         ));
     }
@@ -226,7 +281,7 @@ fn remove_registered_role(
     if role.created_branch
         && let Some(branch) = role.branch.as_deref()
     {
-        git_run(repo, &["branch", "-D", branch])?;
+        git_run(repo, &["branch", "-d", branch])?;
         removed_branches.push(branch.to_owned());
     }
     Ok(())

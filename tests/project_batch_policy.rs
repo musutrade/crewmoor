@@ -16,8 +16,9 @@ use crewmoor::{
     config::{AgentKind, Host, Runtime, WorkspaceMode},
     feedback,
     message::{
-        EvidenceFileClaim, HandoffClaim, HandoffKind, HandoffVerdict, VerificationStatus,
-        verify_handoff,
+        Binding, Config as BindingConfig, EvidenceFileClaim, HandoffClaim, HandoffKind,
+        HandoffVerdict, Member, Message, Peer, VerificationStatus, verify_handoff,
+        verify_handoff_for_role, verify_message_handoff_with_binding,
     },
     project_contract::{load_and_validate, render_placeholders},
     record::{Phase, Record},
@@ -209,16 +210,25 @@ fn batch_prepare_concurrent_isolation_rollback_and_guarded_disband() {
     let exclude_shared = repo.join(".git/info/exclude");
     let exclude_before = fs::read(&exclude_shared).unwrap();
 
-    // Fake `tool-rule-hook` supporting `validate` and `check --rules <file> --command <cmd>`.
+    // Fake `tool-rule-hook` speaking the real `validate` + `hook` PreToolUse JSON protocol.
     let hook = make_exec(
         &base.join("fake-hook.sh"),
         "#!/bin/sh\n\
          if [ \"$1\" = \"validate\" ]; then test -f \"$2\" && exit 0; exit 1; fi\n\
-         if [ \"$1\" = \"check\" ]; then\n\
-           if echo \"$5\" | grep -q 'cargo test'; then exit 1; fi\n\
+         if [ \"$1\" = \"hook\" ]; then\n\
+           if [ -z \"$TOOL_RULE_HOOK_RULES\" ] || [ ! -f \"$TOOL_RULE_HOOK_RULES\" ]; then exit 2; fi\n\
+           if [ -n \"$TOOL_RULE_HOOK_VERIFY\" ] || [ -n \"$TOOL_RULE_HOOK_CONTEXT\" ]; then exit 3; fi\n\
+           body=$(cat)\n\
+           echo \"$body\" | grep -q '\"hook_event_name\":\"PreToolUse\"' || exit 4\n\
+           echo \"$body\" | grep -q '\"tool_name\":\"Bash\"' || exit 5\n\
+           if echo \"$body\" | grep -q 'cargo test'; then\n\
+             printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Tool rule hook: denied.\\nMatched rule: deny cargo test\"}}'\n\
+             exit 0\n\
+           fi\n\
+           printf '{}\\n'\n\
            exit 0\n\
          fi\n\
-         exit 0\n",
+         exit 1\n",
     );
     let contract_path = base.join("project.json");
     fs::write(
@@ -242,7 +252,7 @@ fn batch_prepare_concurrent_isolation_rollback_and_guarded_disband() {
     let tpl_path = base.join("rules.tpl.json");
     fs::write(
         &tpl_path,
-        r#"{"worktree":"{{WORKTREE}}","role":"{{ROLE}}","entries":[{"argv":["npm"],"label":"old"}]}"#,
+        r#"{"worktree":"{{WORKTREE}}","role":"{{ROLE}}","entries":[{"argv":["npm","test"],"label":"old-subcmd"},{"argv":["npx","tool"],"label":"keep-npx"}]}"#,
     )
     .unwrap();
 
@@ -278,6 +288,22 @@ fn batch_prepare_concurrent_isolation_rollback_and_guarded_disband() {
     };
     let manifest_a = prepare_batch(&spec_a).unwrap();
     assert_eq!(manifest_a.base_sha, head_sha);
+
+    // Verify true prefix matching in `remove_argv_prefixes`: `["npm","test"]` removed, `["npx","tool"]` kept.
+    let rendered_dev: Value = serde_json::from_slice(
+        &fs::read(manifest_a.roles[0].rules_path.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let rendered_entries = rendered_dev["entries"].as_array().unwrap();
+    assert_eq!(rendered_entries.len(), 2);
+    assert_eq!(rendered_entries[0]["argv"], json!(["npx", "tool"]));
+    assert_eq!(
+        rendered_entries[1]["argv"],
+        json!(["cargo", "run", "verify"])
+    );
+
+    // Checker failure JSON MUST NOT vacuously pass an `expect: "deny"` preflight probe!
+    assert_checker_failure_probe_rolls_back(&repo, &base, &contract_path, &tpl_path);
 
     let spec_b = BatchPrepareSpec {
         batch_id: "batch-b".into(),
@@ -363,13 +389,13 @@ fn batch_prepare_concurrent_isolation_rollback_and_guarded_disband() {
     assert!(disband_batch(&spec_a.batch_dir).is_err());
     assert!(rogue.exists(), "disband must never run git clean/reset");
 
-    // Verify read_only handoff check also flags dirty worktree and passes once clean.
+    // Verify read_only handoff check also flags dirty worktree, catches self-claim downgrade, and passes once clean.
     let ev = audit_wt.join("README.md");
     let claim = HandoffClaim {
         kind: HandoffKind::AuditVerdict,
         repo: audit_wt.display().to_string(),
         base_sha: head_sha.clone(),
-        head_sha,
+        head_sha: head_sha.clone(),
         evidence_files: vec![EvidenceFileClaim {
             path: "README.md".into(),
             sha256: sha256_file(&ev),
@@ -382,6 +408,29 @@ fn batch_prepare_concurrent_isolation_rollback_and_guarded_disband() {
 
     fs::remove_file(&rogue).unwrap();
     assert_eq!(verify_handoff(&claim).overall, VerificationStatus::Verified);
+
+    // Even if a configured `read_only` role omits `workspace_mode` (defaulting to `read_write`),
+    // `verify_handoff_for_role` flags the claim mismatch AND runs the cleanliness check.
+    let mut downgraded = claim;
+    downgraded.workspace_mode = WorkspaceMode::ReadWrite;
+    let enforced = verify_handoff_for_role(&downgraded, Some(WorkspaceMode::ReadOnly));
+    assert_eq!(enforced.overall, VerificationStatus::Mismatch);
+    let has_claim_mismatch = enforced
+        .checks
+        .iter()
+        .any(|c| c.check == "workspace_mode_claim" && c.status == VerificationStatus::Mismatch);
+    assert!(has_claim_mismatch);
+
+    // Unmerged commits on a batch-created branch MUST block `disband` (never `git branch -D` unmerged work).
+    let dev_wt = &manifest_a.roles[0].worktree;
+    fs::write(dev_wt.join("feature.txt"), b"unmerged work\n").unwrap();
+    run_git(dev_wt, &["add", "feature.txt"]);
+    run_git(dev_wt, &["commit", "-m", "unmerged feature"]);
+    let chk_unmerged = check_batch(&spec_a.batch_dir).unwrap();
+    assert!(!chk_unmerged.ok);
+    assert!(disband_batch(&spec_a.batch_dir).is_err());
+    // Fast-forward main to include the branch commit so safe `git branch -d` succeeds cleanly.
+    run_git(&repo, &["merge", "--ff-only", "feat/batch-a-dev"]);
 
     // Clean disband of batch-a leaves batch-b completely intact.
     let disband_a = disband_batch(&spec_a.batch_dir).unwrap();
@@ -414,6 +463,41 @@ fn batch_prepare_concurrent_isolation_rollback_and_guarded_disband() {
     assert!(!spec_b.batch_dir.exists());
 
     assert_batch_validation_errors(&repo, &base);
+}
+
+fn assert_checker_failure_probe_rolls_back(
+    repo: &Path,
+    base: &Path,
+    contract_path: &Path,
+    tpl_path: &Path,
+) {
+    let broken_hook = make_exec(
+        &base.join("broken-hook.sh"),
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"validate\" ]; then exit 0; fi\n\
+         printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Tool rule hook: denied.\\nMatched rule: checker failure\"}}'\n",
+    );
+    let spec = BatchPrepareSpec {
+        batch_id: "batch-checker-fail".into(),
+        repo: repo.to_path_buf(),
+        base_ref: "HEAD".into(),
+        batch_dir: base.join("batch-checker-fail"),
+        project_contract: Some(contract_path.to_path_buf()),
+        tool_rule_hook: Some(broken_hook),
+        team_dir: None,
+        roles: vec![BatchRoleSpec {
+            role: "dev".into(),
+            branch: Some("feat/should-rollback-checker".into()),
+            workspace_mode: WorkspaceMode::ReadWrite,
+            rules_template: Some(tpl_path.to_path_buf()),
+            apply_restricted_overrides: false,
+            exclude_patterns: Vec::new(),
+            probe_profile: Some("restricted".into()),
+        }],
+    };
+    let err = prepare_batch(&spec).unwrap_err().to_string();
+    assert!(err.contains("checker error"), "{err}");
+    assert!(!spec.batch_dir.exists());
 }
 
 fn assert_batch_validation_errors(repo: &Path, base: &Path) {
@@ -564,7 +648,7 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
     assert!(has_ro_err);
     fs::remove_file(&dirty_file).unwrap();
 
-    // 1b. Linked batch check against this real `team_dir` passes when clean.
+    // 1b. Linked batch check against this real `team_dir` fails closed while roles are `running`.
     let linked_spec = BatchPrepareSpec {
         batch_id: "linked-ok".into(),
         repo: repo.clone(),
@@ -584,10 +668,11 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
         }],
     };
     prepare_batch(&linked_spec).unwrap();
-    assert!(check_batch(&linked_spec.batch_dir).unwrap().ok);
-    disband_batch(&linked_spec.batch_dir).unwrap();
+    let linked_running = check_batch(&linked_spec.batch_dir).unwrap();
+    assert!(!linked_running.ok);
+    assert!(disband_batch(&linked_spec.batch_dir).is_err());
 
-    // 2. Grant scoped allow-rules: invalid scope rejected; valid expiry & `--until-rotate` succeed.
+    // 2. Grant scoped allow-rules: reject invalid reason and past `--expires`; test expiry, permanent re-grant, carry-forward, and `--until-rotate`.
     let bad_scope = AllowRuleScope {
         reason: Some("   ".into()),
         for_message: None,
@@ -605,8 +690,27 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
         )
         .is_err()
     );
+    let past_scope = AllowRuleScope {
+        reason: Some("already expired".into()),
+        for_message: None,
+        expires_epoch_s: Some(1_000),
+        until_rotate: false,
+    };
+    assert!(
+        allow_rule_scoped_with_trusted_checker(
+            &team_dir,
+            "worker",
+            &["cargo".into()],
+            false,
+            &past_scope,
+            Some(&checker),
+        )
+        .is_err()
+    );
     let argv1 = ["cargo", "test", "--test", "one"].map(String::from);
     let argv2 = ["cargo", "test", "--test", "two"].map(String::from);
+    let argv_carry = ["cargo", "test", "--test", "carry"].map(String::from);
+    let argv_perm = ["cargo", "test", "--test", "perm"].map(String::from);
     let scope1 = AllowRuleScope {
         reason: Some("short expiry".into()),
         for_message: Some("msg-1".into()),
@@ -618,6 +722,12 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
         for_message: Some("msg-2".into()),
         expires_epoch_s: None,
         until_rotate: true,
+    };
+    let scope_carry = AllowRuleScope {
+        reason: Some("carry across rotate".into()),
+        for_message: None,
+        expires_epoch_s: Some(4_100_000_000),
+        until_rotate: false,
     };
     allow_rule_scoped_with_trusted_checker(
         &team_dir,
@@ -637,23 +747,56 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
         Some(&checker),
     )
     .unwrap();
+    allow_rule_scoped_with_trusted_checker(
+        &team_dir,
+        "worker",
+        &argv_carry,
+        false,
+        &scope_carry,
+        Some(&checker),
+    )
+    .unwrap();
+    // Grant `argv_perm` scoped first, then re-grant permanently -> stale scoped entry must be dropped.
+    allow_rule_scoped_with_trusted_checker(
+        &team_dir,
+        "worker",
+        &argv_perm,
+        false,
+        &scope2,
+        Some(&checker),
+    )
+    .unwrap();
+    allow_rule_scoped_with_trusted_checker(
+        &team_dir,
+        "worker",
+        &argv_perm,
+        false,
+        &AllowRuleScope::default(),
+        Some(&checker),
+    )
+    .unwrap();
 
     let audit_text =
         fs::read_to_string(team_dir.join("roles/worker/allow-rules.audit.jsonl")).unwrap();
     assert!(audit_text.contains("short expiry"));
     assert!(audit_text.contains("rotate bound"));
 
-    // 3. Prune expired rules -> argv1 removed, argv2 retained.
+    // 3. Prune expired rules -> argv1 removed, argv2/argv_carry/argv_perm retained.
     let pruned =
         prune_expired_allow_rules(&team_dir, "worker", 4_000_000_001, Some(&checker)).unwrap();
     assert_eq!(pruned, 1);
     let rules_mid: Value = serde_json::from_slice(&fs::read(&rules_path).unwrap()).unwrap();
     assert_eq!(
         rules_mid["allow"],
-        json!([["cargo", "test", "--test", "two"]])
+        json!([
+            ["cargo", "test", "--test", "two"],
+            ["cargo", "test", "--test", "carry"],
+            ["cargo", "test", "--test", "perm"]
+        ])
     );
 
-    // 4. Rotate worker -> argv2 (`until_rotate`) converges automatically and audit log archives!
+    // 4. Rotate worker -> argv2 (`until_rotate`) converges, argv_perm stays permanent, and
+    //    unexpired `argv_carry` is carried forward to active `roles/worker/allow-rules.scoped.json`!
     let mut stop_fn = |root: &Path| {
         let mut rec = Record::load(root)?;
         rec.phase = Phase::Stopped;
@@ -671,12 +814,67 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
     team::rotate(&team_dir, "worker", &mut stop_fn, &mut launch_fn).unwrap();
 
     let rules_after: Value = serde_json::from_slice(&fs::read(&rules_path).unwrap()).unwrap();
-    assert_eq!(rules_after["allow"], json!([]));
+    assert_eq!(
+        rules_after["allow"],
+        json!([
+            ["cargo", "test", "--test", "carry"],
+            ["cargo", "test", "--test", "perm"]
+        ])
+    );
     assert_eq!(rules_after["skip_source"], json!([]));
     let arch_audit =
         fs::read_to_string(team_dir.join("roles/worker/rotations/1/allow-rules.audit.jsonl"))
             .unwrap();
     assert!(arch_audit.contains("rotate_converge"));
+
+    // Prune after rotation expires the carried-forward `argv_carry`, leaving permanent `argv_perm`.
+    let pruned_post_rotate =
+        prune_expired_allow_rules(&team_dir, "worker", 4_100_000_001, Some(&checker)).unwrap();
+    assert_eq!(pruned_post_rotate, 1);
+    let rules_final: Value = serde_json::from_slice(&fs::read(&rules_path).unwrap()).unwrap();
+    assert_eq!(
+        rules_final["allow"],
+        json!([["cargo", "test", "--test", "perm"]])
+    );
+
+    // 5. Verify `verify_message_handoff_with_binding` enforces `team.json` `read_only` even when
+    //    the sender omits `workspace_mode` in `HandoffClaim` (defaulting to `read_write`).
+    let head = run_git(&repo, &["rev-parse", "HEAD"]);
+    let binding = sample_binding_for_team(&team, &team_dir, &sock);
+    let mut msg = Message {
+        id: "msg-handoff-1".into(),
+        from: "worker".into(),
+        to: "lead".into(),
+        reply_to: None,
+        content: "audit complete".into(),
+        handoff: Some(HandoffClaim {
+            kind: HandoffKind::AuditVerdict,
+            repo: repo.display().to_string(),
+            base_sha: head.clone(),
+            head_sha: head,
+            evidence_files: vec![EvidenceFileClaim {
+                path: "README.md".into(),
+                sha256: sha256_file(&repo.join("README.md")),
+            }],
+            gate_checks: Vec::new(),
+            verdict: HandoffVerdict::Pass,
+            workspace_mode: WorkspaceMode::ReadWrite,
+        }),
+    };
+    let enforced_binding = verify_message_handoff_with_binding(&binding, &msg).unwrap();
+    assert_eq!(enforced_binding.overall, VerificationStatus::Mismatch);
+    msg.handoff.as_mut().unwrap().workspace_mode = WorkspaceMode::ReadOnly;
+    let verified_binding = verify_message_handoff_with_binding(&binding, &msg).unwrap();
+    assert_eq!(verified_binding.overall, VerificationStatus::Verified);
+
+    // 6. Mark both roles Stopped -> linked batch check now passes and disbands cleanly!
+    for role_name in ["lead", "worker"] {
+        let mut rec = Record::load(&team_dir.join("roles").join(role_name).join("launch")).unwrap();
+        rec.phase = Phase::Stopped;
+        rec.save().unwrap();
+    }
+    assert!(check_batch(&linked_spec.batch_dir).unwrap().ok);
+    disband_batch(&linked_spec.batch_dir).unwrap();
 }
 
 #[test]
@@ -689,7 +887,7 @@ fn trust_check_verifies_components_and_detects_sha256_symlink_and_protocol_drift
     );
     let checker_sha = sha256_file(&checker);
 
-    // 1. Trusted checker with matching SHA-256 -> trusted.
+    // 1. Trusted checker with matching SHA-256 -> trusted (verifies CMRA/v2 protocol metadata).
     let ok = run_trust_check(&TrustCheckOptions {
         checker: Some(checker.clone()),
         expected_checker_sha256: Some(checker_sha.clone()),
@@ -698,8 +896,33 @@ fn trust_check_verifies_components_and_detects_sha256_symlink_and_protocol_drift
     });
     assert!(!ok.drift_detected);
     assert_eq!(ok.overall, "trusted");
+    assert_eq!(ok.cmra_protocol_version, 2);
+    assert_eq!(ok.cmra_required_capabilities, 0x0007);
     let compact = format_trust_compact(&ok);
     assert!(compact.contains("信任锚握手：trusted"));
+
+    // 1b. Real compiled ELF binary executes via `/proc/self/fd/<fd>` `--version` cleanly.
+    let real_elf = PathBuf::from(env!("CARGO_BIN_EXE_crewmoor"));
+    let elf_ok = run_trust_check(&TrustCheckOptions {
+        checker: Some(real_elf),
+        expected_checker_sha256: None,
+        authority: None,
+        expected_authority_sha256: None,
+    });
+    assert!(!elf_ok.drift_detected);
+    assert_eq!(elf_ok.overall, "trusted");
+
+    // 1c. Non-executable file (lacking 0o111) -> rejected as drift before exec.
+    let non_exec = base.join("non-exec-hook");
+    fs::write(&non_exec, "#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o600)).unwrap();
+    let non_exec_rep = run_trust_check(&TrustCheckOptions {
+        checker: Some(non_exec),
+        expected_checker_sha256: None,
+        authority: None,
+        expected_authority_sha256: None,
+    });
+    assert!(non_exec_rep.drift_detected);
 
     // 2. SHA-256 drift -> drift_detected = true, CLI exits non-zero.
     let drifted = run_trust_check(&TrustCheckOptions {
@@ -901,4 +1124,60 @@ fn prepare_observed_role(
     rec.workspace_id = Some("w1".into());
     rec.capture_socket().unwrap();
     rec.save().unwrap();
+}
+
+fn sample_binding_for_team(team: &Team, team_dir: &Path, sock: &Path) -> Binding {
+    let lead_ctx: feedback::Context =
+        serde_json::from_slice(&fs::read(team_dir.join("roles/lead/context.json")).unwrap())
+            .unwrap();
+    let worker_ctx: feedback::Context =
+        serde_json::from_slice(&fs::read(team_dir.join("roles/worker/context.json")).unwrap())
+            .unwrap();
+    Binding {
+        config: BindingConfig {
+            runtime: Runtime::Tui,
+            core_id: None,
+            core_version: None,
+            runtime_binary: team.runtime_binary.clone(),
+            socket: sock.to_path_buf(),
+            feedback_registry: team.feedback_registry.clone(),
+            team_config: Some(team_dir.join("team.json")),
+            worker_constraint: None,
+            dispatcher: Peer {
+                instance: lead_ctx.instance.clone(),
+                handle: "w1:p-lead".into(),
+                agent_executable: Some(team.runtime_binary.clone()),
+                launch: None,
+            },
+            worker: Peer {
+                instance: worker_ctx.instance.clone(),
+                handle: "w1:p-worker".into(),
+                agent_executable: Some(team.runtime_binary.clone()),
+                launch: None,
+            },
+        },
+        team: team.team.clone(),
+        socket_device: 0,
+        socket_inode: 0,
+        dispatcher: Member {
+            context: lead_ctx,
+            handle: "w1:p-lead".into(),
+            terminal_id: None,
+            workspace_id: Some("w1".into()),
+            core: None,
+            native_session: Some("sess-lead".into()),
+            process: None,
+            opencode: None,
+        },
+        worker: Member {
+            context: worker_ctx,
+            handle: "w1:p-worker".into(),
+            terminal_id: None,
+            workspace_id: Some("w1".into()),
+            core: None,
+            native_session: Some("sess-worker".into()),
+            process: None,
+            opencode: None,
+        },
+    }
 }

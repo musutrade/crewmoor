@@ -181,7 +181,7 @@ fn prepare_one_role(
         create_role_worktree(&spec.repo, &wt_path, base_sha, role.branch.as_deref(), rb)?;
     let exclude_file = setup_isolated_exclude(&spec.repo, &wt_path, &spec.batch_dir, role)?;
     let rules_path = render_and_validate_rules(spec, contract, role, &wt_path)?;
-    run_role_probes(spec, contract, role, rules_path.as_deref())?;
+    run_role_probes(spec, contract, role, &wt_path, rules_path.as_deref())?;
     Ok(PreparedRole {
         role: role.role.clone(),
         worktree: wt_path,
@@ -325,13 +325,23 @@ fn apply_restricted_overrides(doc: &mut Value, ov: &RestrictedRulesOverrides) ->
         .as_array_mut()
         .ok_or("rules.entries must be an array")?;
     for prefix in &ov.remove_argv_prefixes {
-        let p_val = json!(prefix);
-        entries.retain(|e| e.get("argv") != Some(&p_val));
+        entries.retain(|e| !matches_argv_prefix(e, prefix));
     }
     for extra in &ov.extra_entries {
         entries.push(json!({"argv": extra.argv, "label": extra.label}));
     }
     Ok(())
+}
+
+fn matches_argv_prefix(entry: &Value, prefix: &[String]) -> bool {
+    let Some(arr) = entry.get("argv").and_then(Value::as_array) else {
+        return false;
+    };
+    arr.len() >= prefix.len()
+        && arr
+            .iter()
+            .zip(prefix.iter())
+            .all(|(v, p)| v.as_str() == Some(p.as_str()))
 }
 
 fn validate_rules_with_hook(hook: &Path, rules_path: &Path) -> Result<()> {
@@ -349,6 +359,7 @@ fn run_role_probes(
     spec: &BatchPrepareSpec,
     contract: Option<&ProjectContract>,
     role: &BatchRoleSpec,
+    wt_path: &Path,
     rules_path: Option<&Path>,
 ) -> Result<()> {
     let (Some(hook), Some(rules), Some(profile)) = (
@@ -360,7 +371,7 @@ fn run_role_probes(
     };
     let probes = select_probes(contract, profile)?;
     for probe in probes {
-        run_one_probe(hook, rules, probe)?;
+        run_one_probe(hook, rules, wt_path, probe)?;
     }
     Ok(())
 }
@@ -379,19 +390,62 @@ fn select_probes<'a>(
     }
 }
 
-fn run_one_probe(hook: &Path, rules_path: &Path, probe: &ProbeSpec) -> Result<()> {
+fn run_one_probe(hook: &Path, rules_path: &Path, wt_path: &Path, probe: &ProbeSpec) -> Result<()> {
+    let payload = serde_json::to_vec(&json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": probe.command},
+        "cwd": wt_path,
+        "session_id": "preflight",
+    }))?;
     let mut cmd = Command::new(hook);
-    cmd.args(["check", "--rules"])
-        .arg(rules_path)
-        .arg("--command")
-        .arg(&probe.command);
-    let out = crate::transport::output_piped(&mut cmd, HOOK_TIMEOUT)?;
-    let actual_allow = out.status.success();
-    let expect_allow = probe.expect == ProbeExpect::Allow;
-    if actual_allow != expect_allow {
+    cmd.arg("hook")
+        .env("TOOL_RULE_HOOK_RULES", rules_path)
+        .env_remove("TOOL_RULE_HOOK_VERIFY")
+        .env_remove("TOOL_RULE_HOOK_CONTEXT");
+    let out = crate::transport::output_piped_with_stdin(&mut cmd, &payload, HOOK_TIMEOUT)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
-            "preflight probe {:?} expected {:?} but hook exited {}",
-            probe.command, probe.expect, out.status
+            "preflight probe {:?} hook exited {}: {}",
+            probe.command,
+            out.status,
+            stderr.trim()
+        )
+        .into());
+    }
+    let actual = classify_hook_probe_output(&out.stdout, &probe.command)?;
+    if actual != probe.expect {
+        return Err(format!(
+            "preflight probe {:?} expected {:?} but hook returned {:?}",
+            probe.command, probe.expect, actual
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn classify_hook_probe_output(stdout: &[u8], command: &str) -> Result<ProbeExpect> {
+    let val: Value = serde_json::from_slice(stdout)
+        .map_err(|err| format!("preflight probe {command:?} produced invalid JSON: {err}"))?;
+    if val == json!({}) {
+        return Ok(ProbeExpect::Allow);
+    }
+    let hook_out = &val["hookSpecificOutput"];
+    if hook_out["permissionDecision"].as_str() != Some("deny") {
+        return Err(format!("preflight probe {command:?} returned unexpected JSON: {val}").into());
+    }
+    validate_probe_deny_reason(hook_out["permissionDecisionReason"].as_str(), command)?;
+    Ok(ProbeExpect::Deny)
+}
+
+fn validate_probe_deny_reason(reason: Option<&str>, command: &str) -> Result<()> {
+    let text = reason.ok_or_else(|| {
+        format!("preflight probe {command:?} deny response missing permissionDecisionReason")
+    })?;
+    if text.contains("checker failure") || text.contains("unresolved") {
+        return Err(format!(
+            "preflight probe {command:?} failed closed with checker error: {text}"
         )
         .into());
     }

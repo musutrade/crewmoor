@@ -1,8 +1,9 @@
 //! Cross-component trust anchor & protocol version handshake (`crewmoor trust-check`, Issue #145).
 //!
-//! Verifies `crewmoor` itself, `tool-rule-hook` (O_NOFOLLOW + O_NONBLOCK + fd-inode + SHA-256 +
-//! version probe), and optional `crewmoor-rattle-authority` (O_NOFOLLOW + ELF header + SHA-256 +
-//! live `CMRA` v1 handshake) so binary/plugin drift after upgrades is surfaced explicitly.
+//! Verifies `crewmoor` itself, `tool-rule-hook` (`O_NOFOLLOW`, `O_NONBLOCK`, mode `0o111`,
+//! fd-inode, SHA-256, and `/proc/self/fd/<fd>` `--version` probe), and optional
+//! `crewmoor-rattle-authority` (`O_NOFOLLOW`, mode `0o111`, SHA-256, and live `CMRA` handshake)
+//! so binary/plugin drift after upgrades is surfaced explicitly.
 
 use crate::{
     Result,
@@ -168,14 +169,14 @@ fn check_checker(path: Option<&Path>, expected_sha: Option<&str>) -> ComponentTr
     let Some(path) = path else {
         return not_configured("tool-rule-hook");
     };
-    let (_file, sha, dev, ino) = match inspect_regular_binary(path) {
+    let (file, sha, dev, ino) = match inspect_regular_binary(path) {
         Ok(vals) => vals,
         Err(detail) => return drift_component("tool-rule-hook", Some(path), &detail),
     };
     if let Some(err) = check_expected_sha(expected_sha, &sha) {
         return drift_component("tool-rule-hook", Some(path), &err);
     }
-    match probe_binary_version(path, dev, ino) {
+    match probe_binary_version(&file) {
         Ok(ver) => ComponentTrust {
             component: "tool-rule-hook",
             status: "trusted",
@@ -223,6 +224,9 @@ fn check_authority(path: Option<&Path>, expected_sha: Option<&str>) -> Component
 fn inspect_regular_binary(path: &Path) -> std::result::Result<(File, String, u64, u64), String> {
     let mut file = open_regular_nofollow_capped(path, MAX_BINARY_BYTES)?;
     let meta = file.metadata().map_err(|e| format!("stat failed: {e}"))?;
+    if (meta.mode() & 0o111) == 0 {
+        return Err("binary is not executable (mode lacks 0o111)".into());
+    }
     let sha = hash_open_file_capped(&mut file, MAX_BINARY_BYTES)?;
     Ok((file, sha, meta.dev(), meta.ino()))
 }
@@ -238,39 +242,50 @@ fn check_expected_sha(expected: Option<&str>, actual: &str) -> Option<String> {
     None
 }
 
-fn probe_binary_version(
-    path: &Path,
-    expected_dev: u64,
-    expected_ino: u64,
-) -> std::result::Result<String, String> {
-    let mut cmd = Command::new(path);
-    cmd.arg("--version").stdin(Stdio::null()).env_clear();
-    let out = crate::transport::output_piped(&mut cmd, PROBE_TIMEOUT)
-        .map_err(|e| format!("version probe failed: {e}"))?;
-    verify_inode_unchanged(path, expected_dev, expected_ino)?;
-    if !out.status.success() {
-        return Err(format!("version probe exited with {}", out.status));
+fn probe_binary_version(file: &File) -> std::result::Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = fd_version_command(file);
+        let out = crate::transport::output_piped(&mut cmd, PROBE_TIMEOUT)
+            .map_err(|e| format!("version probe failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("version probe exited with {}", out.status));
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if text.is_empty() {
+            return Err("version probe produced empty output".into());
+        }
+        Ok(text)
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if text.is_empty() {
-        return Err("version probe produced empty output".into());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Err("fd-bound version probe requires Linux /proc/self/fd".into())
     }
-    Ok(text)
 }
 
-fn verify_inode_unchanged(
-    path: &Path,
-    expected_dev: u64,
-    expected_ino: u64,
-) -> std::result::Result<(), String> {
-    let post = open_regular_nofollow_capped(path, MAX_BINARY_BYTES)?;
-    let meta = post
-        .metadata()
-        .map_err(|e| format!("post-probe stat failed: {e}"))?;
-    if meta.dev() != expected_dev || meta.ino() != expected_ino {
-        return Err("binary inode changed during version probe (TOCTOU drift)".into());
+#[cfg(target_os = "linux")]
+fn fd_version_command(file: &File) -> Command {
+    use std::os::unix::{io::AsRawFd, process::CommandExt};
+    let raw_fd = file.as_raw_fd();
+    let mut cmd = Command::new(format!("/proc/self/fd/{raw_fd}"));
+    cmd.arg("--version").stdin(Stdio::null()).env_clear();
+    // SAFETY: pre_exec runs in the forked child before execve; fcntl(F_SETFD, 0) is
+    // async-signal-safe and clears CLOEXEC only on this verified fd so both ELF binaries
+    // and shebang scripts execute directly from the verified open inode without TOCTOU.
+    unsafe {
+        cmd.pre_exec(move || clear_cloexec(raw_fd));
     }
-    Ok(())
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn clear_cloexec(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    // SAFETY: fcntl(F_SETFD, 0) is async-signal-safe and operates on the child's verified fd.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+    (rc >= 0)
+        .then_some(())
+        .ok_or_else(std::io::Error::last_os_error)
 }
 
 fn not_configured(component: &'static str) -> ComponentTrust {
