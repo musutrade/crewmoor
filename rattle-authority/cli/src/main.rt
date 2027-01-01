@@ -1,11 +1,12 @@
-//! CrewMoor Rattle Authority (`CMRA` v1) pure Linux x86-64 ELF binary.
+//! CrewMoor Rattle Authority (`CMRA` v2) pure Linux x86-64 ELF binary.
 //!
 //! Short-lived, one-shot framed binary RPC over `stdin -> stdout` (zero daemon):
 //!   Request:
-//!     Header (8B): b"CMRA" + 1u16 LE + 0u16 LE
+//!     Header (8B): b"CMRA" + 2u16 LE + 0u16 LE
 //!     Frame:       frame_len (u32 LE, 2..=65536) + op_count (u16 LE) + ops...
 //!   Response:
-//!     Header (8B): b"CMRK" + 1u16 LE + 0x0003u16 LE (bit0=lifecycle, bit1=message_protocol)
+//!     Header (8B): b"CMRK" + 2u16 LE + 0x0007u16 LE
+//!                  (bit0=lifecycle, bit1=message_protocol, bit2=policy_kernel)
 //!     Frame:       resp_len (u32 LE) + op_count (u16 LE) + resps...
 //!
 //! Exits cleanly with code 0 immediately after flushing the single batch response.
@@ -35,10 +36,18 @@ use message_protocol::{
     is_antigravity_subagent_facts, map_send_outcome, pre_invocation_must_refuse_before_forward,
     should_remember_terminated_batch, timeline_init, timeline_step,
 };
+use policy_kernel::{
+    CommandEvalFacts, PathSeg, SessionAdmissionFacts, classify_cargo_arg, classify_env_assignment,
+    classify_managed_tool, classify_npm_subcommand, classify_wrapper_option, decode_ansi_c,
+    decode_managed_tool, decode_session_host, decide_command_verdict, decide_session_admission,
+    normalize_lexical_path, normalize_path_segments,
+};
 use std::io::{self, Read, Write};
 
 const MAX_FRAME_LEN: u32 = 65536;
 const MAX_NAME_LEN: usize = 256;
+const MAX_POLICY_ARG_LEN: usize = 16384;
+const MAX_PATH_SEGS: usize = 1024;
 
 fn read_exact_or_exit(stdin: &mut io::Stdin, buf: &mut [u8]) {
     let mut filled = 0usize;
@@ -89,6 +98,14 @@ fn take_u16_le(buf: &[u8], pos: &mut usize) -> u16 {
     let b0 = take_u8(buf, pos);
     let b1 = take_u8(buf, pos);
     u16::from_le_bytes([b0, b1])
+}
+
+fn take_u32_le(buf: &[u8], pos: &mut usize) -> u32 {
+    let b0 = take_u8(buf, pos);
+    let b1 = take_u8(buf, pos);
+    let b2 = take_u8(buf, pos);
+    let b3 = take_u8(buf, pos);
+    u32::from_le_bytes([b0, b1, b2, b3])
 }
 
 fn take_u64_le(buf: &[u8], pos: &mut usize) -> u64 {
@@ -426,13 +443,154 @@ fn eq_bytes_8(a: &[u8; 8], b: &[u8; 8]) -> bool {
         && a[7] == b[7]
 }
 
+fn push_bytes_u16(resp: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.len() > 65535 {
+        std::process::exit(2);
+    }
+    let len_bytes = (bytes.len() as u16).to_le_bytes();
+    resp.push(len_bytes[0]);
+    resp.push(len_bytes[1]);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        resp.push(bytes[i]);
+        i += 1;
+    }
+}
+
+fn take_slice<'a>(req: &'a [u8], pos: &mut usize, max_len: usize) -> &'a [u8] {
+    let len = take_u16_le(req, pos) as usize;
+    if len > max_len || *pos + len > req.len() {
+        std::process::exit(2);
+    }
+    let slice = &req[*pos..*pos + len];
+    *pos += len;
+    slice
+}
+
+fn handle_policy_kernel(op: u8, req: &[u8], pos: &mut usize, resp: &mut Vec<u8>) {
+    match op {
+        0x40 => {
+            let slice = take_slice(req, pos, MAX_POLICY_ARG_LEN);
+            match decode_ansi_c(slice) {
+                Ok(out) => {
+                    resp.push(0);
+                    push_bytes_u16(resp, &out);
+                }
+                Err(err) => {
+                    resp.push((err as u8) + 1);
+                }
+            }
+        }
+        0x41 => {
+            let count = take_u16_le(req, pos) as usize;
+            if count > MAX_PATH_SEGS {
+                std::process::exit(2);
+            }
+            let mut segs: Vec<PathSeg> = Vec::with_capacity(count);
+            let mut i = 0usize;
+            while i < count {
+                let tag = take_u8(req, pos);
+                let seg = match tag {
+                    0 => PathSeg::Empty,
+                    1 => PathSeg::Dot,
+                    2 => PathSeg::DotDot,
+                    3 => PathSeg::Name(take_u32_le(req, pos)),
+                    _ => std::process::exit(2),
+                };
+                segs.push(seg);
+                i += 1;
+            }
+            let norm = normalize_path_segments(&segs);
+            let out_len = (norm.len() as u16).to_le_bytes();
+            resp.push(out_len[0]);
+            resp.push(out_len[1]);
+            let mut j = 0usize;
+            while j < norm.len() {
+                let b = norm[j].to_le_bytes();
+                resp.push(b[0]);
+                resp.push(b[1]);
+                resp.push(b[2]);
+                resp.push(b[3]);
+                j += 1;
+            }
+        }
+        0x42 => {
+            let slice = take_slice(req, pos, MAX_POLICY_ARG_LEN);
+            match normalize_lexical_path(slice) {
+                Ok(out) => {
+                    resp.push(0);
+                    push_bytes_u16(resp, &out);
+                }
+                Err(err) => {
+                    resp.push((err as u8) + 1);
+                }
+            }
+        }
+        0x43 => {
+            let slice = take_slice(req, pos, MAX_NAME_LEN);
+            resp.push(classify_managed_tool(slice) as u8);
+        }
+        0x44 => {
+            let tool = unwrap_or_proto(decode_managed_tool(take_u8(req, pos)));
+            let slice = take_slice(req, pos, MAX_POLICY_ARG_LEN);
+            resp.push(classify_wrapper_option(tool, slice) as u8);
+        }
+        0x45 => {
+            let slice = take_slice(req, pos, MAX_POLICY_ARG_LEN);
+            resp.push(classify_cargo_arg(slice) as u8);
+        }
+        0x46 => {
+            let slice = take_slice(req, pos, MAX_POLICY_ARG_LEN);
+            resp.push(classify_env_assignment(slice) as u8);
+        }
+        0x47 => {
+            let facts = CommandEvalFacts {
+                raw_matches_allow: take_bool(req, pos),
+                raw_matches_skip_source: take_bool(req, pos),
+                normalized_matches_entry: take_bool(req, pos),
+                has_cargo_disqualifying_flag: take_bool(req, pos),
+                has_cargo_alias_env: take_bool(req, pos),
+                is_managed_tool: take_bool(req, pos),
+                has_unknown_flag: take_bool(req, pos),
+                has_dynamic_expansion: take_bool(req, pos),
+                has_multiple_stdin_redirects: take_bool(req, pos),
+                has_non_stdin_fd_decoy: take_bool(req, pos),
+                has_shell_control_bypass: take_bool(req, pos),
+                strict_unresolved: take_bool(req, pos),
+            };
+            resp.push(decide_command_verdict(facts) as u8);
+        }
+        0x48 => {
+            let facts = SessionAdmissionFacts {
+                host: unwrap_or_proto(decode_session_host(take_u8(req, pos))),
+                store_has_codex_bindings: take_bool(req, pos),
+                binding_found: take_bool(req, pos),
+                binding_ended: take_bool(req, pos),
+                directory_matches: take_bool(req, pos),
+                workspace_matches: take_bool(req, pos),
+                cross_tree_or_inherited: take_bool(req, pos),
+                has_agent_id: take_bool(req, pos),
+                has_rules: take_bool(req, pos),
+                has_policy: take_bool(req, pos),
+                has_unsupported_workspace: take_bool(req, pos),
+            };
+            resp.push(decide_session_admission(facts) as u8);
+        }
+        0x49 => {
+            let slice = take_slice(req, pos, MAX_NAME_LEN);
+            resp.push(classify_npm_subcommand(slice) as u8);
+        }
+        _ => std::process::exit(2),
+    }
+}
+
 fn main() {
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
 
     let mut hs = [0u8; 8];
     read_exact_or_exit(&mut stdin, &mut hs);
-    let expected_hs: [u8; 8] = [b'C', b'M', b'R', b'A', 1, 0, 0, 0];
+    let expected_hs: [u8; 8] = [b'C', b'M', b'R', b'A', 2, 0, 0, 0];
     if !eq_bytes_8(&hs, &expected_hs) {
         std::process::exit(2);
     }
@@ -461,6 +619,8 @@ fn main() {
             handle_lifecycle(op, &req_buf, &mut pos, &mut resp_payload);
         } else if op >= 0x30 && op <= 0x3B {
             handle_message_protocol(op, &req_buf, &mut pos, &mut resp_payload);
+        } else if op >= 0x40 && op <= 0x49 {
+            handle_policy_kernel(op, &req_buf, &mut pos, &mut resp_payload);
         } else {
             std::process::exit(2);
         }
@@ -471,7 +631,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let ack: [u8; 8] = [b'C', b'M', b'R', b'K', 1, 0, 0x03, 0x00];
+    let ack: [u8; 8] = [b'C', b'M', b'R', b'K', 2, 0, 0x07, 0x00];
     let resp_len = (resp_payload.len() as u32).to_le_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(12 + resp_payload.len());
     let mut i = 0usize;

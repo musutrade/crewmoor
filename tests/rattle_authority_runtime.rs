@@ -29,6 +29,9 @@ use crewmoor::decisions::message_protocol::{
     self as dm, CliDisplayKind, ReceiptStatus, ReconcileFacts, ReconcileVerdict, SendOutcome,
     TerminateReason, TicketBatchPlan,
 };
+use crewmoor::decisions::policy_kernel::{
+    self as dp, CommandEvalFacts, ManagedTool, PathSeg, SessionAdmissionFacts, SessionHost,
+};
 use std::error::Error as _;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -226,7 +229,7 @@ fn check_fifo_oversized_and_elf_checks(dir: &Path) {
 
 #[test]
 fn protocol_validation_errors_and_client_dispatcher_fail_closed() {
-    let good_ack = [b'C', b'M', b'R', b'K', 1, 0, 0x03, 0x00];
+    let good_ack = [b'C', b'M', b'R', b'K', 2, 0, 0x07, 0x00];
     assert!(validate_handshake_ack(&good_ack).is_ok());
 
     let mut bad_magic = good_ack;
@@ -368,6 +371,70 @@ fn wire_decoders_cover_all_valid_and_invalid_tags() {
     assert!(codec::dec_reconcile_verdict(&mut Decoder::new(&[99])).is_err());
     assert!(codec::dec_feedback_action(&mut Decoder::new(&[0])).is_ok());
     assert!(codec::dec_feedback_action(&mut Decoder::new(&[99])).is_err());
+    verify_policy_kernel_codec_tags();
+}
+
+fn verify_policy_kernel_codec_tags() {
+    let mut buf = Vec::new();
+    assert!(codec::enc_decode_ansi_c(&mut buf, &[b'a'; 16_385]).is_err());
+    assert!(codec::enc_normalize_lexical_path(&mut buf, &[b'a'; 16_385]).is_err());
+    assert!(codec::enc_classify_managed_tool(&mut buf, &[b'a'; 257]).is_err());
+    assert!(
+        codec::enc_classify_wrapper_option(&mut buf, ManagedTool::Env, &[b'a'; 16_385]).is_err()
+    );
+    assert!(codec::enc_classify_cargo_arg(&mut buf, &[b'a'; 16_385]).is_err());
+    assert!(codec::enc_classify_env_assignment(&mut buf, &[b'a'; 16_385]).is_err());
+    assert!(codec::enc_classify_npm_subcommand(&mut buf, &[b'a'; 257]).is_err());
+    assert!(codec::dec_ansi_result(&mut Decoder::new(&[0, 2, 0, b'o', b'k'])).is_ok());
+    assert!(codec::dec_ansi_result(&mut Decoder::new(&[1])).is_ok());
+    assert!(codec::dec_ansi_result(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_lexical_path_result(&mut Decoder::new(&[0, 1, 0, b'/'])).is_ok());
+    assert!(codec::dec_lexical_path_result(&mut Decoder::new(&[1])).is_ok());
+    assert!(codec::dec_lexical_path_result(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_managed_tool(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_managed_tool(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_wrapper_option(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_wrapper_option(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_cargo_arg_class(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_cargo_arg_class(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_env_assign_class(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_env_assign_class(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_command_verdict(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_command_verdict(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_session_admission(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_session_admission(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_npm_subcommand(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_npm_subcommand(&mut Decoder::new(&[99])).is_err());
+    let mut seg_buf = Vec::new();
+    codec::enc_normalize_path_segments(
+        &mut seg_buf,
+        &[
+            PathSeg::Empty,
+            PathSeg::Dot,
+            PathSeg::DotDot,
+            PathSeg::Name(7),
+        ],
+    )
+    .unwrap();
+    assert!(codec::dec_path_segments(&mut Decoder::new(&[1, 0, 0, 0, 0, 0])).is_ok());
+    assert!(codec::dec_path_segments(&mut Decoder::new(&[1, 0])).is_err());
+    for tag in 0..=4 {
+        let _ = dp::AnsiDecodeError::from_tag(tag);
+        let _ = dp::PathNormError::from_tag(tag);
+        let _ = SessionHost::from_tag(tag);
+    }
+    for bad_ansi in [
+        b"$'\\'".as_slice(),
+        b"$'\\c'",
+        b"$'\\c\xff'",
+        b"$'\\x'",
+        b"$'\\x00'",
+        b"$'\\u0000'",
+        b"$'\\uD800'",
+        b"$'\0'",
+    ] {
+        assert!(dp::decode_ansi_c(bad_ansi).is_err());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -377,7 +444,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 0. Valid CMRK frame + clean exit -> Ok.
     let ok_child = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\001\\000\\003\\000\\003\\000\\000\\000\\001\\000\\001'",
+        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\001'",
     );
     assert_eq!(
         run_child_one_shot(ok_child, &req, 1, Duration::from_secs(2)).unwrap(),
@@ -386,7 +453,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 0b. Valid CMRK frame with brief post-output delay exercises wait_child_deadline loop.
     let slow_exit = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\001\\000\\003\\000\\003\\000\\000\\000\\001\\000\\000'; sleep 0.02",
+        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'; sleep 0.02",
     );
     assert_eq!(
         run_child_one_shot(slow_exit, &req, 1, Duration::from_secs(2)).unwrap(),
@@ -405,14 +472,14 @@ fn one_shot_client_happy_path_and_fault_injection() {
     ));
 
     // 2. Bad handshake magic -> ProtocolViolation.
-    let bad_child = spawn_sh("cat >/dev/null; printf 'BAD!\\001\\000\\003\\000'");
+    let bad_child = spawn_sh("cat >/dev/null; printf 'BAD!\\002\\000\\007\\000'");
     assert!(matches!(
         run_child_one_shot(bad_child, &req, 1, Duration::from_secs(2)),
         Err(RattleAuthorityError::ProtocolViolation(_))
     ));
 
     // 3. Invalid response length (< 2) -> ProtocolViolation.
-    let bad_len = spawn_sh("cat >/dev/null; printf 'CMRK\\001\\000\\003\\000\\001\\000\\000\\000'");
+    let bad_len = spawn_sh("cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\001\\000\\000\\000'");
     assert!(matches!(
         run_child_one_shot(bad_len, &req, 1, Duration::from_secs(2)),
         Err(RattleAuthorityError::ProtocolViolation(_))
@@ -427,7 +494,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 5. Trailing bytes after valid frame -> ProtocolViolation.
     let trailing = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\001\\000\\003\\000\\003\\000\\000\\000\\001\\000\\001X'",
+        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\001X'",
     );
     assert!(matches!(
         run_child_one_shot(trailing, &req, 1, Duration::from_secs(2)),
@@ -436,7 +503,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 6. Non-zero exit after valid response -> ProtocolViolation.
     let nz_child = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\001\\000\\003\\000\\003\\000\\000\\000\\001\\000\\000'; exit 2",
+        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'; exit 2",
     );
     assert!(matches!(
         run_child_one_shot(nz_child, &req, 1, Duration::from_secs(2)),
@@ -452,7 +519,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 8. Hung subprocess after closing stdout -> wait_child_deadline Timeout.
     let hung_exit = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\001\\000\\003\\000\\003\\000\\000\\000\\001\\000\\000'; exec >/dev/null; sleep 5",
+        "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'; exec >/dev/null; sleep 5",
     );
     assert!(matches!(
         run_child_one_shot(hung_exit, &req, 1, Duration::from_millis(60)),
@@ -527,7 +594,79 @@ fn runtime_live_enforce_and_shadow_entrypoints() {
     assert!(runtime::decide_feedback_session_event(true, false, false, false, false).is_ok());
     assert!(AuthorityDispatcher::rust().mode() == AuthorityMode::Rust);
 
+    cover_policy_kernel_runtime_entrypoints();
     cover_remaining_decision_branches();
+}
+
+fn cover_policy_kernel_runtime_entrypoints() {
+    assert_eq!(
+        runtime::decode_ansi_c(b"$'test'").unwrap(),
+        Ok(b"test".to_vec())
+    );
+    assert_eq!(
+        runtime::normalize_path_segments(&[PathSeg::Name(2), PathSeg::DotDot, PathSeg::Name(3)])
+            .unwrap(),
+        vec![3]
+    );
+    assert_eq!(
+        runtime::normalize_lexical_path(b"/a/./b/../c").unwrap(),
+        Ok(b"/a/c".to_vec())
+    );
+    assert_eq!(
+        runtime::classify_managed_tool(b"cargo").unwrap(),
+        ManagedTool::Cargo
+    );
+    assert_eq!(
+        runtime::classify_wrapper_option(ManagedTool::Shell, b"--norc").unwrap(),
+        dp::WrapperOption::Flag1
+    );
+    assert_eq!(
+        runtime::classify_cargo_arg(b"-C.").unwrap(),
+        dp::CargoArgClass::DisqualifyingFlag1
+    );
+    assert_eq!(
+        runtime::classify_env_assignment(b"CARGO_ALIAS_X=test").unwrap(),
+        dp::EnvAssignClass::CargoAlias
+    );
+    assert_eq!(
+        runtime::classify_npm_subcommand(b"t").unwrap(),
+        dp::NpmSubcommand::Test
+    );
+    assert_eq!(
+        runtime::decide_command_verdict(CommandEvalFacts {
+            raw_matches_allow: true,
+            raw_matches_skip_source: false,
+            normalized_matches_entry: true,
+            has_cargo_disqualifying_flag: true,
+            has_cargo_alias_env: false,
+            is_managed_tool: true,
+            has_unknown_flag: false,
+            has_dynamic_expansion: false,
+            has_multiple_stdin_redirects: false,
+            has_non_stdin_fd_decoy: false,
+            has_shell_control_bypass: false,
+            strict_unresolved: false,
+        })
+        .unwrap(),
+        dp::CommandVerdict::DenyEntry
+    );
+    assert_eq!(
+        runtime::decide_session_admission(SessionAdmissionFacts {
+            host: SessionHost::Codex,
+            store_has_codex_bindings: true,
+            binding_found: true,
+            binding_ended: false,
+            directory_matches: true,
+            workspace_matches: true,
+            cross_tree_or_inherited: false,
+            has_agent_id: true,
+            has_rules: true,
+            has_policy: true,
+            has_unsupported_workspace: false,
+        })
+        .unwrap(),
+        dp::SessionAdmission::DenySubagent
+    );
 }
 
 fn zero_config_facts() -> ConfigFacts {

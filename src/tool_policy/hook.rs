@@ -311,10 +311,8 @@ fn event_identity(
     bridge: bool,
     require_event_instance: bool,
 ) -> Result<()> {
-    if expected.registration.agent == AgentKind::Codex
-        && input.get("agent_id").is_some_and(|id| !id.is_null())
-    {
-        return Err("native Codex child caller is not this registered root role".into());
+    if expected.registration.agent == AgentKind::Codex {
+        verify_codex_root_caller(input)?;
     }
     if bridge
         && require_event_instance
@@ -324,6 +322,29 @@ fn event_identity(
     }
     if bridge != (expected.registration.agent == AgentKind::OpenCode) {
         return Err("tool hook agent kind mismatch".into());
+    }
+    Ok(())
+}
+
+fn verify_codex_root_caller(input: &Value) -> Result<()> {
+    let has_agent_id = input.get("agent_id").is_some_and(|id| !id.is_null());
+    let admission = crate::authority::runtime::decide_session_admission(
+        crate::decisions::policy_kernel::SessionAdmissionFacts {
+            host: crate::decisions::policy_kernel::SessionHost::Codex,
+            store_has_codex_bindings: true,
+            binding_found: true,
+            binding_ended: false,
+            directory_matches: true,
+            workspace_matches: true,
+            cross_tree_or_inherited: false,
+            has_agent_id,
+            has_rules: true,
+            has_policy: true,
+            has_unsupported_workspace: false,
+        },
+    )?;
+    if admission == crate::decisions::policy_kernel::SessionAdmission::DenySubagent {
+        return Err("native Codex child caller is not this registered root role".into());
     }
     Ok(())
 }

@@ -216,6 +216,9 @@ impl Guard {
                     "-c".into(),
                     format!("hooks.PreToolUse=[{{matcher=\"^Bash$\",hooks=[{{type=\"command\",command={command},timeout=10}}]}}]"),
                 ]);
+                if !args.iter().any(|arg| arg == "--no-daemon") {
+                    args.push("--no-daemon".into());
+                }
             }
             AgentKind::Claude => {
                 claude::remove_settings(args);

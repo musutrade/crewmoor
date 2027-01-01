@@ -204,7 +204,14 @@ fn fixed_commands_process_environment_and_shared_plugin_preserve_role_isolation(
     config.tool_guard.as_mut().unwrap().checker =
         first.config.tool_guard.as_ref().unwrap().checker.clone();
     assert_eq!(first.config.native_args(), config.native_args());
-    assert!(!config.native_args().contains(&"--no-daemon".into()));
+    assert_eq!(
+        config
+            .native_args()
+            .iter()
+            .filter(|arg| *arg == "--no-daemon")
+            .count(),
+        1
+    );
     let first_env = first.config.tool_guard.as_ref().unwrap().environment();
     let second_env = config.tool_guard.as_ref().unwrap().environment();
     assert_ne!(first_env, second_env);
@@ -255,7 +262,7 @@ fn guarded_tui_codex_reuses_the_existing_alias_without_adding_startup_flags() {
     assert_eq!(&args[..2], ["agent", "start"]);
     let boundary = args.iter().position(|arg| arg == "--").unwrap();
     let inner = &args[boundary + 1..];
-    assert!(!inner.iter().any(|arg| arg == "--no-daemon"));
+    assert_eq!(inner.iter().filter(|arg| *arg == "--no-daemon").count(), 1);
     let quoted: Vec<_> = inner
         .iter()
         .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
@@ -314,14 +321,13 @@ fn codex_guard_preserves_explicit_flags_and_existing_core_startup_behavior() {
         for runtime in [Runtime::Tui, Runtime::Core] {
             config.runtime = runtime.clone();
             config.tool_guard.as_mut().unwrap().codex_args = prepared.clone();
-            let expected = usize::from(explicit || runtime == Runtime::Core);
             assert_eq!(
                 config
                     .argv()
                     .iter()
                     .filter(|arg| *arg == "--no-daemon")
                     .count(),
-                expected
+                1
             );
             config.tool_guard.as_mut().unwrap().codex_args = None;
             assert_eq!(
@@ -330,20 +336,12 @@ fn codex_guard_preserves_explicit_flags_and_existing_core_startup_behavior() {
                     .iter()
                     .filter(|arg| *arg == "--no-daemon")
                     .count(),
-                expected
+                1
             );
         }
     }
     let mut saved = fixture.config.clone();
     saved.runtime = Runtime::Core;
-    saved
-        .tool_guard
-        .as_mut()
-        .unwrap()
-        .codex_args
-        .as_mut()
-        .unwrap()
-        .push("--no-daemon".into());
     assert_eq!(
         saved
             .argv()
@@ -417,6 +415,9 @@ fn claude_conflicting_process_selection_settings_are_rejected_without_source_edi
     for input in [
         "{\"env\":false}",
         "{\"env\":{\"TOOL_RULE_HOOK_RULES\":\"/other/rules.json\"}}",
+        "{\"disableAllHooks\":true}",
+        "{\"disableAllHooks\":false}",
+        "{\"allowManagedHooksOnly\":true}",
     ] {
         config.agent_args = vec!["--settings".into(), input.into()];
         let root = fixture.directory.path().join("invalid-launch");
@@ -427,9 +428,29 @@ fn claude_conflicting_process_selection_settings_are_rejected_without_source_edi
                 &root,
                 &fixture.context
             )
-            .is_err()
+            .is_err(),
+            "{input}"
         );
         assert!(!root.exists());
+    }
+}
+
+#[test]
+fn codex_rejects_toml_unicode_escaped_hook_overrides() {
+    let fixture = Fixture::new(AgentKind::Codex);
+    let root = fixture.directory.path();
+    let policy = rule_selection::policy(root, &AgentKind::Codex);
+    for raw in [
+        "\"\\u0066eatures\".hooks=false",
+        "\"\\u0068ooks\".PreToolUse=[]",
+        "model=\"ok\"\nfeatures.hooks=false",
+    ] {
+        let mut cfg = fixture.config.clone();
+        cfg.agent_args = vec!["-c".into(), raw.into()];
+        assert!(
+            tool_policy::prepare(&cfg, &policy, &root.join("esc-prep"), &fixture.context).is_err(),
+            "{raw}"
+        );
     }
 }
 

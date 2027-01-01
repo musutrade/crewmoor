@@ -1,0 +1,131 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.policy_kernel.crate.given use
+    all_byte-given, all_digits-given, classify_command_option-given,
+    classify_env_short_cluster-given, classify_exec_option-given, classify_python_option-given,
+    classify_setsid_option-given, classify_shell_option-given, classify_timeout_option-given,
+    contains_nul_byte-given, decode_ansi_c-given, decode_hex_digits-given, decode_oct_digits-given,
+    eq_bytes-given, has_byte-given, is_valid_utf8_bytes-given, normalize_lexical_path-given,
+    normalize_path_segments-given, starts_with_bytes-given
+from Rattle.policy_kernel.specs use list-contains-zero, no-nul, norm-segs, norm-segs-acc
+from RattleGenerated.Prelude use Bool, List, [], false, length, true, ◌++◌, ◌≡◌, ⊤
+
+abbrev pub decode_hex_digits {𝓁} : decode_hex_digits-given {𝓁, _}
+decode_hex_digits = record {
+  loop-pos = λ now. (now.args.start ≤ now.pos) × (now.pos ≤ now.args.end) × (now.count ≤ now.args.max_digits) × (now.pos ≡ now.args.start + now.count);
+  loop-pos-measure = λ now. now.end - now.pos;
+}
+
+abbrev pub decode_oct_digits {𝓁} : decode_oct_digits-given {𝓁, _}
+decode_oct_digits = record {
+  loop-pos = λ now. (now.args.start ≤ now.pos) × (now.pos ≤ now.args.end) × (now.count ≤ 3);
+  loop-pos-measure = λ now. now.end - now.pos;
+}
+
+abbrev pub is_valid_utf8_bytes {𝓁} : is_valid_utf8_bytes-given {𝓁, _}
+is_valid_utf8_bytes = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub decode_ansi_c {𝓁} : decode_ansi_c-given {𝓁, _}
+decode_ansi_c = record {
+  loop-i = λ now. (now.i ≤ now.end) × no-nul now.out;
+  loop-i-measure = λ now. now.end - now.i;
+}
+
+abbrev pub normalize_path_segments {𝓁} : normalize_path_segments-given {𝓁, _}
+normalize_path_segments = record {
+  loop-seg = λ now. norm-segs-acc now.stack now.seg-iterator ≡ norm-segs now.segs.now;
+}
+
+abbrev pub contains_nul_byte {𝓁} : contains_nul_byte-given {𝓁, _}
+contains_nul_byte = record {
+  loop-b = λ now. list-contains-zero now.b-iterator ≡ list-contains-zero now.xs.now;
+}
+
+abbrev pub normalize_lexical_path {𝓁} : normalize_lexical_path-given {𝓁, _}
+normalize_lexical_path = record {
+  loop-i = λ now. (now.i ≤ now.n) × (length now.starts ≡ length now.ends);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-i-2 = λ now. (now.seg_start < now.i) × (now.i ≤ now.n);
+  loop-i-2-measure = λ now. now.n - now.i;
+  loop-k = λ now. now.k ≤ length now.starts;
+  loop-k-measure = λ now. length now.starts - now.k;
+  loop-p = λ now. ⊤;
+  loop-p-measure = λ now. now.e - now.p;
+}
+
+abbrev pub eq_bytes {𝓁} : eq_bytes-given {𝓁, _}
+eq_bytes = record {
+  loop-i = λ now. now.i ≤ length now.a.now;
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub starts_with_bytes {𝓁} : starts_with_bytes-given {𝓁, _}
+starts_with_bytes = record {
+  loop-i = λ now. now.i ≤ length now.prefix.now;
+  loop-i-measure = λ now. length now.prefix - now.i;
+}
+
+abbrev pub all_digits {𝓁} : all_digits-given {𝓁, _}
+all_digits = record {
+  loop-i = λ now. now.i ≤ length now.xs.now;
+  loop-i-measure = λ now. length now.xs - now.i;
+}
+
+abbrev pub all_byte {𝓁} : all_byte-given {𝓁, _}
+all_byte = record {
+  loop-i = λ now. now.i ≤ length now.xs.now;
+  loop-i-measure = λ now. length now.xs - now.i;
+}
+
+abbrev pub has_byte {𝓁} : has_byte-given {𝓁, _}
+has_byte = record {
+  loop-i = λ now. now.i ≤ length now.xs.now;
+  loop-i-measure = λ now. length now.xs - now.i;
+}
+
+abbrev pub classify_env_short_cluster {𝓁} : classify_env_short_cluster-given {𝓁, _}
+classify_env_short_cluster = record {
+  loop-i = λ now. now.i ≤ length now.arg.now;
+  loop-i-measure = λ now. length now.arg - now.i;
+}
+
+abbrev pub classify_shell_option {𝓁} : classify_shell_option-given {𝓁, _}
+classify_shell_option = record {
+  loop-i = λ now. now.i ≤ length now.arg.now;
+  loop-i-measure = λ now. length now.arg - now.i;
+}
+
+abbrev pub classify_python_option {𝓁} : classify_python_option-given {𝓁, _}
+classify_python_option = record {
+  loop-i = λ now. now.i ≤ length now.arg.now;
+  loop-i-measure = λ now. length now.arg - now.i;
+}
+
+abbrev pub classify_timeout_option {𝓁} : classify_timeout_option-given {𝓁, _}
+classify_timeout_option = record {
+  loop-i = λ now. now.i ≤ length now.arg.now;
+  loop-i-measure = λ now. length now.arg - now.i;
+}
+
+abbrev pub classify_exec_option {𝓁} : classify_exec_option-given {𝓁, _}
+classify_exec_option = record {
+  loop-i = λ now. now.i ≤ length now.arg.now;
+  loop-i-measure = λ now. length now.arg - now.i;
+}
+
+abbrev pub classify_setsid_option {𝓁} : classify_setsid_option-given {𝓁, _}
+classify_setsid_option = record {
+  loop-i = λ now. now.i ≤ length now.arg.now;
+  loop-i-measure = λ now. length now.arg - now.i;
+}
+
+abbrev pub classify_command_option {𝓁} : classify_command_option-given {𝓁, _}
+classify_command_option = record {
+  loop-i = λ now. now.i ≤ length now.arg.now;
+  loop-i-measure = λ now. length now.arg - now.i;
+}

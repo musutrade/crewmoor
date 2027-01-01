@@ -10,6 +10,7 @@ rattle_binary(
     deps = [
         "//lifecycle",
         "//message_protocol",
+        "//policy_kernel",
         "@rattle//library/std",
     ],
 )
