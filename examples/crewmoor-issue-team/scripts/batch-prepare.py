@@ -106,11 +106,17 @@ def load_project_contract(repo: Path) -> tuple[dict, str]:
 def detect_contact() -> dict:
     if os.environ.get("HC_TERMINAL_ID"):
         term = os.environ["HC_TERMINAL_ID"]
+        sock = os.environ.get("HC_TERMINAL_SOCKET", "")
+        hint = (
+            f"HC_SOCKET={shlex.quote(sock)} hc send {term} \"<message>\""
+            if sock
+            else f"hc send {term} \"<message>\""
+        )
         return {
             "runtime": "core",
             "terminal_id": term,
-            "socket": os.environ.get("HC_TERMINAL_SOCKET", ""),
-            "command_hint": f"hc send {term} \"<message>\"",
+            "socket": sock,
+            "command_hint": hint,
         }
     if os.environ.get("HERDR_PANE_ID"):
         pane = os.environ["HERDR_PANE_ID"]
@@ -259,7 +265,9 @@ def build_role_rules(
             )
         ]
         existing_argvs = {tuple(e.get("argv", [])) for e in entries}
-        for extra in overrides.get("extra_entries") or []:
+        for raw_extra in overrides.get("extra_entries") or []:
+            extra = substitute_placeholders(raw_extra, str(role_cwd))
+            assert isinstance(extra, dict)
             key = tuple(extra.get("argv", []))
             if key and key not in existing_argvs:
                 entries.append(extra)
@@ -267,8 +275,10 @@ def build_role_rules(
         doc["entries"] = entries
         if role_name in ("dev", "audit"):
             allow = list(doc.get("allow") or [])
-            for argv in extra_allow:
-                if argv not in allow:
+            contract_allow = overrides.get("extra_allow") or []
+            for raw_argv in [*contract_allow, *extra_allow]:
+                argv = substitute_placeholders(raw_argv, str(role_cwd))
+                if isinstance(argv, list) and argv not in allow:
                     allow.append(argv)
             doc["allow"] = allow
     return doc
@@ -500,8 +510,13 @@ def build_initial_prompt(
         parts.append(
             f"配置方联系入口：{contact.get('command_hint', '配置方')}；worker 空闲压缩由你执行 crewmoor team compact，你自己空闲前联系配置方。"
         )
+    agy_restriction = (
+        "，禁用 invoke_subagent、run_workflow 和 swarm"
+        if role_cfg["agent"] == "antigravity"
+        else ""
+    )
     parts.append(
-        "本轮仅做初始化：先读 brief.md、issues 文件及当前角色规则，核对任务、分支、规则和状态，交接前不做业务、不轮询，不要启用 Stop That Shit，禁用 invoke_subagent、run_workflow 和 swarm；首个业务轮次前先执行 brief.md 规定的无副作用前置自检探针。"
+        f"本轮仅做初始化：先读 brief.md、issues 文件及当前角色规则，核对任务、分支、规则和状态，交接前不做业务、不轮询，不要启用 Stop That Shit{agy_restriction}；首个业务轮次前先执行 brief.md 规定的无副作用前置自检探针。"
     )
     prompt = " ".join(p.strip() for p in parts).replace("\n", " ").replace("\r", " ")
     if len(prompt.encode("utf-8")) > 4096:
@@ -663,7 +678,7 @@ def render_brief(
             "- 每个角色在首个业务命令前，本轮首个工具调用必须先执行下列无副作用探针；未按预期拒绝立即停机报配置方，确认生效后同轮推进业务并在交接回执附实证：",
             *format_probe_summary(contract),
             "- 开发交接必验 CRAP：凡目标仓库设有 CRAP 门禁（如 `CRAP <= 10`），`dev` 在交接送审前必须完成本次新增/修改范围的 CRAP 校验并在交接回执附上命令与达标结果（禁止用 `--base HEAD` 清空变更或跳过；缺白名单报 `dispatcher` 由配置方 `crewmoor team allow-rule` 放行）；未附 CRAP 达标实证不得转交 `audit`。",
-            "- 防无声卡死双端规程：`dispatcher` 每次派单进入等待前必须挂一次性原生条件看门狗 `schedule(DurationSeconds=600~1200, TimerCondition=\"any\", Prompt=...)`（收到消息自动取消，超时被唤醒后用零写入 `crewmoor team status` 与 `message query` 巡检并敲醒卡滞 worker 或报配置方；解散待命前不挂/清理定时器）；Antigravity 角色执行可能转后台的 `run_command` 必设 `NotificationTimeoutSeconds` 且非交互命令加 `< /dev/null`，一次性超时提醒后若无新输出立即 `manage_task(kill)`，确需继续等待必挂 `schedule(DurationSeconds=300, TimerCondition=\"any\")` 复查。",
+            "- 防无声卡死双端规程：`dispatcher` 每次派单进入等待前必须挂一次性原生条件看门狗 `schedule(DurationSeconds=600~1200, TimerCondition=\"any\", Prompt=...)`（`TimerCondition=\"any\"` 不会被终端消息或 `CM-` 票据自动取消，收到回复、进入卡点、压缩或解散待命前必须显式 `manage_task(kill)` 清理；超时被唤醒后用零写入 `crewmoor team status` 与 `message query` 巡检并敲醒卡滞 worker 或报配置方）；Antigravity 角色执行可能转后台的 `run_command` 必设 `NotificationTimeoutSeconds` 且非交互命令加 `< /dev/null`，一次性超时提醒后若无新输出立即 `manage_task(kill)`，确需继续等待必挂 `schedule(DurationSeconds=300, TimerCondition=\"any\")` 复查。",
             "- 按 `crewmoor-team-flow` 全员默认优先通过 `stdin` 管道（`crewmoor message send --compact \"$BINDING\" -`）单次主动交接（仅超长正文或确需留存草稿时落消息文件），不轮询；`reply_to` 填原请求消息 ID；严禁派生子会话，Antigravity 禁用 `invoke_subagent`、`run_workflow` 和 `swarm`，不启用 Stop That Shit。",
             *format_profile_gates(profile_name, profile, contract),
             "",
@@ -756,96 +771,159 @@ def main(argv: list[str] | None = None) -> int:
         "hook_records": hook_records,
     }
 
-    for role_cfg in roles:
-        role = role_cfg["role"]
-        wt = batch_dir / "worktrees" / role
-        if role == "dev":
-            must_run(
-                ["git", "-C", str(repo), "worktree", "add", "-b", branch, str(wt), base_sha],
-                label="git worktree add dev",
-            )
-        else:
-            must_run(
-                ["git", "-C", str(repo), "worktree", "add", "--detach", str(wt), base_sha],
-                label=f"git worktree add {role}",
-            )
-        worktrees[role] = str(wt)
-        if role_cfg["agent"] == "antigravity":
-            rec = merge_antigravity_hook(wt, args.checker)
-            hook_records.append(rec)
-            if rec.get("added_exclude") or rec.get("action") in ("created", "merged"):
-                write_meta(meta_path, partial_meta)
+    created_branch = False
 
-    probe_summary: dict[str, list[dict]] = {}
-    rules_files: dict[str, str] = {}
-    for role_cfg in roles:
-        role = role_cfg["role"]
-        wt = Path(worktrees[role])
-        rules_doc = build_role_rules(role, wt, contract, extra_allow)
-        rules_path = batch_dir / "rules" / f"{role}.json"
-        rules_path.write_text(json.dumps(rules_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        rules_files[role] = str(rules_path)
-        probe_summary[role] = validate_and_probe_rules(
-            args.checker, role, role_cfg["agent"], wt, rules_path, contract
+    def rollback_partial(error_msg: str) -> None:
+        rollback_errors: list[str] = []
+        created_wts = {Path(p).resolve() for p in worktrees.values()}
+        for rec in reversed(hook_records):
+            try:
+                hooks_path = Path(rec["hooks_path"])
+                action = rec.get("action")
+                if action == "created" and hooks_path.is_file() and not hooks_path.is_symlink():
+                    hooks_path.unlink()
+                elif action == "merged" and hooks_path.is_file() and not hooks_path.is_symlink():
+                    original = rec.get("original_content")
+                    if original is not None:
+                        hooks_path.write_text(original, encoding="utf-8")
+                if rec.get("created_dir"):
+                    agents_dir = hooks_path.parent
+                    if agents_dir.is_dir() and not agents_dir.is_symlink() and not any(agents_dir.iterdir()):
+                        agents_dir.rmdir()
+                if rec.get("added_exclude") and rec.get("exclude_path"):
+                    ex_file = Path(rec["exclude_path"])
+                    if ex_file.is_file() and not ex_file.is_symlink():
+                        rc_wt, out_wt, _ = run_cmd(["git", "-C", str(repo), "worktree", "list", "--porcelain"])
+                        still_needed = False
+                        if rc_wt == 0:
+                            for line in out_wt.splitlines():
+                                if line.startswith("worktree "):
+                                    other_wt = Path(line[len("worktree ") :].strip()).resolve()
+                                    if other_wt not in created_wts and (other_wt / ".agents" / "hooks.json").is_file():
+                                        still_needed = True
+                                        break
+                        if not still_needed:
+                            entry = rec.get("exclude_entry", ".agents/hooks.json")
+                            lines = ex_file.read_text(encoding="utf-8").splitlines()
+                            new_lines = [line for line in lines if line != entry]
+                            ex_file.write_text(("\n".join(new_lines) + "\n") if new_lines else "", encoding="utf-8")
+            except Exception as exc:  # noqa: BLE001
+                rollback_errors.append(f"hook rollback failed: {exc}")
+        for role_name, wt_str in reversed(list(worktrees.items())):
+            rc_rm, out_rm, err_rm = run_cmd(
+                ["git", "-C", str(repo), "worktree", "remove", "--force", wt_str]
+            )
+            if rc_rm != 0:
+                rollback_errors.append(f"worktree remove {role_name} failed: {(err_rm or out_rm).strip()}")
+        if created_branch:
+            rc_br, out_br, err_br = run_cmd(["git", "-C", str(repo), "branch", "-D", branch])
+            if rc_br != 0:
+                rollback_errors.append(f"branch delete {branch} failed: {(err_br or out_br).strip()}")
+        partial_meta["status"] = "rolled_back"
+        partial_meta["error"] = error_msg
+        partial_meta["rollback_errors"] = rollback_errors
+        try:
+            write_meta(meta_path, partial_meta)
+        except OSError:
+            pass
+
+    try:
+        for role_cfg in roles:
+            role = role_cfg["role"]
+            wt = batch_dir / "worktrees" / role
+            if role == "dev":
+                must_run(
+                    ["git", "-C", str(repo), "worktree", "add", "-b", branch, str(wt), base_sha],
+                    label="git worktree add dev",
+                )
+                created_branch = True
+            else:
+                must_run(
+                    ["git", "-C", str(repo), "worktree", "add", "--detach", str(wt), base_sha],
+                    label=f"git worktree add {role}",
+                )
+            worktrees[role] = str(wt)
+            if role_cfg["agent"] == "antigravity":
+                rec = merge_antigravity_hook(wt, args.checker)
+                hook_records.append(rec)
+                if rec.get("added_exclude") or rec.get("action") in ("created", "merged"):
+                    write_meta(meta_path, partial_meta)
+
+        probe_summary: dict[str, list[dict]] = {}
+        rules_files: dict[str, str] = {}
+        for role_cfg in roles:
+            role = role_cfg["role"]
+            wt = Path(worktrees[role])
+            rules_doc = build_role_rules(role, wt, contract, extra_allow)
+            rules_path = batch_dir / "rules" / f"{role}.json"
+            rules_path.write_text(json.dumps(rules_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            rules_files[role] = str(rules_path)
+            probe_summary[role] = validate_and_probe_rules(
+                args.checker, role, role_cfg["agent"], wt, rules_path, contract
+            )
+
+        codex_store: Path | None = None
+        if not args.no_codex_store and args.codex_store.is_dir():
+            codex_store = args.codex_store.resolve()
+
+        brief_path = batch_dir / "brief.md"
+        brief_path.write_text(
+            render_brief(
+                batch=batch,
+                iso_date=args.date,
+                repo=repo,
+                base_sha=base_sha,
+                branch=branch,
+                issue=issue,
+                profile_name=args.profile,
+                profiles_doc=profiles_doc,
+                contract=contract,
+                contract_source=contract_source,
+                batch_dir=batch_dir,
+                contact=contact,
+                extra_allow=extra_allow,
+            ),
+            encoding="utf-8",
         )
 
-    codex_store: Path | None = None
-    if not args.no_codex_store and args.codex_store.is_dir():
-        codex_store = args.codex_store.resolve()
+        app_target_path: Path | None = None
+        if args.runtime == "core":
+            app_target_path = batch_dir / "config" / "app-target.toml"
+            app_target_cmd = [args.crewmoor, "app-target", "generate"]
+            hc_sock = os.environ.get("HC_TERMINAL_SOCKET") or os.environ.get("HC_SOCKET")
+            if hc_sock:
+                app_target_cmd.extend(["--socket", hc_sock])
+            app_target_cmd.extend(["--output", str(app_target_path)])
+            must_run(app_target_cmd, label="app-target generate")
 
-    brief_path = batch_dir / "brief.md"
-    brief_path.write_text(
-        render_brief(
-            batch=batch,
-            iso_date=args.date,
-            repo=repo,
-            base_sha=base_sha,
-            branch=branch,
-            issue=issue,
-            profile_name=args.profile,
-            profiles_doc=profiles_doc,
-            contract=contract,
-            contract_source=contract_source,
-            batch_dir=batch_dir,
-            contact=contact,
-            extra_allow=extra_allow,
-        ),
-        encoding="utf-8",
-    )
-
-    app_target_path: Path | None = None
-    if args.runtime == "core":
-        app_target_path = batch_dir / "config" / "app-target.toml"
+        template_path = batch_dir / "config" / "team-template.toml"
+        team_toml_path = batch_dir / "config" / "team.toml"
+        template_path.write_text(
+            render_team_template(
+                batch=batch,
+                issue_num=args.issue,
+                runtime=args.runtime,
+                tui_socket=str(args.tui_socket.resolve()) if args.tui_socket else None,
+                app_target=app_target_path,
+                feedback_registry=feedback_registry,
+                roles=roles,
+                batch_dir=batch_dir,
+                repo=repo,
+                branch=branch,
+                base_sha=base_sha,
+                checker=args.checker,
+                codex_store=codex_store,
+                contact=contact,
+            ),
+            encoding="utf-8",
+        )
         must_run(
-            [args.crewmoor, "app-target", "generate", "--output", str(app_target_path)],
-            label="app-target generate",
+            [args.crewmoor, "team", "generate", str(template_path), "--output", str(team_toml_path)],
+            label="team generate",
         )
-
-    template_path = batch_dir / "config" / "team-template.toml"
-    team_toml_path = batch_dir / "config" / "team.toml"
-    template_path.write_text(
-        render_team_template(
-            batch=batch,
-            issue_num=args.issue,
-            runtime=args.runtime,
-            tui_socket=str(args.tui_socket.resolve()) if args.tui_socket else None,
-            app_target=app_target_path,
-            feedback_registry=feedback_registry,
-            roles=roles,
-            batch_dir=batch_dir,
-            repo=repo,
-            branch=branch,
-            base_sha=base_sha,
-            checker=args.checker,
-            codex_store=codex_store,
-            contact=contact,
-        ),
-        encoding="utf-8",
-    )
-    must_run(
-        [args.crewmoor, "team", "generate", str(template_path), "--output", str(team_toml_path)],
-        label="team generate",
-    )
+    except Exception as exc:
+        rollback_partial(str(exc))
+        raise
 
     manifest = {
         "status": "ready",

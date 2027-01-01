@@ -201,9 +201,12 @@ pub fn exited(expected: &Identity) -> Result<bool> {
     let path = format!("/proc/{}/stat", expected.pid);
     match fs::read_to_string(path) {
         Ok(stat) => ended_stat(expected, &stat),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) if is_process_gone(&error) => Ok(true),
         Err(error) => Err(error.into()),
     }
+}
+fn is_process_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 pub fn ended_stat(expected: &Identity, stat: &str) -> Result<bool> {
     if start_ticks(stat)? != expected.start_ticks {
@@ -213,15 +216,40 @@ pub fn ended_stat(expected: &Identity, stat: &str) -> Result<bool> {
     Ok(matches!(rest.split_whitespace().next(), Some("Z" | "X")))
 }
 pub fn wait_exited(expected: &Identity) -> Result<()> {
-    for _ in 0..100 {
+    wait_exited_within(expected, std::time::Duration::from_secs(2))
+}
+pub fn wait_exited_within(expected: &Identity, limit: std::time::Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
         if exited(expected)? {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return Err(format!(
+                "process {} exit unconfirmed; binding retained",
+                expected.pid
+            )
+            .into());
+        };
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
     }
-    Err(format!(
-        "process {} exit unconfirmed; binding retained",
-        expected.pid
-    )
-    .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_process_gone_treats_not_found_and_esrch_as_exited() {
+        assert!(is_process_gone(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        #[cfg(target_os = "linux")]
+        assert!(is_process_gone(&std::io::Error::from_raw_os_error(
+            libc::ESRCH
+        )));
+        assert!(!is_process_gone(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
 }

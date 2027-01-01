@@ -280,7 +280,10 @@ fn save_preview(
 ) -> Result<()> {
     // Review and raw backups are private: native settings may contain credentials.
     fs::DirBuilder::new().mode(0o700).create(directory)?;
-    model::write_new(&directory.join("before.json"), before.unwrap_or_default())?;
+    crate::fs_util::write_new_atomic_synced(
+        &directory.join("before.json"),
+        before.unwrap_or_default(),
+    )?;
     write_json(&directory.join("after.json"), proposed)?;
     write_json(&directory.join("plan.json"), plan)
 }

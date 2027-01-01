@@ -417,7 +417,7 @@ fn tui_worker_rotation_preserves_config_archives_owner_file_supports_multiple_ro
         "Updated post-rotation constraint"
     );
 
-    let allowed = team::allow_rule(
+    let allowed = team::allow_rule_with_trusted_checker(
         &dir,
         "worker",
         &[
@@ -427,6 +427,7 @@ fn tui_worker_rotation_preserves_config_archives_owner_file_supports_multiple_ro
             "team".into(),
         ],
         false,
+        Some(&checker),
     )
     .unwrap();
     assert_eq!(allowed["session_updated"], true);

@@ -5,15 +5,30 @@ use crate::{
     config::Config,
     feedback::{
         self, Context,
-        journal::{self, Event},
+        journal::{self, Appended, Event},
     },
 };
 use serde_json::Value;
 use std::{
+    fs::TryLockError,
     io::{BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
     time::Duration,
 };
+
+const FORWARD_QUEUE_CAPACITY: usize = 32;
+const SSE_LIMIT: usize = 1_048_576;
+
+pub struct SseHandle {
+    done: Receiver<()>,
+}
+
+impl SseHandle {
+    pub fn join_within(self, limit: Duration) -> bool {
+        self.done.recv_timeout(limit).is_ok()
+    }
+}
 
 pub fn enroll(config: &Config, context: &Context, session: &Value) -> Result<()> {
     let registry = config
@@ -31,28 +46,51 @@ pub fn enroll(config: &Config, context: &Context, session: &Value) -> Result<()>
     };
     journal::append(registry, context, &event, true)
 }
-pub fn start(
-    config: &Config,
-    context: &Context,
-    url: &str,
-    password: &str,
-) -> Result<std::thread::JoinHandle<()>> {
+
+pub fn start(config: &Config, context: &Context, url: &str, password: &str) -> Result<SseHandle> {
     let response = Api::new(url, password, Duration::from_secs(10))?.stream()?;
     let registry = config.feedback_registry.clone().ok_or("missing registry")?;
     let context = Context {
         instance: context.instance.clone(),
         registration: context.registration.clone(),
     };
-    let handle = std::thread::spawn(move || {
-        if let Err(error) = consume(&registry, &context, BufReader::new(response)) {
+    let forward_tx = spawn_forwarder(registry.clone(), context.instance.clone());
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        if let Err(error) = consume(
+            &registry,
+            &context,
+            BufReader::new(response),
+            Some(&forward_tx),
+        ) {
             eprintln!("OpenCode native SSE ended; gap is not replayed: {error}");
         }
+        drop(forward_tx);
         let _ = gap(&registry, &context);
+        let _ = done_tx.send(());
     });
-    Ok(handle)
+    Ok(SseHandle { done: done_rx })
 }
-const SSE_LIMIT: usize = 1_048_576;
-fn consume(registry: &Path, context: &Context, mut reader: impl BufRead) -> Result<()> {
+
+fn spawn_forwarder(registry: PathBuf, instance: String) -> SyncSender<Event> {
+    let (tx, rx) = mpsc::sync_channel::<Event>(FORWARD_QUEUE_CAPACITY);
+    std::thread::spawn(move || drain_forward_queue(&registry, &instance, rx));
+    tx
+}
+
+fn drain_forward_queue(registry: &Path, instance: &str, rx: Receiver<Event>) {
+    for event in rx {
+        let _ =
+            feedback::forward_native_record(registry, instance, &event, &crate::message::Native);
+    }
+}
+
+fn consume(
+    registry: &Path,
+    context: &Context,
+    mut reader: impl BufRead,
+    forward_tx: Option<&SyncSender<Event>>,
+) -> Result<()> {
     let mut data = String::new();
     let mut line = String::new();
     loop {
@@ -61,12 +99,13 @@ fn consume(registry: &Path, context: &Context, mut reader: impl BufRead) -> Resu
             return Ok(());
         }
         if line == "\n" || line == "\r\n" {
-            flush_sse(registry, context, &mut data)?;
+            flush_sse(registry, context, &mut data, forward_tx)?;
         } else if let Some(part) = line.strip_prefix("data:") {
             push_sse_data(&mut data, part)?;
         }
     }
 }
+
 fn read_sse_line(reader: &mut impl BufRead, line: &mut String) -> Result<usize> {
     let read = std::io::Read::take(reader, (SSE_LIMIT + 1) as u64).read_line(line)?;
     if line.len() > SSE_LIMIT {
@@ -74,6 +113,7 @@ fn read_sse_line(reader: &mut impl BufRead, line: &mut String) -> Result<usize> 
     }
     Ok(read)
 }
+
 fn push_sse_data(data: &mut String, part: &str) -> Result<()> {
     let trimmed = part.trim_end_matches(['\r', '\n']);
     let value = trimmed.strip_prefix(' ').unwrap_or(trimmed);
@@ -84,14 +124,33 @@ fn push_sse_data(data: &mut String, part: &str) -> Result<()> {
     data.push('\n');
     Ok(())
 }
-fn flush_sse(registry: &Path, context: &Context, data: &mut String) -> Result<()> {
-    if !data.is_empty() {
-        record(registry, context, &serde_json::from_str(data)?)?;
-        data.clear();
+
+fn flush_sse(
+    registry: &Path,
+    context: &Context,
+    data: &mut String,
+    forward_tx: Option<&SyncSender<Event>>,
+) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let payload = std::mem::take(data);
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        return Ok(());
+    };
+    record(registry, context, &value, forward_tx)
 }
-fn record(registry: &Path, context: &Context, value: &Value) -> Result<()> {
+
+fn record(
+    registry: &Path,
+    context: &Context,
+    value: &Value,
+    forward_tx: Option<&SyncSender<Event>>,
+) -> Result<()> {
     let Some(kind) = value["type"].as_str() else {
         return Ok(());
     };
@@ -109,20 +168,67 @@ fn record(registry: &Path, context: &Context, value: &Value) -> Result<()> {
         native: value.clone(),
         summary: None,
     };
-    feedback::record_native(
-        registry,
-        context,
-        &event,
-        should_forward(kind),
-        &crate::message::Native,
-    )
+    append_and_enqueue(registry, context, &event, should_forward(kind), forward_tx)
 }
+
+fn append_and_enqueue(
+    registry: &Path,
+    context: &Context,
+    event: &Event,
+    forward: bool,
+    forward_tx: Option<&SyncSender<Event>>,
+) -> Result<()> {
+    match journal::record(registry, context, event, false) {
+        Ok(Appended::Recorded(recorded)) => {
+            if forward {
+                enqueue_forward(registry, context, recorded, forward_tx);
+            }
+            Ok(())
+        }
+        Ok(_) => Err("native OpenCode session event refused; binding retained".into()),
+        Err(error) if is_transient_lock_error(error.as_ref()) => {
+            eprintln!(
+                "OpenCode native SSE skipped event {} due to transient journal lock timeout: {error}",
+                event.event
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn is_transient_lock_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<TryLockError>()
+}
+
+fn enqueue_forward(
+    registry: &Path,
+    context: &Context,
+    event: Event,
+    forward_tx: Option<&SyncSender<Event>>,
+) {
+    let Some(tx) = forward_tx else {
+        return;
+    };
+    if let Err(error) = tx.try_send(event) {
+        let (event, reason) = match error {
+            TrySendError::Full(event) => (event, "OpenCode SSE forward queue full; dropped"),
+            TrySendError::Disconnected(event) => {
+                (event, "OpenCode SSE forward worker stopped; dropped")
+            }
+        };
+        eprintln!("{reason}");
+        let _ = feedback::note_forward_dropped(registry, &context.instance, &event, reason);
+    }
+}
+
 fn session_id(value: &Value) -> Option<&str> {
     if value["type"] == "form.created" {
         return value["data"]["form"]["sessionID"].as_str();
     }
     value["data"]["sessionID"].as_str()
 }
+
 fn collected(kind: &str) -> bool {
     [
         "session.execution.",
@@ -133,11 +239,13 @@ fn collected(kind: &str) -> bool {
     .iter()
     .any(|prefix| kind.starts_with(prefix))
 }
+
 /// Only intervention events (permission prompts and forms) interrupt the dispatcher;
 /// execution/retry progress stays in the local journal.
 fn should_forward(kind: &str) -> bool {
     kind.starts_with("permission.") || kind.starts_with("form.")
 }
+
 fn gap(registry: &Path, context: &Context) -> Result<()> {
     let session = feedback::registered_session(registry, context)?
         .ok_or("native session missing at SSE end")?;
@@ -194,7 +302,11 @@ mod tests {
             json!({"id":"evt_one","created":1,"type":"session.execution.interrupted","data":{"sessionID":"ses_A","reason":"user"}}),
             json!({"id":"evt_two","created":2,"type":"permission.asked","data":{"id":"permission_one","sessionID":"ses_A","action":"edit","resources":["/owned/file"],"message":"中文 \"引号\" \\路径\n换行"}}),
         ];
-        consume(root.path(), &context, stream(&events)).unwrap();
+        let (tx, rx) = mpsc::sync_channel(4);
+        consume(root.path(), &context, stream(&events), Some(&tx)).unwrap();
+        let queued = rx.try_recv().unwrap();
+        assert_eq!(queued.event, "permission.asked");
+        assert!(rx.try_recv().is_err());
         let shown = feedback::show(root.path(), &context.instance).unwrap();
         assert_eq!(shown["events"][0]["event"], "session.create");
         assert_eq!(shown["events"][0]["native"], fact);
@@ -230,7 +342,7 @@ mod tests {
             form.clone(),
             json!({"type":"session.text.delta","data":{"sessionID":"ses_A","text":"not collected"}}),
         ];
-        consume(root.path(), &context, stream(&events)).unwrap();
+        consume(root.path(), &context, stream(&events), None).unwrap();
         let shown = feedback::show(root.path(), &context.instance).unwrap();
         assert_eq!(shown["events"].as_array().unwrap().len(), 1);
         assert_eq!(shown["latest_native_event"]["native"], form);
@@ -243,12 +355,72 @@ mod tests {
         );
     }
     #[test]
-    fn malformed_native_sse_and_missing_registry_are_errors_without_replay() {
+    fn heartbeat_frames_full_queue_and_transient_lock_do_not_abort_sse_stream() {
         let (root, context, mut config) = setup();
-        assert!(consume(root.path(), &context, Cursor::new("data: broken\n\n")).is_err());
+        let valid = json!({"type":"permission.asked","data":{"id":"p1","sessionID":"ses_A"}});
+        let wire = format!("data: ping\n\ndata:   \n\ndata: {valid}\n\n");
+        let (tx, _rx) = mpsc::sync_channel(1);
+        // Pre-fill bounded queue so enqueue_forward drops without blocking consume.
+        tx.try_send(Event {
+            received_ms: 1,
+            source: "native-sse".into(),
+            event: "permission.asked".into(),
+            native_session_id: "ses_A".into(),
+            native: valid.clone(),
+            summary: None,
+        })
+        .unwrap();
+        consume(root.path(), &context, Cursor::new(wire), Some(&tx)).unwrap();
+        let shown = feedback::show(root.path(), &context.instance).unwrap();
+        assert_eq!(shown["events"].as_array().unwrap().len(), 2);
+        assert_eq!(shown["events"][0]["event"], "permission.asked");
+        assert_eq!(shown["events"][1]["source"], "native-hook-unconfirmed");
+
+        // Hold instance operation.lock so journal::record hits TryLockError::WouldBlock.
+        let inst_dir = feedback::model::instance_dir(root.path(), &context.instance).unwrap();
+        let _held = crate::record::Lock::take(&inst_dir).unwrap();
+        let wire_locked = format!("data: {valid}\n\n");
+        consume(root.path(), &context, Cursor::new(wire_locked), None).unwrap();
+        drop(_held);
+
         let oversized = format!("data: {}\n\n", "a".repeat(SSE_LIMIT + 8));
-        assert!(consume(root.path(), &context, Cursor::new(oversized)).is_err());
+        assert!(consume(root.path(), &context, Cursor::new(oversized), None).is_err());
         config.feedback_registry = None;
         assert!(enroll(&config, &context, &json!({"id":"ses_A"})).is_err());
+
+        // Exercise disconnected queue drop and drain_forward_queue -> feedback::forward_native_record.
+        let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+        drop(closed_rx);
+        let wire_disc = format!("data: {valid}\n\n");
+        consume(
+            root.path(),
+            &context,
+            Cursor::new(wire_disc),
+            Some(&closed_tx),
+        )
+        .unwrap();
+
+        let (fwd_tx, fwd_rx) = mpsc::sync_channel(2);
+        let sample = Event {
+            received_ms: 2,
+            source: "native-sse".into(),
+            event: "permission.asked".into(),
+            native_session_id: "ses_A".into(),
+            native: valid,
+            summary: None,
+        };
+        fwd_tx.try_send(sample.clone()).unwrap();
+        drop(fwd_tx);
+        drain_forward_queue(root.path(), &context.instance, fwd_rx);
+        // Also cover forward_native_record error -> note_unconfirmed branch with a broken binding ref.
+        let ref_path = inst_dir.join("binding-ref.json");
+        std::fs::write(&ref_path, b"not json").unwrap();
+        feedback::forward_native_record(
+            root.path(),
+            &context.instance,
+            &sample,
+            &crate::message::Native,
+        )
+        .unwrap();
     }
 }

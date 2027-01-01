@@ -29,7 +29,7 @@ fn field_contract(value: &Value, schema: &Value) -> bool {
 #[test]
 fn real_terminal_shape_without_holder_supports_inspect_and_complete_stop() {
     let (_dir, mut r, fake) = common::launch(Runtime::Core);
-    let fields = contracts("core-0.1.15");
+    let fields = contracts("core-0.1.23");
     let terminal = core::target(&r, &fake).unwrap();
     assert!(terminal.get("holder").is_none());
     assert!(field_contract(&terminal, &fields["Terminal"]));
@@ -46,7 +46,7 @@ fn real_terminal_shape_without_holder_supports_inspect_and_complete_stop() {
 #[test]
 fn pinned_terminal_contract_rejects_an_invented_holder_field() {
     let (_dir, r, fake) = common::launch(Runtime::Core);
-    let fields = contracts("core-0.1.15");
+    let fields = contracts("core-0.1.23");
     let mut terminal = fake.terminal(&r);
     terminal["holder"] = json!("invented-holder");
     assert!(!field_contract(&terminal, &fields["Terminal"]));

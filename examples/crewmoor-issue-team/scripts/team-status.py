@@ -50,7 +50,37 @@ def format_event(role: dict) -> str:
     ev = fb.get("latest_native_event")
     if not ev:
         return "none"
-    return f"{ev.get('event', 'unknown')}({ev.get('source', 'unknown')})"
+    name = ev.get("event", "unknown")
+    source = ev.get("source", "unknown")
+    if role.get("agent") == "antigravity" and name == "Stop":
+        idle = ev.get("fully_idle")
+        idle_text = "true" if idle is True else ("false" if idle is False else "null")
+        return f"Stop({source},fully_idle={idle_text})"
+    return f"{name}({source})"
+
+
+def format_context(role: dict) -> str:
+    ctx = role.get("context") or {}
+    status = ctx.get("status")
+    agy = ctx.get("antigravity")
+    if status == "compacted_awaiting_request" and isinstance(agy, dict):
+        ckpt = (agy.get("checkpoint") or {}).get("status") or "unknown"
+        return f"ctx=compacted({ckpt},awaiting_request)"
+    if status == "observed" and isinstance(agy, dict):
+        parts = []
+        if agy.get("step_index") is not None:
+            parts.append(f"idx={agy['step_index']}")
+        if agy.get("input_tokens") is not None:
+            parts.append(f"in={agy['input_tokens']}")
+        if agy.get("cache_read_tokens") is not None:
+            parts.append(f"cache_read={agy['cache_read_tokens']}")
+        if agy.get("output_tokens") is not None:
+            parts.append(f"out={agy['output_tokens']}")
+        ckpt = (agy.get("checkpoint") or {}).get("status")
+        if ckpt:
+            parts.append(f"ckpt={ckpt}")
+        return f"ctx=step({','.join(parts)})"
+    return "ctx=unknown"
 
 
 def format_halt(role: dict) -> str:
@@ -98,6 +128,7 @@ def render_table(snapshot: dict) -> str:
         "BINDING",
         "STORE",
         "TICKETS",
+        "CONTEXT",
         "SESSION_ID",
     ]
     rows: list[list[str]] = []
@@ -116,6 +147,7 @@ def render_table(snapshot: dict) -> str:
                 str(binding.get("status", "unknown")),
                 format_store(role),
                 format_tickets(role),
+                format_context(role),
                 str(fb.get("native_session") or "-"),
             ]
         )

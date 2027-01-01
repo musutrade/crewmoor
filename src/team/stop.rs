@@ -9,7 +9,7 @@ pub fn stop(dir: &Path, operate: &mut impl FnMut(&Path) -> Result<Record>) -> Re
     let mut results = Vec::new();
     let mut failed = false;
     for role in team.ordered() {
-        let result = stop_role(&team, dir, &role.role, operate);
+        let result = stop_role_locked(&team, dir, &role.role, operate);
         failed |= result.is_err();
         let result = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
         results.push(json!({"role":role.role,"result":result}));
@@ -19,6 +19,20 @@ pub fn stop(dir: &Path, operate: &mut impl FnMut(&Path) -> Result<Record>) -> Re
         return Err(format!("team stop incomplete; evidence retained: {summary}").into());
     }
     Ok(summary)
+}
+fn stop_role_locked(
+    team: &Team,
+    dir: &Path,
+    role: &str,
+    operate: &mut impl FnMut(&Path) -> Result<Record>,
+) -> Result<Value> {
+    let root = role_dir(dir, role);
+    let _lock = if root.is_dir() {
+        Some(crate::record::Lock::take(&root)?)
+    } else {
+        None
+    };
+    stop_role(team, dir, role, operate)
 }
 pub(super) fn stop_role(
     team: &Team,
@@ -69,32 +83,37 @@ fn cleanup_role(team: &Team, dir: &Path, role: &str) -> Result<()> {
             crate::message::antigravity::revoke_instance(&team.feedback_registry, &ctx.instance)
                 .map(|_| ())
         }
-        AgentKind::Codex => end_codex_store(team, dir, role, &ctx),
-        AgentKind::Claude | AgentKind::OpenCode => Ok(()),
+        AgentKind::Codex | AgentKind::OpenCode => end_session_store(team, dir, role, &ctx),
+        AgentKind::Claude => Ok(()),
     }
 }
-fn end_codex_store(
+fn end_session_store(
     team: &Team,
     dir: &Path,
     role: &str,
     ctx: &crate::feedback::Context,
 ) -> Result<()> {
-    let Some(guard) = codex_store_guard(dir, role)? else {
+    let Some((agent, guard)) = session_store_guard(dir, role)? else {
         return Ok(());
     };
     let Some(session) = crate::feedback::registered_session(&team.feedback_registry, ctx)? else {
         return Ok(());
     };
-    crate::tool_policy::end_codex(&guard, &session)
+    crate::tool_policy::end_session(&guard, &agent, &session)
 }
-fn codex_store_guard(dir: &Path, role: &str) -> Result<Option<crate::tool_policy::Guard>> {
+fn session_store_guard(
+    dir: &Path,
+    role: &str,
+) -> Result<Option<(AgentKind, crate::tool_policy::Guard)>> {
     let root = launch_root(dir, role);
     if !root.join("record.json").exists() {
         return Ok(None);
     }
     let record = Record::load(&root)?;
+    let agent = record.config.agent;
     Ok(record
         .config
         .tool_guard
-        .filter(|guard| guard.codex_uses_store(&record.config.agent)))
+        .filter(|guard| guard.session_store.is_some())
+        .map(|guard| (agent, guard)))
 }

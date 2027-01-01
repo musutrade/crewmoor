@@ -35,17 +35,19 @@ fn finish(
     root: &Path,
     result: Result<()>,
     mut server: Child,
-    sse: Option<std::thread::JoinHandle<()>>,
+    sse: Option<super::events::SseHandle>,
 ) -> Result<()> {
     drop(server.stdin.take());
+    // Bounded shutdown budget (5s server + 0.5s SSE) aligned strictly inside `Endpoint::confirm_exit` (8s).
     let ended = wait_server(&mut server, Duration::from_secs(5));
     if let Some(handle) = sse {
-        let _ = handle.join();
+        let _ = handle.join_within(Duration::from_millis(500));
     }
     save_exit(root, &result, &ended)?;
     result?;
-    if !ended?.success() {
-        return Err("private OpenCode service exited unsuccessfully".into());
+    let status = ended?;
+    if !status.success() {
+        return Err(format!("private OpenCode service exited unsuccessfully ({status})").into());
     }
     Ok(())
 }
@@ -56,11 +58,25 @@ fn wait_server(server: &mut Child, limit: Duration) -> std::io::Result<std::proc
             return Ok(status);
         }
         if start.elapsed() >= limit {
-            let _ = server.kill();
+            kill_server_group(server);
             return server.wait();
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+fn kill_server_group(server: &mut Child) {
+    #[cfg(target_os = "linux")]
+    if let Ok(pid) = libc::pid_t::try_from(server.id())
+        && pid > 0
+        // SAFETY: getpgid reads the process group of the still-unwaited child PID.
+        && unsafe { libc::getpgid(pid) } == pid
+    {
+        // SAFETY: pid is confirmed to be the leader of its own process group.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = server.kill();
 }
 fn launch_context(config: &Config) -> Result<feedback::Context> {
     let registry = config
@@ -145,7 +161,7 @@ fn connect(
     password: &str,
     image: &process::Executable,
     server: &mut Child,
-    sse: &mut Option<std::thread::JoinHandle<()>>,
+    sse: &mut Option<super::events::SseHandle>,
 ) -> Result<Connected> {
     let url = ready(server)?;
     let api = Api::new(&url, password, Duration::from_secs(10))?;
@@ -181,7 +197,7 @@ fn interact(
     password: &str,
     image: &process::Executable,
     server: &mut Child,
-    sse: &mut Option<std::thread::JoinHandle<()>>,
+    sse: &mut Option<super::events::SseHandle>,
 ) -> Result<()> {
     let config = &launch.config;
     let connected = connect(config, context, password, image, server, sse)?;
@@ -273,9 +289,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wait_server_kills_hung_child_after_budget() {
+    fn wait_server_kills_hung_child_and_process_group_after_budget() {
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

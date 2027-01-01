@@ -30,6 +30,13 @@ struct Target {
 /// Trigger native `/compact` on an idle owned role without human pane switching.
 pub fn compact(dir: &Path, role: &str, transport: &impl Transport) -> Result<Value> {
     let team = load(dir)?;
+    team.role(role)?;
+    let root = super::role_dir(dir, role);
+    let _lock = if root.is_dir() {
+        Some(crate::record::Lock::take(&root)?)
+    } else {
+        None
+    };
     let target = prepare_target(&team, dir, role, transport)?;
     require_native_idle(&team, &target)?;
     let native_turn = submit_compact(&target, transport)?;

@@ -614,7 +614,7 @@ The check reads the journal without taking the journal lock, so a Hook append is
 never refused because of it. It uses only completed (newline-terminated) records;
 an unfinished last line is left for the next read, while a corrupt completed
 record or a read error is an error. Once the Agent's own Hook has produced such a record for a role, `message bind`,
-`team bind` and every `message send` (and so `report-to` forwarding) involving
+`team bind` and every `message send` involving
 that role are refused with "team halted". The refusal is read-only: the saved
 binding and the associated session are kept, and the new session is never
 adopted. This holds even when the container has no session field and the Agent
@@ -691,7 +691,7 @@ approved `plan.json`. It refuses a crewmoor binary whose hash differs from the
 plan. It runs the real acceptance sequence once: team start, an early bind before the
 worker has a session (the worker starts without an initial prompt, so this bind
 must be refused), the worker's first prompt, a bounded wait for its SessionStart
-record, bind, one report-to and one dispatcher reply
+record, bind, one worker→lead `message send` and one dispatcher reply
 (authored and sent by the Agents), compaction, `/clear` followed by one prompt and
 one lead→worker send whose refusal must be the Hook halt, `feedback show`, and
 `team stop`. Each external call's argv, exit code and output go to a fresh evidence

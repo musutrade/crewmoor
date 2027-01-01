@@ -1310,23 +1310,56 @@ fn output_piped_enforces_deadline_with_pipe_holding_grandchild_and_large_dual_st
     assert!(spawn_err.is::<SpawnError>(), "{spawn_err}");
 }
 
+fn write_executable_no_etxtbsy(path: &std::path::Path, script: &str) {
+    use std::io::Write;
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "cat > \"$1\" && chmod 755 \"$1\"",
+            "_",
+            &path.to_string_lossy(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn bounded_tui_send_treats_pipe_holding_grandchild_timeout_as_unconfirmed_without_resend() {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
     let mut fixture = Fixture::new();
+    let state: Value =
+        serde_json::from_slice(&fs::read(fixture.config.socket.with_extension("json")).unwrap())
+            .unwrap();
+    for handle in ["w1:p1", "w1:p2"] {
+        let info = json!({"id":"fixture","result":{"type":"agent_info","agent":state[handle]}});
+        let procs = json!({"id":"fixture","result":{"type":"pane_process_info","process_info":{"pane_id":handle,"foreground_processes":state["processes"][handle]}}});
+        fs::write(
+            fixture.dir.path().join(format!("get-{handle}.json")),
+            info.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            fixture.dir.path().join(format!("proc-{handle}.json")),
+            procs.to_string(),
+        )
+        .unwrap();
+    }
     let prompt_log = fixture.dir.path().join("prompt-count.log");
     let wrapper = fixture.dir.path().join("herdr-grandchild-wrapper.sh");
-    let fixture_bin = env!("CARGO_BIN_EXE_transport-fixture");
+    let dir = fixture.dir.path().display();
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"agent\" ] && [ \"$2\" = \"prompt\" ]; then\n  printf '1\\n' >> '{}'\n  sleep 10 &\n  printf '{{\"type\":\"agent_prompted\"}}'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1\" = \"agent\" ] && [ \"$2\" = \"get\" ]; then\n  cat \"{dir}/get-$3.json\"\n  exit 0\nfi\nif [ \"$1\" = \"pane\" ] && [ \"$2\" = \"process-info\" ]; then\n  cat \"{dir}/proc-$4.json\"\n  exit 0\nfi\nif [ \"$1\" = \"agent\" ] && [ \"$2\" = \"prompt\" ]; then\n  printf '1\\n' >> '{}'\n  sleep 5 &\n  printf '{{\"type\":\"agent_prompted\"}}'\n  exit 0\nfi\nexit 1\n",
         prompt_log.display(),
-        fixture_bin
     );
-    fs::write(&wrapper, script).unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable_no_etxtbsy(&wrapper, &script);
     fixture.config.runtime_binary = wrapper;
     let binding = fixture.binding();
 
@@ -1334,10 +1367,10 @@ fn bounded_tui_send_treats_pipe_holding_grandchild_timeout_as_unconfirmed_withou
     let err = message::send(
         &binding,
         &request(),
-        &message::Bounded::new(Duration::from_millis(4000)),
+        &message::Bounded::new(Duration::from_millis(800)),
     )
     .unwrap_err();
-    assert!(start.elapsed() < Duration::from_millis(8500));
+    assert!(start.elapsed() < Duration::from_millis(4000));
     assert!(!err.is::<crewmoor::transport::SpawnError>(), "{err}");
     assert!(!err.is::<message::NotStarted>(), "{err}");
     let text = err.to_string();

@@ -46,6 +46,60 @@ pub fn should_defer(agent: &AgentKind, initial_prompt: Option<&str>, delay: Dura
     *agent == AgentKind::Antigravity && initial_prompt.is_some() && !delay.is_zero()
 }
 
+pub(crate) fn deliver_bound_codex_prompt(
+    dir: &Path,
+    binding: &crate::message::Binding,
+    member: &crate::message::Member,
+    transport: &impl crate::message::Transport,
+) -> Result<bool> {
+    let role = &member.context.registration.role;
+    let record = Record::load(&super::launch_root(dir, role))?;
+    if !record.config.codex_defers_prompt() {
+        return Ok(false);
+    }
+    let Some(prompt) = record.config.initial_prompt.as_deref() else {
+        return Ok(false);
+    };
+    let marker = super::role_dir(dir, role).join("initial-prompt.sent");
+    if marker.exists() {
+        return Ok(false);
+    }
+    send_bound_prompt(binding, member, prompt, transport)?;
+    crate::fs_util::write_new_atomic(&marker, b"1")?;
+    Ok(true)
+}
+
+fn send_bound_prompt(
+    binding: &crate::message::Binding,
+    member: &crate::message::Member,
+    prompt: &str,
+    transport: &impl crate::message::Transport,
+) -> Result<()> {
+    let args = match binding.config.runtime {
+        Runtime::Tui => strings(&["agent", "prompt", &member.handle, prompt]),
+        Runtime::Core => strings(&["send", &member.handle, prompt]),
+    };
+    let reply = transport.call(&binding.config, &args)?;
+    verify_bound_prompt_reply(&binding.config.runtime, &reply)
+}
+
+fn verify_bound_prompt_reply(runtime: &Runtime, reply: &Value) -> Result<()> {
+    match runtime {
+        Runtime::Core => {
+            reply["turn"]
+                .as_u64()
+                .ok_or("missing core deferred Codex initial prompt turn")?;
+            Ok(())
+        }
+        Runtime::Tui => {
+            if reply["type"] != "agent_prompted" {
+                return Err("Herdr did not acknowledge the deferred Codex initial prompt".into());
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn deliver_all(
     dir: &Path,
     items: Vec<Deferred>,
@@ -341,5 +395,10 @@ mod tests {
         let err = deliver_tui(&record, "hello", &runner_bad).unwrap_err();
         assert!(err.to_string().contains("did not acknowledge"), "{err}");
         assert!(deliver_native(&record, "hello").is_err());
+
+        verify_bound_prompt_reply(&Runtime::Core, &json!({"turn": 1})).unwrap();
+        assert!(verify_bound_prompt_reply(&Runtime::Core, &json!({})).is_err());
+        verify_bound_prompt_reply(&Runtime::Tui, &json!({"type": "agent_prompted"})).unwrap();
+        assert!(verify_bound_prompt_reply(&Runtime::Tui, &json!({"type": "bad"})).is_err());
     }
 }

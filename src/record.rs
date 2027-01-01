@@ -84,8 +84,9 @@ pub struct Record {
     pub opencode_native: Option<serde_json::Value>,
 }
 impl Record {
-    pub fn prepare(config: Config, root: &Path) -> Result<Self> {
+    pub fn prepare(mut config: Config, root: &Path) -> Result<Self> {
         config.validate()?;
+        config.cwd = config.cwd.canonicalize()?;
         root_length(&config, root)?;
         fs::DirBuilder::new().mode(0o700).create(root)?;
         let owner = uuid::Uuid::new_v4().simple().to_string();
@@ -138,7 +139,7 @@ impl Record {
             &self.root,
             "record.json",
             &serde_json::to_vec_pretty(self)?,
-            false,
+            true,
         )
     }
     pub fn load(root: &Path) -> Result<Self> {
@@ -212,15 +213,8 @@ impl Record {
         Ok(serde_json::to_vec(&(&self.owner, &self.root))?)
     }
     fn bind(&self) -> Result<()> {
-        use std::io::Write;
         fs::create_dir_all(&self.config.store)?;
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(self.binding_path())?;
-        file.write_all(&self.binding_bytes()?)?;
-        Ok(())
+        crate::fs_util::write_new_atomic_synced(&self.binding_path(), &self.binding_bytes()?)
     }
     pub fn binding(&self) -> Result<()> {
         if fs::read(self.binding_path())? != self.binding_bytes()? {

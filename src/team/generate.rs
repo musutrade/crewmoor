@@ -285,6 +285,7 @@ fn executable(hint: Option<&Path>, default: &str) -> Result<PathBuf> {
     }
     let path = env::var_os("PATH").ok_or("PATH is unset; provide an explicit executable")?;
     let found = env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(default))
         .find(|path| crate::fs_util::is_executable(path))
         .ok_or_else(|| format!("executable {default} not found on PATH"))?;

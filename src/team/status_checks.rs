@@ -450,7 +450,7 @@ fn verify_scope_for_agent(agent: &AgentKind, guard: &Guard) -> std::result::Resu
 
 /// Open and verify both the caller-supplied trusted anchor and configured checker via `fstat`,
 /// returning the already-open verified `File` for direct `/proc/self/fd/<fd>` execution (no TOCTOU).
-fn open_verified_checker(configured: &Path, trusted: Option<&Path>) -> Option<File> {
+pub(super) fn open_verified_checker(configured: &Path, trusted: Option<&Path>) -> Option<File> {
     let (trusted_file, expected) = open_executable_file(trusted?)?;
     let (_configured_file, actual) = open_executable_file(configured)?;
     if !same_inode(&expected, &actual) {

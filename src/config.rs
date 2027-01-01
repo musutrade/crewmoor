@@ -217,7 +217,7 @@ impl Config {
             return Ok(());
         };
         guard.validate(self)?;
-        if self.agent == AgentKind::Codex && guard.session_store.is_none() {
+        if self.agent == AgentKind::Codex {
             crate::tool_policy::codex::validate(&self.agent_args)?;
         }
         Ok(())
@@ -363,13 +363,20 @@ impl Config {
             AgentKind::Claude | AgentKind::OpenCode => {}
         }
     }
+    pub(crate) fn codex_defers_prompt(&self) -> bool {
+        self.initial_prompt.is_some()
+            && self
+                .tool_guard
+                .as_ref()
+                .is_some_and(|guard| guard.codex_uses_store(&self.agent))
+    }
     pub(crate) fn interactive_args(&self) -> Vec<String> {
         let mut args = self.native_args();
         if let Some(prompt) = &self.initial_prompt {
+            if self.defer_initial_prompt || self.codex_defers_prompt() {
+                return args;
+            }
             if self.agent == AgentKind::Antigravity {
-                if self.defer_initial_prompt {
-                    return args;
-                }
                 args.push("--prompt-interactive".into());
             }
             args.push(prompt.clone());

@@ -1,7 +1,6 @@
 use super::{Guard, Policy};
 use crate::{Result, config::Config};
 use serde_json::{Value, json};
-use std::path::Path;
 
 pub(super) fn prepare(guard: &mut Guard, policy: &Policy) -> Result<()> {
     guard.plugin = Some(
@@ -30,7 +29,7 @@ impl Guard {
             .ok_or("session scope missing")?;
         let session = crate::native::text(info, "/id")?;
         let directory = crate::native::text(info, "/location/directory")?;
-        if Path::new(&directory) != config.cwd {
+        if !crate::core::same_cwd(Some(&directory), &config.cwd) {
             return Err("native session location differs from launch context".into());
         }
         let verifier = self.verifier.as_ref().ok_or("context verifier missing")?;

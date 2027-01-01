@@ -10,7 +10,8 @@ use std::{
     io::{Seek, Write},
     path::Path,
     process::{Command, Stdio},
-    time::Duration,
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 const USAGE: &str = "usage: crewmoor tool-policy verify; legacy hook|bridge SNAPSHOT";
 
@@ -80,6 +81,7 @@ fn legacy_checker() -> Result<std::ffi::OsString> {
     crate::config::absolute(Path::new(&checker))?;
     Ok(checker)
 }
+#[derive(Debug)]
 pub(super) struct RawOutput {
     pub success: bool,
     pub stdout: Vec<u8>,
@@ -104,38 +106,46 @@ pub(super) fn run_raw(command: Command, value: &Value) -> Result<RawOutput> {
     })
 }
 
-type PipeReader = std::thread::JoinHandle<std::result::Result<Vec<u8>, String>>;
+type PipeReceiver = mpsc::Receiver<std::result::Result<Vec<u8>, String>>;
 
 /// Run an external checker over OS pipes only (zero tempfiles, works when `TMPDIR` is unusable).
 pub(super) fn run_raw_piped(command: Command, value: &Value) -> Result<RawOutput> {
+    run_raw_piped_within(command, value, Duration::from_secs(6))
+}
+
+fn run_raw_piped_within(command: Command, value: &Value, limit: Duration) -> Result<RawOutput> {
+    let deadline = Instant::now() + limit;
     let input = serde_json::to_vec(value)?;
-    let (mut child, out_reader, err_reader) = spawn_piped_child(command)?;
+    let (mut child, out_rx, err_rx) = spawn_piped_child(command)?;
     let written = write_pipe_stdin(child.stdin.take(), &input);
-    finish_piped(&mut child, written, out_reader, err_reader)
+    finish_piped(&mut child, written, out_rx, err_rx, deadline)
 }
 
 fn spawn_piped_child(
     mut command: Command,
-) -> Result<(std::process::Child, PipeReader, PipeReader)> {
+) -> Result<(std::process::Child, PipeReceiver, PipeReceiver)> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let out_reader = spawn_pipe_reader(child.stdout.take(), 1_048_576, "checker output")?;
-    let err_reader = spawn_pipe_reader(child.stderr.take(), 65_536, "checker stderr")?;
-    Ok((child, out_reader, err_reader))
+    let out_rx = spawn_pipe_reader(child.stdout.take(), 1_048_576, "checker output")?;
+    let err_rx = spawn_pipe_reader(child.stderr.take(), 65_536, "checker stderr")?;
+    Ok((child, out_rx, err_rx))
 }
 
 fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     pipe: Option<R>,
     limit: u64,
     label: &'static str,
-) -> Result<PipeReader> {
+) -> Result<PipeReceiver> {
     let reader = pipe.ok_or("checker output pipe missing")?;
-    Ok(std::thread::spawn(move || {
-        crate::fs_util::read_bounded(reader, limit, label).map_err(|e| e.to_string())
-    }))
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = crate::fs_util::read_bounded(reader, limit, label).map_err(|e| e.to_string());
+        let _ = tx.send(result);
+    });
+    Ok(rx)
 }
 
 fn write_pipe_stdin(stdin: Option<std::process::ChildStdin>, bytes: &[u8]) -> Result<()> {
@@ -150,12 +160,13 @@ fn write_pipe_stdin(stdin: Option<std::process::ChildStdin>, bytes: &[u8]) -> Re
 fn finish_piped(
     child: &mut std::process::Child,
     written: Result<()>,
-    out_reader: PipeReader,
-    err_reader: PipeReader,
+    out_rx: PipeReceiver,
+    err_rx: PipeReceiver,
+    deadline: Instant,
 ) -> Result<RawOutput> {
-    let status = wait_status(child, Duration::from_secs(6));
-    let out = join_pipe_reader(out_reader);
-    let err = join_pipe_reader(err_reader);
+    let status = wait_status_until(child, deadline);
+    let out = recv_pipe_reader(&out_rx, deadline);
+    let err = recv_pipe_reader(&err_rx, deadline);
     build_piped_output(written, status, out, err)
 }
 
@@ -174,8 +185,11 @@ fn build_piped_output(
     })
 }
 
-fn join_pipe_reader(handle: PipeReader) -> Result<Vec<u8>> {
-    let result = handle.join().map_err(|_| "checker pipe reader panicked")?;
+fn recv_pipe_reader(rx: &PipeReceiver, deadline: Instant) -> Result<Vec<u8>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let result = rx
+        .recv_timeout(remaining)
+        .map_err(|_| "checker pipe reader timed out")?;
     result.map_err(Into::into)
 }
 fn read_output_file(file: &mut std::fs::File, limit: u64, label: &str) -> Result<Vec<u8>> {
@@ -215,12 +229,17 @@ fn wait_status(
     child: &mut std::process::Child,
     limit: Duration,
 ) -> Result<std::process::ExitStatus> {
-    let start = std::time::Instant::now();
+    wait_status_until(child, Instant::now() + limit)
+}
+fn wait_status_until(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> Result<std::process::ExitStatus> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        if start.elapsed() >= limit {
+        if Instant::now() >= deadline {
             reap_timeout(child);
             return Err("independent checker timed out".into());
         }
@@ -324,5 +343,17 @@ mod tests {
             .unwrap();
         let err = wait_within(&mut child, Duration::from_millis(10)).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn run_raw_piped_bounds_pipe_reader_when_grandchild_holds_stdout_open() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 2 & echo '{}'"]);
+        let started = Instant::now();
+        let err = run_raw_piped_within(cmd, &json!({}), Duration::from_millis(150))
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(err.contains("timed out"), "{err}");
     }
 }

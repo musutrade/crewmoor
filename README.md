@@ -39,11 +39,12 @@ Existing sessions are not imported into this workflow.
 
 | Command | Responsibility |
 |---|---|
-| `crewmoor team` | Generate factual config, start a team, bind workers, track sessions |
-| `crewmoor message` | Send messages between dispatcher and workers |
-| `crewmoor feedback` | Record Hook events and forward to dispatcher |
+| `crewmoor team` | Generate factual config, start/stop a team, bind workers, inspect read-only `status`, `rotate`, `compact`, `constraint`, `allow-rule`, `rename-tabs` |
+| `crewmoor message` | Bind pairs, `send` (file or `-` stdin), read-only `query` receipts, `reconcile` orphan Antigravity tickets, attach `source` |
+| `crewmoor feedback` | Register instances, ingest `hook` events, inspect `show` / `show --summary`, `repair` journals, write local `report`, manage `hooks` |
 | `crewmoor issue` | Assign a GitHub Issue, check completion, fetch next |
 | `crewmoor app-target` | Generate an `app-target.toml` from a running herdr-core |
+| `crewmoor tool-policy` | Verify trusted role `tool-rule-hook` context |
 
 ## Quick start
 
@@ -81,7 +82,12 @@ crewmoor team start /absolute/team.toml /absolute/state
 crewmoor team bind /absolute/state/teams/sample-team worker
 crewmoor team bind /absolute/state/teams/sample-team --all
 # Add an exact targeted allow-list entry for a guarded role (syncing active session_store if set):
-crewmoor team allow-rule /absolute/state/teams/sample-team worker -- cargo test --locked --test team
+TOOL_RULE_HOOK_EXECUTABLE=/absolute/bin/tool-rule-hook crewmoor team allow-rule /absolute/state/teams/sample-team worker -- cargo test --locked --test team
+# Zero-write read-only team status snapshot:
+crewmoor team status /absolute/state/teams/sample-team --compact
+# Rotate one worker to a fresh session (preserving history) or compact an idle role:
+crewmoor team rotate /absolute/state/teams/sample-team worker --compact
+crewmoor team compact /absolute/state/teams/sample-team worker
 ```
 
 **Herdr App / herdr-core** (`runtime = "core"`, team config includes `app_target`):
@@ -131,11 +137,17 @@ crewmoor issue next musutrade/crewmoor
 crewmoor issue next musutrade/crewmoor --label sprint
 ```
 
-### 5. Send a message
+### 5. Send, query, and reconcile messages
 
 ```bash
-# Reuse the pair binding written by team bind; do not bind the pair again.
+# Preferred: pipe flat JSON over stdin using the fixed binding written by team bind.
+printf '%s\n' '{"id":"request-001","from":"lead","to":"worker","reply_to":null,"content":"Implement the assigned requirement and report the result."}' |
+  crewmoor message send --compact /absolute/state/teams/sample-team/roles/worker/binding.json -
+# Or pass a JSON file:
 crewmoor message send /absolute/state/teams/sample-team/roles/worker/binding.json /absolute/request.json
+# Zero-write receipt query & safe Antigravity orphan ticket reconciliation:
+crewmoor message query --compact -- /absolute/state/teams/sample-team/roles/worker/binding.json request-001
+crewmoor message reconcile --compact -- /absolute/state/teams/sample-team/roles/worker/binding.json request-001
 ```
 
 The dispatcher authors a flat request such as
@@ -150,7 +162,8 @@ channel for team members. See [message semantics](docs/messages.md).
 ### 6. View feedback records
 
 ```bash
-crewmoor feedback show ~/.local/state/crewmoor/feedback <instance>
+crewmoor feedback show ~/.local/state/crewmoor/feedback <instance> --summary
+crewmoor feedback repair ~/.local/state/crewmoor/feedback <instance>
 ```
 
 When the team's work is finished, close only its recorded resources:

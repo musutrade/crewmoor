@@ -314,17 +314,19 @@ pub fn execute(mut command: Command, input: &Value, timeout: u64) -> Result<Valu
     std::thread::spawn(move || {
         let _ = stdin.write_all(text.as_bytes());
     });
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let read = stdout.by_ref().take(1_048_577).read_to_end(&mut bytes);
-        read.map(|_| bytes)
+        let _ = tx.send(read.map(|_| bytes));
     });
     let budget = Duration::from_millis(timeout.clamp(1, 5_000));
     let start = Instant::now();
     wait(&mut child, start, budget)?;
-    let bytes = reader
-        .join()
-        .map_err(|_| "checker stdout reader panicked")??;
+    let remaining = budget.saturating_sub(start.elapsed());
+    let bytes = rx
+        .recv_timeout(remaining)
+        .map_err(|_| "checker stdout reader timed out")??;
     parse_output(&bytes)
 }
 fn parse_output(bytes: &[u8]) -> Result<Value> {
@@ -419,5 +421,20 @@ pub(crate) fn native_output(decision: &Decision) -> Value {
         json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":decision.reason}})
     } else {
         json!({})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_bounds_stdout_reader_when_grandchild_holds_pipe_open() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 2 & echo '{\"context\":\"ok\"}'"]);
+        let started = Instant::now();
+        let err = execute(cmd, &json!({}), 150).unwrap_err().to_string();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(err.contains("timed out"), "{err}");
     }
 }

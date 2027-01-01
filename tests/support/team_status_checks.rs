@@ -558,34 +558,46 @@ fn assert_four_agent_status(team_dir: &Path, registry: &Path) {
 }
 
 fn assert_malformed_pending_ticket_marks_incomplete(team_dir: &Path, registry: &Path) {
-    // Isolate from valid tok1.pending so outcome does not depend on read_dir enumeration order.
+    // Shared agy-tickets/ fault isolation: a corrupt or FIFO `.pending` file must be skipped
+    // without blocking or marking unrelated teams incomplete.
     let _ = fs::remove_file(registry.join("agy-tickets/tok1.pending"));
     fs::write(registry.join("agy-tickets/bad.pending"), b"not-json").unwrap();
     let out = run_status_cli(&[team_dir.to_str().unwrap()], None);
-    assert!(!out.status.success());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("skipping corrupt or unreadable pending ticket")
+    );
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(doc["incomplete"], true);
+    assert_eq!(doc["incomplete"], false);
     assert_eq!(
         doc["roles"][0]["antigravity_pending_tickets"]["status"],
-        "error"
+        "none"
     );
-    assert_eq!(doc["roles"][0]["errors"][0]["stage"], "antigravity_tickets");
     assert_eq!(
         doc["roles"][3]["feedback"]["latest_native_event"]["event"],
         "session.idle"
     );
 
-    // Unpaired FIFO `.pending` must fail without blocking and still deliver other roles' facts.
+    // Unpaired FIFO `.pending` must also be skipped without blocking.
     fs::remove_file(registry.join("agy-tickets/bad.pending")).unwrap();
     let fifo = registry.join("agy-tickets/fifo.pending");
     make_fifo(&fifo);
     let out_fifo = run_status_cli(&[team_dir.to_str().unwrap()], None);
-    assert!(!out_fifo.status.success());
+    assert!(
+        out_fifo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_fifo.stderr)
+    );
     let doc_fifo: Value = serde_json::from_slice(&out_fifo.stdout).unwrap();
-    assert_eq!(doc_fifo["incomplete"], true);
+    assert_eq!(doc_fifo["incomplete"], false);
     assert_eq!(
         doc_fifo["roles"][0]["antigravity_pending_tickets"]["status"],
-        "error"
+        "none"
     );
     assert_eq!(
         doc_fifo["roles"][3]["feedback"]["latest_native_event"]["event"],

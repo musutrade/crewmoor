@@ -281,6 +281,9 @@ pub(super) fn role_summary(role: &str, record: &Record) -> Value {
     if let Some(error) = &record.request_error {
         summary["request_error"] = json!(error);
     }
+    if record.config.codex_defers_prompt() {
+        summary["initial_prompt_delivery"] = json!("deferred-until-bind");
+    }
     summary
 }
 fn create(team: &Team, state: &Path) -> Result<PathBuf> {
@@ -362,6 +365,9 @@ fn role_launch_config(
     config.defer_initial_prompt = defer_initial_prompt;
     if let Some(policy) = &role.tool_policy {
         config.tool_guard = Some(crate::tool_policy::prepare(&config, policy, root, context)?);
+    }
+    if config.codex_defers_prompt() {
+        config.defer_initial_prompt = true;
     }
     Ok(config)
 }

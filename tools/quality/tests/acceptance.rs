@@ -141,6 +141,27 @@ fn coverage_validation() {
     .unwrap();
     // Lines 1,2,5,9,10 covered; lines 3,4 uncovered; lines 6..=8 excluded (inner) -> 5/7.
     assert!((outer_cov - 5.0 / 7.0).abs() < 1e-6, "got {outer_cov}");
+
+    // Blank lines and // or /* ... */ comment-only lines inside swept segments must not inflate coverage,
+    // while string/char literals containing /* or quotes are never misread as block comments.
+    let commented = temp.path().join("commented.rs");
+    let commented_code = "fn c<'a>(x: bool) -> &'a str {\n    // comment 1\n\n    /* block /* nested */\n       comment */\n    let _q = (b'\"', '\\'', \"/*\\\"*/\");\n    if x {\n        let _u = 1;\n    }\n    \"ok\"\n}\n";
+    fs::write(&commented, commented_code).unwrap();
+    let commented_segs = serde_json::json!({"type":"llvm.coverage.json.export","data":[{"files":[{"filename":commented,"segments":[
+        [1,1,1,true,true,false],
+        [7,10,0,true,true,false],
+        [9,6,1,true,false,false],
+        [11,2,0,false,false,false]
+    ]}]}]});
+    let creport = coverage::parse(&commented_segs.to_string()).unwrap();
+    let cfns = source::analyze(commented_code, false).unwrap();
+    let ccov = coverage::fraction(
+        creport.get(&commented.canonicalize().unwrap()).unwrap(),
+        &cfns[0],
+    )
+    .unwrap();
+    // Executable lines: 1,6,7,9,10,11 covered (6) and line 8 uncovered (1) -> 6/7 (lines 2..=5 excluded).
+    assert!((ccov - 6.0 / 7.0).abs() < 1e-6, "got {ccov}");
 }
 #[test]
 fn orchestration_propagates_failure() {

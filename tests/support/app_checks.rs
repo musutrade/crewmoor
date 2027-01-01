@@ -372,7 +372,7 @@ fn rpc_reply(result: Value, removed: bool, method: &str) -> Value {
 }
 fn assert_rpc_contract(request: &Value) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/data/core-0.1.15-app-rpc.json");
+        .join("tests/data/core-0.1.23-app-rpc.json");
     let contract: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let method = contract["methods"]
         .as_array()

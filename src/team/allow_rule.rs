@@ -1,5 +1,5 @@
 //! Exact allow-list update for one guarded role, delegating validation to `tool-rule-hook`.
-use super::{Team, context, launch_root, load, role_dir};
+use super::{Team, context, launch_root, load, role_dir, status_checks};
 use crate::{
     Result,
     config::Config,
@@ -9,27 +9,68 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const USAGE: &str = "usage: crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- ARGV...";
+const CHECKER_ENV: &str = "TOOL_RULE_HOOK_EXECUTABLE";
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// Add an exact `argv` exception to one role's `tool_guard.rules` via `tool-rule-hook rules-update`
 /// and atomically refresh its active `session_store` snapshot (Codex or OpenCode) when bound.
+/// Requires `TOOL_RULE_HOOK_EXECUTABLE` to independently verify the role's configured checker.
 pub fn allow_rule(dir: &Path, role: &str, argv: &[String], skip_source: bool) -> Result<Value> {
+    let trusted = std::env::var_os(CHECKER_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    allow_rule_with_trusted_checker(dir, role, argv, skip_source, trusted.as_deref())
+}
+
+/// Variant with an explicit trusted `tool-rule-hook` anchor for deterministic testing/callers.
+pub fn allow_rule_with_trusted_checker(
+    dir: &Path,
+    role: &str,
+    argv: &[String],
+    skip_source: bool,
+    trusted_checker: Option<&Path>,
+) -> Result<Value> {
     validate_argv(argv)?;
     let team = load(dir)?;
-    let (record, rules) = load_role_rules(&team, dir, role)?;
+    team.role(role)?;
+    let _role_lock = lock_role_dir(dir, role)?;
+    apply_locked_allow_rule(&team, dir, role, argv, skip_source, trusted_checker)
+}
+
+fn lock_role_dir(dir: &Path, role: &str) -> Result<crate::record::Lock> {
+    let role_root = role_dir(dir, role);
+    if !role_root.is_dir() {
+        return Err(format!("role {role} has not been launched").into());
+    }
+    crate::record::Lock::acquire(&role_root, LOCK_WAIT)
+}
+
+fn apply_locked_allow_rule(
+    team: &Team,
+    dir: &Path,
+    role: &str,
+    argv: &[String],
+    skip_source: bool,
+    trusted_checker: Option<&Path>,
+) -> Result<Value> {
+    let (record, rules) = load_role_rules(team, dir, role)?;
     let guard = record
         .config
         .tool_guard
         .as_ref()
         .ok_or("role has no tool_guard configured")?;
-    apply_rules_update(&guard.checker, &rules, argv, skip_source)?;
-    let revision = sync_session_store(&team, dir, role, &record.config, guard)?;
+    let checker = verify_trusted_checker(guard, trusted_checker)?;
+    let _rules_lock = acquire_rules_lock(&rules)?;
+    apply_rules_update(&checker, &rules, argv, skip_source)?;
+    let revision = sync_session_store(&checker, team, dir, role, &record.config, guard)?;
     Ok(json!({
         "team_dir": dir,
         "role": role,
@@ -41,18 +82,78 @@ pub fn allow_rule(dir: &Path, role: &str, argv: &[String], skip_source: bool) ->
     }))
 }
 
+fn verify_trusted_checker(guard: &Guard, trusted_checker: Option<&Path>) -> Result<File> {
+    status_checks::open_verified_checker(&guard.checker, trusted_checker).ok_or_else(|| {
+        format!(
+            "role tool-rule-hook checker is not independently trusted via {CHECKER_ENV}; refusing execution"
+        )
+        .into()
+    })
+}
+
 fn load_role_rules(team: &Team, dir: &Path, role: &str) -> Result<(Record, PathBuf)> {
-    team.role(role)?;
+    let spec = team.role(role)?;
     let record = Record::load(&launch_root(dir, role))?;
-    let rules = record
+    let guard = record
         .config
         .tool_guard
         .as_ref()
-        .ok_or("role has no tool_guard configured")?
+        .ok_or("role has no tool_guard configured")?;
+    let rules = guard
         .rules
         .clone()
         .ok_or("role tool_guard has no rules file")?;
+    verify_policy_matches_record(spec, guard, &rules)?;
     Ok((record, rules))
+}
+
+fn verify_policy_matches_record(spec: &super::Role, guard: &Guard, rules: &Path) -> Result<()> {
+    let Some(policy) = &spec.tool_policy else {
+        return Ok(());
+    };
+    let resolved = policy.resolve(&spec.cwd);
+    if resolved.checker != guard.checker || resolved.rules != rules {
+        return Err(
+            "launch record tool_guard checker/rules disagrees with team.json; refusing allow-rule"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn acquire_rules_lock(rules: &Path) -> Result<File> {
+    let lock_path = rules_lock_path(rules)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    lock_file_with_retry(&file, LOCK_WAIT)?;
+    Ok(file)
+}
+
+fn rules_lock_path(rules: &Path) -> Result<PathBuf> {
+    let parent = rules.parent().ok_or("rules file has no parent directory")?;
+    let name = rules
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("rules file name must be UTF-8")?;
+    Ok(parent.join(format!(".{name}.lock")))
+}
+
+fn lock_file_with_retry(file: &File, wait: Duration) -> Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(format!("rules file is locked: {error}").into()),
+        }
+    }
 }
 
 pub(super) fn cli(args: &[String]) -> Result<Value> {
@@ -82,7 +183,7 @@ fn validate_argv(argv: &[String]) -> Result<()> {
 }
 
 fn apply_rules_update(
-    checker: &Path,
+    checker: &File,
     rules: &Path,
     argv: &[String],
     skip_source: bool,
@@ -91,7 +192,7 @@ fn apply_rules_update(
     patch_document(&mut doc, argv, skip_source)?;
     let bytes = serde_json::to_vec_pretty(&doc)?;
     let staged = write_staged_file(rules, &bytes)?;
-    let result = tool_policy::update_rules_file(checker, rules, &staged);
+    let result = tool_policy::update_rules_file_fd(checker, rules, &staged);
     let _ = fs::remove_file(&staged);
     result
 }
@@ -143,6 +244,7 @@ fn write_staged_file(rules: &Path, bytes: &[u8]) -> Result<PathBuf> {
 }
 
 fn sync_session_store(
+    checker: &File,
     team: &Team,
     dir: &Path,
     role: &str,
@@ -159,7 +261,7 @@ fn sync_session_store(
     let Some(session) = feedback::registered_session(&team.feedback_registry, &ctx)? else {
         return Ok(None);
     };
-    tool_policy::update_session(guard, config, &session)
+    tool_policy::update_session_fd(checker, guard, config, &session)
 }
 
 #[cfg(test)]
