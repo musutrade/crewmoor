@@ -24,7 +24,10 @@ use std::{
     time::Duration,
 };
 
-pub use allow_rule::{allow_rule, allow_rule_with_trusted_checker};
+pub use allow_rule::{
+    AllowRuleScope, allow_rule, allow_rule_scoped_with_trusted_checker,
+    allow_rule_with_trusted_checker, prune_expired_allow_rules,
+};
 pub use bind::{bind, bind_all};
 use cli::USAGE;
 pub use cli::cli;
@@ -38,7 +41,7 @@ pub use start::{
     ObservedVersions, observe_agent_versions, preflight, start, start_with_pacing,
     start_with_stagger,
 };
-pub use status::{TeamStatus, format_compact, status, status_with_trusted_checker};
+pub use status::{RoleStatus, TeamStatus, format_compact, status, status_with_trusted_checker};
 pub use stop::stop;
 pub use tabs::rename_tabs;
 

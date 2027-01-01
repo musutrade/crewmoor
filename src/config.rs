@@ -5,6 +5,21 @@ use std::path::PathBuf;
 /// Antigravity CLI per-session auto-compaction threshold override environment variable.
 pub const ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 
+/// Role workspace write policy (`read_write` default or `read_only` for audit roles).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMode {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+}
+
+impl WorkspaceMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::ReadWrite
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Runtime {

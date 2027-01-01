@@ -78,6 +78,12 @@ pub struct Role {
     /// Antigravity-only per-session `AGY_CLI_AUTO_COMPACT_OVERRIDE` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_override: Option<String>,
+    /// Workspace write policy (`read_write` default or `read_only` for audit roles).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::config::WorkspaceMode::is_default"
+    )]
+    pub workspace_mode: crate::config::WorkspaceMode,
 }
 /// Placement the dispatcher's launch returns for the later roles of the same team.
 #[derive(Default)]

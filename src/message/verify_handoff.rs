@@ -104,6 +104,9 @@ pub fn verify_message_handoff(message: &Message) -> Result<HandoffVerification> 
 pub fn verify_handoff(claim: &HandoffClaim) -> HandoffVerification {
     let mut checks = Vec::new();
     let git = verify_git_claims(claim, &mut checks);
+    if claim.workspace_mode == crate::config::WorkspaceMode::ReadOnly {
+        verify_read_only_workspace(&git.repo, &mut checks);
+    }
     verify_evidence_files(&git.repo, &claim.evidence_files, &mut checks);
     verify_gate_checks(&git, claim, &mut checks);
     let overall = aggregate_overall(claim, &checks);
@@ -117,6 +120,29 @@ pub fn verify_handoff(claim: &HandoffClaim) -> HandoffVerification {
         business_completion: "unknown",
         note: VERIFY_NOTE,
         checks,
+    }
+}
+
+fn verify_read_only_workspace(repo: &Path, checks: &mut Vec<FactCheck>) {
+    match git_output(repo, &["status", "--porcelain"]) {
+        Ok(out) if out.is_empty() => push_check(
+            checks,
+            "workspace_read_only",
+            VerificationStatus::Verified,
+            "read_only worktree has zero dirty or untracked writes",
+        ),
+        Ok(_) => push_check(
+            checks,
+            "workspace_read_only",
+            VerificationStatus::Mismatch,
+            "read_only worktree has dirty or untracked writes",
+        ),
+        Err(detail) => push_check(
+            checks,
+            "workspace_read_only",
+            VerificationStatus::Mismatch,
+            format!("cannot verify read_only worktree cleanliness: {detail}"),
+        ),
     }
 }
 
@@ -383,17 +409,30 @@ fn resolve_safe_path(repo: &Path, raw: &str) -> std::result::Result<PathBuf, Str
 /// verifies `S_ISREG` and size cap, and streams bytes into pure-Rust SHA-256.
 pub(crate) fn hash_regular_file_nofollow(path: &Path) -> std::result::Result<String, String> {
     let mut file = open_regular_nofollow(path)?;
+    hash_open_file(&mut file)
+}
+
+/// Streams an already-opened regular file descriptor into pure-Rust SHA-256 under the size cap.
+pub(crate) fn hash_open_file(file: &mut File) -> std::result::Result<String, String> {
+    hash_open_file_capped(file, MAX_EVIDENCE_FILE_BYTES)
+}
+
+/// Streams an already-opened regular file descriptor into pure-Rust SHA-256 under `max_bytes`.
+pub(crate) fn hash_open_file_capped(
+    file: &mut File,
+    max_bytes: u64,
+) -> std::result::Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     let mut total = 0u64;
     loop {
-        let n = read_retry_eintr(&mut file, &mut buf).map_err(|e| format!("read error: {e}"))?;
+        let n = read_retry_eintr(file, &mut buf).map_err(|e| format!("read error: {e}"))?;
         if n == 0 {
             break;
         }
         total = total.saturating_add(n as u64);
-        if total > MAX_EVIDENCE_FILE_BYTES {
-            return Err(format!("file exceeds {MAX_EVIDENCE_FILE_BYTES} bytes"));
+        if total > max_bytes {
+            return Err(format!("file exceeds {max_bytes} bytes"));
         }
         hasher.update(&buf[..n]);
     }
@@ -411,6 +450,13 @@ fn read_retry_eintr(src: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 pub(crate) fn open_regular_nofollow(path: &Path) -> std::result::Result<File, String> {
+    open_regular_nofollow_capped(path, MAX_EVIDENCE_FILE_BYTES)
+}
+
+pub(crate) fn open_regular_nofollow_capped(
+    path: &Path,
+    max_bytes: u64,
+) -> std::result::Result<File, String> {
     #[cfg(target_os = "linux")]
     {
         let cpath = CString::new(path.as_os_str().as_bytes())
@@ -423,11 +469,11 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> std::result::Result<File, St
         }
         // SAFETY: `raw` is a freshly opened valid file descriptor.
         let file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
-        verify_regular_fd(path, file)
+        verify_regular_fd(path, file, max_bytes)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = path;
+        let _ = (path, max_bytes);
         Err("nofollow regular-file verification requires Linux".into())
     }
 }
@@ -441,7 +487,7 @@ fn format_open_error(path: &Path, err: io::Error) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn verify_regular_fd(path: &Path, file: File) -> std::result::Result<File, String> {
+fn verify_regular_fd(path: &Path, file: File, max_bytes: u64) -> std::result::Result<File, String> {
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
@@ -451,9 +497,9 @@ fn verify_regular_fd(path: &Path, file: File) -> std::result::Result<File, Strin
             path.display()
         ));
     }
-    if meta.len() > MAX_EVIDENCE_FILE_BYTES {
+    if meta.len() > max_bytes {
         return Err(format!(
-            "file exceeds {MAX_EVIDENCE_FILE_BYTES} bytes: {}",
+            "file exceeds {max_bytes} bytes: {}",
             path.display()
         ));
     }

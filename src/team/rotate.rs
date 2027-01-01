@@ -32,6 +32,8 @@ const OPTIONAL_ROLE_FILES: &[&str] = &[
     "initial-prompt.sent",
     "tool-policy.json",
     "tool-policy-claude-settings.json",
+    "allow-rules.audit.jsonl",
+    "allow-rules.scoped.json",
 ];
 
 struct RotateOptions {
@@ -149,6 +151,7 @@ where
     let prep = prepare_rotation(team, spec, dir)?;
     let stop_result = stop_old_worker(&prep, dir, ops.operate)?;
     let archive_dir = archive_generation(dir, &prep)?;
+    let _ = super::allow_rule::converge_on_rotate(dir, &prep.team, &prep.spec.role, &archive_dir)?;
     let observed = resolve_observed(&prep.spec, options.observed);
     let (result, record) = launch_replacement(
         dir,

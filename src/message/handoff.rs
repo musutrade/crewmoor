@@ -87,6 +87,11 @@ pub struct HandoffClaim {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gate_checks: Vec<GateCheckClaim>,
     pub verdict: HandoffVerdict,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::config::WorkspaceMode::is_default"
+    )]
+    pub workspace_mode: crate::config::WorkspaceMode,
 }
 
 impl HandoffClaim {

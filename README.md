@@ -42,6 +42,9 @@ Existing sessions are not imported into this workflow.
 | `crewmoor team` | Generate factual config, start/stop a team, bind workers, inspect read-only `status`, `rotate`, `compact`, `constraint`, `allow-rule`, `rename-tabs` |
 | `crewmoor message` | Bind pairs, `send` (file or `-` stdin, optional `--verify-handoff`), read-only `query` receipts, `reconcile` orphan Antigravity tickets, objective `verify-handoff`, attach `source` |
 | `crewmoor trace` | Zero-write, lock-free, FIFO-safe causal timeline across all roles, `receipts.jsonl`, `events.jsonl`, and `rotations/` (`--compact`, `--json`, `--sanitize`) |
+| `crewmoor project` | Validate versioned `.crewmoor/project.json` repository workflow contracts (`validate PATH [--json]`) |
+| `crewmoor batch` | Atomic `prepare` (isolated per-worktree git excludes + automatic rollback), zero-write `check`, and guarded `disband` |
+| `crewmoor trust-check` | Cross-component SHA-256, fd-inode, and protocol trust handshake across `crewmoor`, `tool-rule-hook`, and `crewmoor-rattle-authority` |
 | `crewmoor feedback` | Register instances, ingest `hook` events, inspect `show` / `show --summary`, `repair` journals, write local `report`, manage `hooks` |
 | `crewmoor issue` | Assign a GitHub Issue, check completion, fetch next |
 | `crewmoor app-target` | Generate an `app-target.toml` from a running herdr-core |
@@ -82,8 +85,14 @@ crewmoor team start /absolute/team.toml /absolute/state
 # Use the returned team_dir; bind one worker or all unbound workers at once.
 crewmoor team bind /absolute/state/teams/sample-team worker
 crewmoor team bind /absolute/state/teams/sample-team --all
-# Add an exact targeted allow-list entry for a guarded role (syncing active session_store if set):
-TOOL_RULE_HOOK_EXECUTABLE=/absolute/bin/tool-rule-hook crewmoor team allow-rule /absolute/state/teams/sample-team worker -- cargo test --locked --test team
+# Add an exact targeted allow-list entry for a guarded role (optional scoped audit/expiry/rotate convergence):
+TOOL_RULE_HOOK_EXECUTABLE=/absolute/bin/tool-rule-hook crewmoor team allow-rule /absolute/state/teams/sample-team worker --reason "targeted check" --for-message req-001 --until-rotate -- cargo test --locked --test team
+# Validate repository contract, manage atomic batches, and verify cross-component trust anchors:
+crewmoor project validate /absolute/repo/.crewmoor/project.json --json
+crewmoor batch prepare /absolute/batch-spec.json --json
+crewmoor batch check /absolute/batch-dir --json
+crewmoor batch disband /absolute/batch-dir --json
+crewmoor trust-check --compact
 # Zero-write read-only team status snapshot:
 crewmoor team status /absolute/state/teams/sample-team --compact
 # Rotate one worker to a fresh session (preserving history) or compact an idle role:

@@ -43,6 +43,13 @@ pub struct RoleStatus {
     pub role: String,
     pub is_dispatcher: bool,
     pub agent: AgentKind,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::config::WorkspaceMode::is_default"
+    )]
+    pub workspace_mode: crate::config::WorkspaceMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_read_only_clean: Option<bool>,
     pub agent_state: &'static str,
     pub instance: Option<String>,
     pub launch: LaunchSummary,
@@ -446,10 +453,13 @@ fn inspect_role(
         &mut errors,
     );
     let captured = build_dispatcher_facts(role.role == team.dispatcher, &context, &launch, session);
+    let workspace_read_only_clean = inspect_read_only_workspace(role, &mut errors);
     let status = RoleStatus {
         role: role.role.clone(),
         is_dispatcher: role.role == team.dispatcher,
         agent: role.agent.clone(),
+        workspace_mode: role.workspace_mode,
+        workspace_read_only_clean,
         agent_state: "unknown",
         instance: context.map(|ctx| ctx.instance),
         launch,
@@ -461,6 +471,44 @@ fn inspect_role(
         errors,
     };
     (status, captured)
+}
+
+fn inspect_read_only_workspace(role: &Role, errors: &mut Vec<RoleFailure>) -> Option<bool> {
+    if role.workspace_mode != crate::config::WorkspaceMode::ReadOnly {
+        return None;
+    }
+    match check_git_clean(&role.cwd) {
+        Ok(true) => Some(true),
+        Ok(false) => {
+            push_ro_error(
+                errors,
+                "read_only role worktree has dirty or untracked writes".into(),
+            );
+            Some(false)
+        }
+        Err(msg) => {
+            push_ro_error(errors, msg);
+            Some(false)
+        }
+    }
+}
+
+fn check_git_clean(cwd: &Path) -> std::result::Result<bool, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(cwd).args(["status", "--porcelain"]);
+    let out = crate::transport::output_piped(&mut cmd, std::time::Duration::from_secs(5))
+        .map_err(|err| format!("git status failed: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("git status exited with {}", out.status));
+    }
+    Ok(out.stdout.is_empty())
+}
+
+fn push_ro_error(errors: &mut Vec<RoleFailure>, error: String) {
+    errors.push(RoleFailure {
+        stage: "workspace_read_only",
+        error,
+    });
 }
 
 fn build_dispatcher_facts(
