@@ -4,7 +4,8 @@
 //! JSONL log scoped to the binding's exact team and endpoint instances. Queries are strictly
 //! read-only: zero writes, zero lock files, zero container/Hook calls, and FIFO-safe.
 use super::{
-    Binding, Message, NotStarted, PostSubmitError, Receipt, SUBMISSION_UNCONFIRMED, SubmissionError,
+    Binding, HandoffKind, HandoffVerdict, Message, NotStarted, PostSubmitError, Receipt,
+    SUBMISSION_UNCONFIRMED, SubmissionError, VerificationStatus,
 };
 use crate::{
     Result, config,
@@ -71,6 +72,12 @@ pub struct ReceiptRecord {
     pub transport: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_kind: Option<HandoffKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_verdict: Option<HandoffVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_verification: Option<VerificationStatus>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -146,6 +153,12 @@ pub struct ReceiptEntry {
     pub transport: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_kind: Option<HandoffKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_verdict: Option<HandoffVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_verification: Option<VerificationStatus>,
 }
 
 impl From<ReceiptRecord> for ReceiptEntry {
@@ -159,6 +172,9 @@ impl From<ReceiptRecord> for ReceiptEntry {
             delivery: record.delivery,
             transport: record.transport,
             failure_kind: record.failure_kind,
+            handoff_kind: record.handoff_kind,
+            handoff_verdict: record.handoff_verdict,
+            handoff_verification: record.handoff_verification,
         }
     }
 }
@@ -219,6 +235,9 @@ pub(crate) fn record_ticket_revoked(
         delivery: DeliveryStatus::TicketRevoked,
         transport: None,
         failure_kind: Some("orphan_ticket_revoked".into()),
+        handoff_kind: None,
+        handoff_verdict: None,
+        handoff_verification: None,
     };
     append_record(binding_path, &record)
 }
@@ -232,6 +251,11 @@ fn build_record(
         return Ok(None);
     }
     let (delivery, transport, failure_kind) = classify_outcome(result)?;
+    let handoff_verification = result
+        .as_ref()
+        .ok()
+        .and_then(|r| r.handoff_verification.as_ref())
+        .map(|v| v.overall);
     Ok(Some(ReceiptRecord {
         recorded_ms: now_ms()?,
         team: binding.team.clone(),
@@ -244,6 +268,9 @@ fn build_record(
         delivery,
         transport,
         failure_kind,
+        handoff_kind: message.handoff.as_ref().map(|h| h.kind),
+        handoff_verdict: message.handoff.as_ref().map(|h| h.verdict),
+        handoff_verification,
     }))
 }
 

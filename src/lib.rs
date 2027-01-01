@@ -18,6 +18,7 @@ pub mod project;
 pub mod record;
 pub mod team;
 pub mod tool_policy;
+pub mod trace;
 pub mod transport;
 pub mod tui;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

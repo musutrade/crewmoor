@@ -292,7 +292,7 @@ fn run_operate(
     }
     Record::load(&record.root)
 }
-const TOP_USAGE: &str = "usage: crewmoor <command> [args]\n\ncommands:\n  launch CONFIG STATE    launch one Agent container\n  inspect STATE          observe a recorded launch\n  stop STATE             stop a recorded launch\n  team ...               generate/start/status/bind/rotate/stop/compact/constraint/allow-rule/rename-tabs\n  message ...            bind/send/query/reconcile/source team messages\n  feedback ...           register/hook/show/repair/report/hooks\n  issue ...              assign/next/current/done GitHub issues\n  app-target ...         generate an App/core target file\n  tool-policy ...        verify role tool-rule-hook context\n  --version              print version\n  --help, -h             print this help";
+const TOP_USAGE: &str = "usage: crewmoor <command> [args]\n\ncommands:\n  launch CONFIG STATE    launch one Agent container\n  inspect STATE          observe a recorded launch\n  stop STATE             stop a recorded launch\n  team ...               generate/start/status/bind/rotate/stop/compact/constraint/allow-rule/rename-tabs\n  message ...            bind/send/query/reconcile/verify-handoff/source team messages\n  trace TEAM_DIR         zero-write read-only causal timeline across roles and rotations\n  feedback ...           register/hook/show/repair/report/hooks\n  issue ...              assign/next/current/done GitHub issues\n  app-target ...         generate an App/core target file\n  tool-policy ...        verify role tool-rule-hook context\n  --version              print version\n  --help, -h             print this help";
 
 pub(crate) fn print_help(args: &[String], usage: &str) -> bool {
     if let [flag] = args
@@ -314,6 +314,7 @@ pub fn cli(args: &[String]) -> Result<()> {
         "message" => crate::message::cli(rest),
         "team" => crate::team::cli(rest),
         "tool-policy" => crate::tool_policy::cli(rest),
+        "trace" => crate::trace::cli(rest),
         _ => lifecycle_cli(args),
     }
 }

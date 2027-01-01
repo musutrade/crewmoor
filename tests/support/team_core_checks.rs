@@ -234,6 +234,7 @@ fn report() -> Message {
         to: "lead".into(),
         reply_to: None,
         content: "synthetic".into(),
+        handoff: None,
     }
 }
 

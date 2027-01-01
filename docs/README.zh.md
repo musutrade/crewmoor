@@ -39,7 +39,8 @@ dispatcher 使用固定 worker binding 派工并接收回报，只设这一层�
 | 子命令 | 职责 |
 |---|---|
 | `crewmoor team` | 发现配置事实、启动/停止团队、绑定 worker、零写入 `status`、受控换班 `rotate`、`compact`、`constraint`、`allow-rule`、`rename-tabs` |
-| `crewmoor message` | 绑定通道、`send`（文件或 `-` stdin 直传）、零写入 `query` 回执、`reconcile` 撤销孤儿 Antigravity 票据、`source` |
+| `crewmoor message` | 绑定通道、`send`（文件或 `-` stdin 直传，可选 `--verify-handoff`）、零写入 `query` 回执、`reconcile` 撤销孤儿 Antigravity 票据、客观验真 `verify-handoff`、`source` |
+| `crewmoor trace` | 零写入、零建锁、FIFO 安全的统一因果时间线，跨角色归并 `receipts.jsonl`、`events.jsonl` 与 `rotations/`（支持 `--compact` / `--json` / `--sanitize`） |
 | `crewmoor feedback` | 注册实例、处理 `hook`、查看 `show` / `show --summary`、`repair` 修复损坏日志、本地 `report`、管理 `hooks` |
 | `crewmoor issue` | 分配 GitHub Issue，查询完成状态，取下一项 |
 | `crewmoor app-target` | 从运行中的 herdr-core 生成 `app-target.toml` |
@@ -138,9 +139,11 @@ printf '%s\n' '{"id":"request-001","from":"lead","to":"worker","reply_to":null,"
   crewmoor message send --compact /absolute/state/teams/sample-team/roles/worker/binding.json -
 # 或传消息 JSON 文件：
 crewmoor message send /absolute/state/teams/sample-team/roles/worker/binding.json /absolute/request.json
-# 零写入回执查询与安全撤销孤儿 Antigravity 票据：
+# 零写入回执查询、安全撤销孤儿 Antigravity 票据、交接客观验真与统一因果时间线：
 crewmoor message query --compact -- /absolute/state/teams/sample-team/roles/worker/binding.json request-001
 crewmoor message reconcile --compact -- /absolute/state/teams/sample-team/roles/worker/binding.json request-001
+crewmoor message verify-handoff --compact /absolute/handoff-message.json
+crewmoor trace /absolute/state/teams/sample-team --compact --sanitize
 ```
 
 dispatcher 创建平铺请求，例如

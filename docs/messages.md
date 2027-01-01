@@ -778,3 +778,48 @@ uncertain delivery and the public CLI. These are not real Agent exchanges.
 The separately coordinated real core exchange is recorded in
 [Issue #11 acceptance](issue-evidence-index.md#issue-11); current App version is
 unknown and GUI observation is a separate untested path.
+
+## Typed handoff claims, objective verification, and `crewmoor trace` (Issue #144)
+
+`Message` accepts an optional backward-compatible `handoff` object while
+preserving ordinary plain-text `Message` payloads (`handoff` omitted) and
+keeping system notices strictly isolated (`feedback_view` notices never carry or
+render business handoff claims):
+
+- `kind`: `dev_handoff` | `audit_verdict` | `release_receipt`
+- `repo`, `base_sha`, `head_sha`: target local git repository and commit range
+- `evidence_files`: `[{ path, sha256 }]`
+- `gate_checks`: `[{ name, command, scope, exit_code, log_path?, log_sha256? }]`
+- `verdict`: `pass` | `fail` | `blocked`
+
+Run deterministic local/git fact verification without any LLM judge or
+auto-rejection:
+
+```text
+crewmoor message verify-handoff [--compact|--json] [--fail-on-mismatch] (MESSAGE|-)
+crewmoor message send [--compact|--json] [--verify-handoff] BINDING (MESSAGE|-)
+```
+
+Verification checks commit existence and ancestry (`base_sha` ancestor of
+`head_sha`), opens every declared evidence file and gate log with
+`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (rejecting symlinks and FIFOs
+without blocking) and compares SHA-256 digests, and checks CRAP/diff gate
+commands and scopes against `base_sha..head_sha` (catching `--base HEAD` and
+shrunk commit ranges). Results honestly report `verified`, `mismatch`, or
+`unverified` with `business_completion: "unknown"`; ordinary `message send`
+attaches objective verification facts to `Receipt` without auto-rejecting, while
+`--verify-handoff` opts into pre-submit refusal on non-`verified` claims.
+
+To inspect a whole team's causal history across roles and `team rotate`
+generations without writing any files or acquiring locks:
+
+```text
+crewmoor trace TEAM_DIR [--compact|--json] [--sanitize]
+```
+
+`crewmoor trace` stitches `roles/<role>/binding.json.receipts.jsonl`, archived
+`roles/<role>/rotations/<seq>/` generations, and
+`<feedback_registry>/instances/<instance>/events.jsonl` in monotonic causal
+order (`message_id -> reply_to -> native_hook -> ticket_revoked -> rotation`),
+skipping symlinks/FIFOs safely with warnings and strictly preserving
+`business_completion: "unknown"` and `agent_state: "unknown"`.

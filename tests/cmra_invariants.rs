@@ -671,6 +671,7 @@ fn compact_failure_classification_and_send_outcome_bijection() {
         to: "worker".into(),
         reply_to: None,
         content: "hello".into(),
+        handoff: None,
     };
     let unconf = message::format_send_error(&msg, "failed; do not automatically resend");
     assert!(unconf.contains("结果未确认"), "{unconf}");

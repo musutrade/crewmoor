@@ -2,7 +2,7 @@ use super::{Binding, Message, Native};
 use crate::{Result, feedback::model::write_new};
 use std::{fs, io::Read, path::Path};
 
-const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) | query [--compact|--json] [--] BINDING MESSAGE_ID | reconcile [--compact|--json] [--] BINDING MESSAGE_ID | source BINDING TEAM_DIR";
+const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) [--verify-handoff] | query [--compact|--json] [--] BINDING MESSAGE_ID | reconcile [--compact|--json] [--] BINDING MESSAGE_ID | verify-handoff [--compact|--json] [--fail-on-mismatch] (MESSAGE|-) | source BINDING TEAM_DIR";
 /// Upper bound on raw stdin JSON bytes; accommodates a worst-case `\uXXXX`-escaped
 /// 16,384-byte UTF-8 `content` plus metadata while preventing unbounded memory reads.
 const MAX_STDIN_MESSAGE_BYTES: usize = 256 * 1024;
@@ -20,6 +20,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Result<()> {
         "send" => send_args(rest),
         "query" => query_args(rest),
         "reconcile" => reconcile_args(rest),
+        "verify-handoff" => verify_handoff_args(rest),
         "source" => source_args(rest),
         _ => Err(USAGE.into()),
     }
@@ -37,25 +38,32 @@ fn source_args(args: &[String]) -> Result<()> {
     source(binding, dir)
 }
 fn send_args(args: &[String]) -> Result<()> {
-    let (compact, binding, message) = match args {
-        [binding, message] => (false, binding.as_str(), message.as_str()),
-        [first, second, third] => parse_flagged_send(first, second, third)?,
-        _ => return Err(USAGE.into()),
+    let mut mode: Option<bool> = None;
+    let mut verify = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        feed_send_arg(arg, &mut mode, &mut verify, &mut positional)?;
+    }
+    let [binding, message] = positional.as_slice() else {
+        return Err(USAGE.into());
     };
-    send(binding, message, compact)
+    send(binding, message, mode.unwrap_or(false), verify)
 }
-fn parse_flagged_send<'a>(
-    first: &'a str,
-    second: &'a str,
-    third: &'a str,
-) -> Result<(bool, &'a str, &'a str)> {
-    if let Some(compact) = send_format_flag(first) {
-        return Ok((compact, second, third));
+fn feed_send_arg<'a>(
+    arg: &'a str,
+    mode: &mut Option<bool>,
+    verify: &mut bool,
+    positional: &mut Vec<&'a str>,
+) -> Result<()> {
+    if let Some(compact) = send_format_flag(arg) {
+        return set_format_mode(mode, compact, "send");
     }
-    if let Some(compact) = send_format_flag(third) {
-        return Ok((compact, first, second));
+    if arg == "--verify-handoff" {
+        *verify = true;
+        return Ok(());
     }
-    Err(USAGE.into())
+    positional.push(arg);
+    Ok(())
 }
 fn send_format_flag(flag: &str) -> Option<bool> {
     match flag {
@@ -72,12 +80,75 @@ fn bind(config: &str, binding: &str) -> Result<()> {
     write_new(binding, &serde_json::to_vec_pretty(&result)?)?;
     print(&result)
 }
-fn send(binding_path: &str, message: &str, compact: bool) -> Result<()> {
+fn send(binding_path: &str, message: &str, compact: bool, verify: bool) -> Result<()> {
     let path = Path::new(binding_path);
     let binding = super::receipt::load_binding_readonly(path)?;
     let message = read_message(message)?;
+    if verify {
+        require_verified_handoff(&message)?;
+    }
     let result = super::send_with_receipts(path, &binding, &message, &Native);
     emit_send(&message, result, compact)
+}
+fn require_verified_handoff(message: &Message) -> Result<()> {
+    let report = super::verify_message_handoff(message)?;
+    if report.overall != super::VerificationStatus::Verified {
+        return Err(format!(
+            "handoff verification did not pass ({}): {}",
+            report.overall,
+            super::format_verification_compact(&report)
+        )
+        .into());
+    }
+    Ok(())
+}
+fn verify_handoff_args(args: &[String]) -> Result<()> {
+    let (compact, fail_on_mismatch, source) = parse_verify_args(args)?;
+    let message = read_message(source)?;
+    let report = super::verify_message_handoff(&message)?;
+    emit_verify_handoff(&report, compact)?;
+    if fail_on_mismatch && report.overall != super::VerificationStatus::Verified {
+        return Err(format!("handoff verification status: {}", report.overall).into());
+    }
+    Ok(())
+}
+fn parse_verify_args(args: &[String]) -> Result<(bool, bool, &str)> {
+    let mut mode: Option<bool> = None;
+    let mut fail_on_mismatch = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        feed_verify_arg(arg, &mut mode, &mut fail_on_mismatch, &mut positional)?;
+    }
+    let [source] = positional.as_slice() else {
+        return Err(USAGE.into());
+    };
+    Ok((mode.unwrap_or(false), fail_on_mismatch, source))
+}
+fn feed_verify_arg<'a>(
+    arg: &'a str,
+    mode: &mut Option<bool>,
+    fail_on_mismatch: &mut bool,
+    positional: &mut Vec<&'a str>,
+) -> Result<()> {
+    if let Some(compact) = send_format_flag(arg) {
+        return set_format_mode(mode, compact, "verify-handoff");
+    }
+    if arg == "--fail-on-mismatch" {
+        *fail_on_mismatch = true;
+        return Ok(());
+    }
+    if arg != "-" && arg.starts_with('-') {
+        return Err(format!("unknown verify-handoff option: {arg}").into());
+    }
+    positional.push(arg);
+    Ok(())
+}
+fn emit_verify_handoff(report: &super::HandoffVerification, compact: bool) -> Result<()> {
+    if compact {
+        println!("{}", super::format_verification_compact(report));
+        return Ok(());
+    }
+    print(report)
 }
 fn query_args(args: &[String]) -> Result<()> {
     let (compact, binding_path, message_id) = parse_format_args("query", args)?;
