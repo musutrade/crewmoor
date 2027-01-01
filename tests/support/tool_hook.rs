@@ -89,12 +89,25 @@ fn check_simulated_failure(store_dir: &Path, cmd: &str, op: &str) -> crewmoor::R
 fn execute_session_op(store_dir: &Path, host: &str, op: &str) -> crewmoor::Result<Value> {
     let req = read_stdin_json()?;
     let key = session_key(host, &req)?;
+    let _lock = lock_store(store_dir)?;
     let mut store = load_store(store_dir)?;
     let output = run_session_op(op, &mut store, &key, &req)?;
     if op != "session-show" {
         save_store(store_dir, &store)?;
     }
     Ok(output)
+}
+
+fn lock_store(dir: &Path) -> crewmoor::Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("bindings.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn parse_session_op(cmd: &str) -> (&'static str, &str) {

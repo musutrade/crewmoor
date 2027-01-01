@@ -21,10 +21,20 @@ pub(crate) struct SessionState {
     pub rules: Option<PathBuf>,
     #[serde(default)]
     pub directory: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub verifier: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub policy: Option<Value>,
+}
+
+/// Preserve explicit JSON `null` as `Some(Value::Null)` while omitted fields stay `None`.
+fn deserialize_present_value<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// Bind a Codex session in `tool-rule-hook`'s plugin store before the first business message.
@@ -254,6 +264,9 @@ fn check_existing_verifier(existing: &SessionState, guard: &Guard, config: &Conf
     let Some(actual) = &existing.verifier else {
         return Ok(());
     };
+    if guard.verifier.is_none() {
+        return require_null(actual, "verifier");
+    }
     let expected = expected_verifier(guard, config)?;
     if *actual != expected {
         return Err("Codex session store binding verifier differs from role configuration".into());
@@ -266,13 +279,25 @@ fn check_existing_policy(existing: &SessionState, guard: &Guard) -> Result<()> {
         return Ok(());
     };
     let Some(rules_path) = guard.rules.as_deref() else {
-        return Err("Codex session store binding policy differs from unrestricted role".into());
+        return require_null(actual, "policy");
     };
+    if actual.is_null() {
+        return Err(
+            "Codex session store binding policy snapshot is null; differs from rules file".into(),
+        );
+    }
     let disk: Value = serde_json::from_slice(&std::fs::read(rules_path)?)?;
     if !policy_matches_disk(actual, &disk) {
         return Err("Codex session store binding policy snapshot differs from rules file".into());
     }
     Ok(())
+}
+
+fn require_null(actual: &Value, field: &str) -> Result<()> {
+    if actual.is_null() {
+        return Ok(());
+    }
+    Err(format!("Codex session store binding {field} differs from unrestricted role").into())
 }
 
 fn policy_matches_disk(stored: &Value, disk: &Value) -> bool {
@@ -522,5 +547,48 @@ mod tests {
         finish_codex_bind(&guard, &config, "s1", Ok(())).unwrap();
         assert!(finish_codex_bind(&guard, &config, "s1", Err("boom".into())).is_err());
         finish_codex_bind(&guard, &config, "s1", Err("session already bound".into())).unwrap();
+
+        // Explicit JSON null verifier/policy must be rejected when guard expects verifier/rules.
+        let mut strict_guard = guard.clone();
+        strict_guard.verifier = Some(PathBuf::from("/bin/true"));
+        let mut strict_cfg = config.clone();
+        strict_cfg.feedback_instance = Some("inst-1".into());
+        let null_verifier: SessionState = serde_json::from_value(json!({
+            "revision": 1, "ended": false, "rules": strict_guard.rules,
+            "directory": dir.path(), "verifier": null, "policy": base,
+        }))
+        .unwrap();
+        assert_eq!(null_verifier.verifier, Some(Value::Null));
+        let verr = check_existing_codex(&null_verifier, &strict_guard, &strict_cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(verr.contains("verifier differs"), "{verr}");
+
+        let null_policy: SessionState = serde_json::from_value(json!({
+            "revision": 1, "ended": false, "rules": guard.rules,
+            "directory": dir.path(), "verifier": null, "policy": null,
+        }))
+        .unwrap();
+        assert_eq!(null_policy.policy, Some(Value::Null));
+        let perr = check_existing_codex(&null_policy, &guard, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(perr.contains("policy snapshot is null"), "{perr}");
+
+        // Unrestricted guard accepts explicit null verifier/policy and rejects non-null values.
+        let mut open_guard = guard.clone();
+        open_guard.rules = None;
+        let open_null: SessionState = serde_json::from_value(json!({
+            "revision": 1, "ended": false, "rules": null,
+            "directory": dir.path(), "verifier": null, "policy": null,
+        }))
+        .unwrap();
+        check_existing_codex(&open_null, &open_guard, &config).unwrap();
+        let open_nonnull: SessionState = serde_json::from_value(json!({
+            "revision": 1, "ended": false, "rules": null,
+            "directory": dir.path(), "verifier": {"argv": ["/x"]}, "policy": null,
+        }))
+        .unwrap();
+        assert!(check_existing_codex(&open_nonnull, &open_guard, &config).is_err());
     }
 }

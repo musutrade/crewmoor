@@ -3025,13 +3025,84 @@ fn codex_session_store_defers_initial_prompt_until_bind_and_verifies_reuse_field
     let err = team::bind(&dir, "audit", &Native).unwrap_err().to_string();
     assert!(err.contains("verifier differs"), "{err}");
 
-    // Clean store -> bind delivers deferred prompts once and marks initial-prompt.sent.
+    // Explicit JSON null verifier or policy -> team bind must refuse (not treat null as omitted).
+    let null_ver = json!({"bindings": { &audit_key: {
+        "scope": "audit-codex", "session": "audit-codex",
+        "directory": setup.base(),
+        "verifier": null,
+        "rules": setup.base().join("external-rules.json"), "revision": 1, "ended": false
+    }}});
+    fs::write(setup.store().join("bindings.json"), null_ver.to_string()).unwrap();
+    let err = team::bind(&dir, "audit", &Native).unwrap_err().to_string();
+    assert!(err.contains("verifier differs"), "{err}");
+
+    let null_pol = json!({"bindings": { &audit_key: {
+        "scope": "audit-codex", "session": "audit-codex",
+        "directory": setup.base(),
+        "policy": null,
+        "rules": setup.base().join("external-rules.json"), "revision": 1, "ended": false
+    }}});
+    fs::write(setup.store().join("bindings.json"), null_pol.to_string()).unwrap();
+    let err = team::bind(&dir, "audit", &Native).unwrap_err().to_string();
+    assert!(err.contains("policy snapshot is null"), "{err}");
+
+    // Clean store -> concurrent binds of dev and audit serialize shared dispatcher prompt delivery
+    // under roles/lead/operation.lock so lead receives its deferred initial_prompt exactly once.
     fs::remove_file(setup.store().join("bindings.json")).unwrap();
-    team::bind(&dir, "dev", &Native).unwrap();
+    let lead_handle = Record::load(&team::launch_root(&dir, "lead"))
+        .unwrap()
+        .handle
+        .unwrap();
+    struct SlowPromptTransport {
+        lead_handle: String,
+        lead_prompts: std::sync::atomic::AtomicUsize,
+    }
+    impl message::Transport for SlowPromptTransport {
+        fn call(&self, config: &message::Config, args: &[String]) -> crewmoor::Result<Value> {
+            if args.first().map(String::as_str) == Some("agent")
+                && args.get(1).map(String::as_str) == Some("prompt")
+                && args.get(2).map(String::as_str) == Some(self.lead_handle.as_str())
+            {
+                self.lead_prompts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Native.call(config, args)
+        }
+    }
+    let transport = std::sync::Arc::new(SlowPromptTransport {
+        lead_handle,
+        lead_prompts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let t_dev = {
+        let d = dir.clone();
+        let tr = std::sync::Arc::clone(&transport);
+        let b = std::sync::Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            b.wait();
+            team::bind(&d, "dev", tr.as_ref()).map_err(|e| e.to_string())
+        })
+    };
+    let t_audit = {
+        let d = dir.clone();
+        let tr = std::sync::Arc::clone(&transport);
+        let b = std::sync::Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            b.wait();
+            team::bind(&d, "audit", tr.as_ref()).map_err(|e| e.to_string())
+        })
+    };
+    t_dev.join().unwrap().unwrap();
+    t_audit.join().unwrap().unwrap();
     assert!(dir.join("roles/lead/initial-prompt.sent").is_file());
-    assert!(!dir.join("roles/audit/initial-prompt.sent").is_file());
-    team::bind(&dir, "audit", &Native).unwrap();
     assert!(dir.join("roles/audit/initial-prompt.sent").is_file());
+    assert_eq!(
+        transport
+            .lead_prompts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 }
 
 #[test]

@@ -102,9 +102,26 @@ fn deliver_deferred_codex_prompts(
     binding: &Binding,
     transport: &impl Transport,
 ) -> Result<()> {
-    for member in [&binding.dispatcher, &binding.worker] {
-        super::prompt::deliver_bound_codex_prompt(dir, binding, member, transport)?;
-    }
+    deliver_dispatcher_codex_prompt(dir, binding, transport)?;
+    super::prompt::deliver_bound_codex_prompt(dir, binding, &binding.worker, transport)?;
+    Ok(())
+}
+fn deliver_dispatcher_codex_prompt(
+    dir: &Path,
+    binding: &Binding,
+    transport: &impl Transport,
+) -> Result<()> {
+    let role = &binding.dispatcher.context.registration.role;
+    let root = role_dir(dir, role);
+    let _lock = if root.is_dir() {
+        Some(crate::record::Lock::acquire(
+            &root,
+            std::time::Duration::from_secs(5),
+        )?)
+    } else {
+        None
+    };
+    super::prompt::deliver_bound_codex_prompt(dir, binding, &binding.dispatcher, transport)?;
     Ok(())
 }
 fn prepare_binding(
