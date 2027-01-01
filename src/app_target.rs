@@ -1,11 +1,7 @@
 //! Read-only helper that generates an app-target.toml from a running herdr-core instance.
 use crate::{Result, app, config::Runtime};
 use serde_json::Value;
-use std::{
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: crewmoor app-target generate [--socket PATH] [--output PATH]";
 
@@ -126,13 +122,8 @@ fn append_spaces(out: &mut String, machine: &str, doc: &Value) {
 pub(crate) fn write_output(output: &Option<PathBuf>, content: &str) -> Result<()> {
     match output {
         Some(path) => {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
+            crate::fs_util::write_new_atomic_synced(path, content.as_bytes())
                 .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-            f.write_all(content.as_bytes())?;
             println!("written: {}", path.display());
         }
         None => print!("{content}"),

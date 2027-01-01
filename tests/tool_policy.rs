@@ -585,3 +585,34 @@ fn codex_session_store_skips_cli_hook_and_env_injection_and_rejects_opencode_fie
     bad_guard_cfg.tool_guard.as_mut().unwrap().session_scope = Some("realm".into());
     assert!(bad_guard_cfg.validate().is_err());
 }
+
+#[test]
+fn codex_session_store_keeps_c_validation_and_defers_initial_prompt_out_of_launch_argv() {
+    let fixture = Fixture::new(AgentKind::Codex);
+    let root = fixture.directory.path();
+    let store = root.join("codex-store");
+    fs::create_dir(&store).unwrap();
+    let mut policy = rule_selection::policy(root, &AgentKind::Codex);
+    policy.session_store = Some(store);
+
+    // -c features.hooks=false must still be rejected when session_store is enabled.
+    let mut disabled = fixture.config.clone();
+    disabled.agent_args = vec!["-c".into(), "features.hooks=false".into()];
+    assert!(
+        tool_policy::prepare(&disabled, &policy, &root.join("bad-c"), &fixture.context).is_err()
+    );
+
+    // Valid Codex session_store config with initial_prompt omits initial_prompt from startup argv.
+    let prep = root.join("good-store");
+    fs::create_dir(&prep).unwrap();
+    let guard = tool_policy::prepare(&fixture.config, &policy, &prep, &fixture.context).unwrap();
+    let mut cfg = fixture.config.clone();
+    cfg.tool_guard = Some(guard);
+    cfg.initial_prompt = Some("do not run before bind".into());
+    cfg.validate().unwrap();
+    assert!(!cfg.argv().iter().any(|arg| arg == "do not run before bind"));
+
+    // Config::validate also rejects -c features.hooks=false on a Codex session_store guard.
+    cfg.agent_args = vec!["-c".into(), "features.hooks=false".into()];
+    assert!(cfg.validate().is_err());
+}

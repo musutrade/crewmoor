@@ -188,12 +188,20 @@ impl Ticket {
 }
 
 fn write_staging(staging: &Path, pending: &Pending) -> Result<()> {
+    let bytes = serde_json::to_vec(pending)?;
+    if bytes.len() as u64 > INPUT_LIMIT {
+        return Err(format!(
+            "Antigravity pending ticket exceeds {INPUT_LIMIT} byte limit ({} bytes)",
+            bytes.len()
+        )
+        .into());
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(staging)?;
-    file.write_all(&serde_json::to_vec(pending)?)?;
+    file.write_all(&bytes)?;
     Ok(())
 }
 
@@ -238,7 +246,8 @@ pub(super) fn sweep(directory: &Path) {
 }
 
 /// Check whether `instance` currently has any unclaimed `.pending` ticket.
-/// Unreadable or malformed `.pending` files return an error rather than falsely reporting none.
+/// Corrupt, oversized, unreadable, or non-regular files in shared `agy-tickets/` are skipped
+/// with a stderr warning so one bad file cannot break unrelated teams sharing the registry.
 pub(crate) fn has_pending_tickets(registry: &Path, instance: &str) -> Result<bool> {
     let entries = match fs::read_dir(registry.join(TICKET_DIRECTORY)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -249,32 +258,42 @@ pub(crate) fn has_pending_tickets(registry: &Path, instance: &str) -> Result<boo
 
 fn scan_pending_entries(entries: fs::ReadDir, instance: &str) -> Result<bool> {
     for entry in entries {
-        if is_instance_pending(&entry?.path(), instance)? {
+        let path = entry?.path();
+        if let Some(pending) = read_scannable_pending(&path)
+            && pending.recipient_instance == instance
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn is_instance_pending(path: &Path, instance: &str) -> Result<bool> {
+/// Read one `.pending` entry during a shared-directory scan, skipping and logging any corrupt,
+/// oversized, unreadable, or non-regular file so unrelated teams remain isolated.
+pub(super) fn read_scannable_pending(path: &Path) -> Option<Pending> {
     if !path
         .extension()
         .is_some_and(|extension| extension == PENDING)
     {
-        return Ok(false);
+        return None;
     }
-    if !pending_is_regular(path)? {
-        return Ok(false);
+    match read_checked_pending(path) {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!(
+                "crewmoor warning: skipping corrupt or unreadable pending ticket {}: {error}",
+                path.display()
+            );
+            None
+        }
     }
-    open_pending_match(path, instance)
 }
 
-fn open_pending_match(path: &Path, instance: &str) -> Result<bool> {
-    match fs::File::open(path) {
-        Ok(file) => parse_pending_match(file, instance),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+fn read_checked_pending(path: &Path) -> Result<Option<Pending>> {
+    if !pending_is_regular(path)? {
+        return Ok(None);
     }
+    read_pending_if_present(path)
 }
 
 pub(super) fn pending_is_regular(path: &Path) -> Result<bool> {
@@ -292,16 +311,9 @@ fn require_pending_regular(meta: &fs::Metadata) -> Result<bool> {
     Ok(true)
 }
 
-fn parse_pending_match(file: fs::File, instance: &str) -> Result<bool> {
-    let bytes = crate::fs_util::read_bounded(file, INPUT_LIMIT, "ticket")?;
-    let pending: Pending = serde_json::from_slice(&bytes)?;
-    Ok(pending.recipient_instance == instance)
-}
-
 /// Revoke every unclaimed ticket addressed to `instance`, e.g. when its team stops.
 /// Returns how many pending tickets were withdrawn; a claimed ticket is never touched.
-/// Unreadable, malformed or unremovable `.pending` files are reported as an error after
-/// attempting all remaining pending entries.
+/// Unrelated corrupt/unreadable/non-regular `.pending` files are skipped with a stderr warning.
 pub fn revoke_instance(registry: &Path, instance: &str) -> Result<usize> {
     let entries = match fs::read_dir(registry.join(TICKET_DIRECTORY)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -335,13 +347,7 @@ fn revoke_entries(entries: fs::ReadDir, instance: &str) -> (usize, Vec<String>) 
 }
 
 fn revoke_entry(path: &Path, instance: &str) -> Result<bool> {
-    if !path
-        .extension()
-        .is_some_and(|extension| extension == PENDING)
-    {
-        return Ok(false);
-    }
-    let Some(pending) = read_pending_if_present(path)? else {
+    let Some(pending) = read_scannable_pending(path) else {
         return Ok(false);
     };
     if pending.recipient_instance != instance {

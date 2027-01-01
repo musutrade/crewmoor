@@ -181,15 +181,15 @@ fn exchange(run: &Run, team: &Team, p: &prompts::Paths) -> Result<()> {
     prompt(run, team, "worker", "prompt-worker", &prompts::worker(p))?;
     let work = run.work.clone();
     let done = |name: &str| work.join(name).exists();
-    let report = run.wait("worker-report", LONG, || done("worker-report.exit"))?;
+    let sent = run.wait("worker-send", LONG, || done("worker-send.exit"))?;
     let reply = run.wait("lead-reply", LONG, || done("lead-reply.exit"))?;
-    let received = run.wait("worker-received", LONG, || done("worker-received.json"))?;
+    let received = run.wait("worker-received", LONG, || done("worker-received.txt"))?;
     run.save(
         "journal-after-exchange.json",
         &json!({"worker":team.journal("worker")?}),
     )?;
-    if !(report && reply && received) {
-        return Err("report/reply exchange incomplete; see work/".into());
+    if !(sent && reply && received) {
+        return Err("send/reply exchange incomplete; see work/".into());
     }
     Ok(())
 }
@@ -279,8 +279,8 @@ fn clear(run: &Run, team: &Team, p: &prompts::Paths, binding: &str) -> Result<()
         team.journal("worker").is_ok_and(|j| hook(&j))
     })?;
     let work = run.work.clone();
-    run.wait("report-after-clear", LONG, || {
-        work.join("worker-report-after-clear.exit").exists()
+    run.wait("send-after-clear", LONG, || {
+        work.join("worker-send-after-clear.exit").exists()
     })?;
     let (code, error) = probe(
         run,

@@ -94,16 +94,35 @@ fn existing_workspace(r: &Record, runner: &impl Runner, id: &str) -> Result<()> 
     }
     Ok(())
 }
+const HOST_SKIPPED_EMPTY_VARS: &[&str] = &[
+    "HERDR_SOCKET_PATH",
+    "HERDR_SESSION",
+    "HERDR_PANE_ID",
+    "HERDR_TAB_ID",
+    "HERDR_WORKSPACE_ID",
+    "HERDR_ENV",
+    "OSC7577_TOKEN",
+    // Empty TOOL_RULE_HOOK_* values trigger strict selection in `optional-hook`.
+    "TOOL_RULE_HOOK_RULES",
+    "TOOL_RULE_HOOK_CONTEXT",
+    "TOOL_RULE_HOOK_VERIFY",
+];
 /// Role environment shared by workspace and tab creation.
 fn env_args(r: &Record) -> Vec<String> {
     let mut args = Vec::new();
+    let guard_env = role_guard_env(r);
+    if r.config.host.is_some() {
+        append_host_marker_clears(r, &guard_env, &mut args);
+    }
     if let Some(instance) = &r.config.feedback_instance {
         args.extend([
             "--env".into(),
             format!("{}={instance}", crate::feedback::INSTANCE_ENV),
         ]);
     }
-    append_guard_env(r, &mut args);
+    for (key, value) in guard_env {
+        args.extend(["--env".into(), format!("{key}={value}")]);
+    }
     if let Some(value) = &r.config.auto_compact_override {
         args.extend([
             "--env".into(),
@@ -118,14 +137,31 @@ fn env_args(r: &Record) -> Vec<String> {
     }
     args
 }
-fn append_guard_env(r: &Record, args: &mut Vec<String>) {
-    if let Some(guard) = &r.config.tool_guard
-        && r.config.agent != crate::config::AgentKind::OpenCode
-    {
-        for (key, value) in guard.environment() {
-            args.extend(["--env".into(), format!("{key}={value}")]);
-        }
+fn role_guard_env(r: &Record) -> Vec<(String, String)> {
+    let Some(guard) = &r.config.tool_guard else {
+        return Vec::new();
+    };
+    if r.config.agent == crate::config::AgentKind::OpenCode {
+        return Vec::new();
     }
+    guard.environment()
+}
+fn append_host_marker_clears(r: &Record, guard_env: &[(String, String)], args: &mut Vec<String>) {
+    for &key in crate::app::CHILD_MARKERS {
+        if keep_host_marker(r, guard_env, key) {
+            continue;
+        }
+        args.extend(["--env".into(), format!("{key}=")]);
+    }
+}
+fn keep_host_marker(r: &Record, guard_env: &[(String, String)], key: &str) -> bool {
+    HOST_SKIPPED_EMPTY_VARS.contains(&key)
+        || (key == crate::feedback::INSTANCE_ENV && r.config.feedback_instance.is_some())
+        || (key == crate::config::ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV
+            && r.config.auto_compact_override.is_some())
+        || (key == crate::opencode::prepare::LAUNCH_ENV
+            && r.config.agent == crate::config::AgentKind::OpenCode)
+        || guard_env.iter().any(|(name, _)| name == key)
 }
 pub fn workspace_args(r: &Record) -> Vec<String> {
     let mut args = strings(&["workspace", "create", "--cwd"]);

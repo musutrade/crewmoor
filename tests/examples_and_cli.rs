@@ -432,7 +432,8 @@ import json, os, pathlib, shutil, sys
 args = sys.argv[1:]
 if args[:2] == ["app-target", "generate"]:
     out = pathlib.Path(args[args.index("--output") + 1])
-    out.write_text('session = "default"\n', encoding="utf-8")
+    sock = args[args.index("--socket") + 1] if "--socket" in args else ""
+    out.write_text(f'session = "default"\nsocket = "{sock}"\n', encoding="utf-8")
 elif args[:2] == ["team", "generate"]:
     if os.environ.get("MOCK_FAIL_GENERATE") == "1":
         sys.stderr.write("simulated team generate failure\n")
@@ -452,8 +453,15 @@ elif args[:2] == ["feedback", "show"]:
         sys.exit(1)
     if mode == "context_registration":
         print(json.dumps({"context": {"registration": {"native_session_id": "codex-reg-1"}}, "events": []}))
+    elif mode == "rejected_first":
+        print(json.dumps({
+            "events": [
+                {"source": "session-rejected", "event": "SessionStart", "native_session_id": "foreign-ses"},
+                {"source": "native-hook", "event": "SessionStart", "native_session_id": "codex-ses-1"},
+            ]
+        }))
     else:
-        print(json.dumps({"events": [{"event": "SessionStart", "native_session_id": "codex-ses-1"}]}))
+        print(json.dumps({"native_session": "codex-ses-1", "events": [{"source": "native-hook", "event": "SessionStart", "native_session_id": "codex-ses-1"}]}))
 else:
     sys.exit(1)
 "#,
@@ -519,10 +527,21 @@ fn assert_prepared_batch(manifest: &serde_json::Value, batch_dir: &Path) {
     assert!(template.contains("session_store ="));
     assert!(template.contains("改动范围 CRAP 校验"));
     assert!(template.contains("NotificationTimeoutSeconds"));
+    // Codex audit role must not receive Antigravity-only tool restriction text.
+    let audit_section = template.split("role = \"audit\"").nth(1).unwrap();
+    let audit_prompt_line = audit_section
+        .lines()
+        .find(|line| line.starts_with("initial_prompt = "))
+        .unwrap();
+    assert!(
+        !audit_prompt_line.contains("invoke_subagent"),
+        "Codex audit prompt should not contain Antigravity-only restriction: {audit_prompt_line}"
+    );
     assert!(batch_dir.join("worktrees/dev/.agents/hooks.json").is_file());
     let brief = fs::read_to_string(batch_dir.join("brief.md")).unwrap();
     assert!(brief.contains("开发交接必验 CRAP"));
     assert!(brief.contains("防无声卡死双端规程"));
+    assert!(brief.contains("不会被终端消息或 `CM-` 票据自动取消"));
     assert!(brief.contains("message send --compact \"$BINDING\" -"));
     assert!(brief.contains("强制卡点 1"));
     assert!(brief.contains("强制卡点 2"));
@@ -718,6 +737,28 @@ fn assert_disband_rejects_modified_hook(
     assert!(hook_path.is_file());
     assert!(!stop_log.exists());
     fs::write(&hook_path, original).unwrap();
+
+    // Tampered exclude_path pointing outside git info/exclude must be rejected in preflight.
+    let meta_path = batch_dir.join("config/batch-meta.json");
+    let orig_meta = fs::read_to_string(&meta_path).unwrap();
+    let mut bad_ex: serde_json::Value = serde_json::from_str(&orig_meta).unwrap();
+    if let Some(first) = bad_ex["hook_records"]
+        .as_array_mut()
+        .and_then(|a| a.first_mut())
+    {
+        first["added_exclude"] = serde_json::json!(true);
+        first["exclude_path"] = serde_json::json!(batch_dir.join("brief.md"));
+    }
+    fs::write(&meta_path, serde_json::to_string_pretty(&bad_ex).unwrap()).unwrap();
+    let out_ex = env.run_disband(team_dir, batch_dir, &envs);
+    assert!(!out_ex.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_ex.stderr).contains("does not match git info/exclude"),
+        "{}",
+        String::from_utf8_lossy(&out_ex.stderr)
+    );
+    assert!(!stop_log.exists());
+    fs::write(&meta_path, &orig_meta).unwrap();
 }
 
 fn assert_disband_rejects_feedback_failure(env: &ScriptEnv, team_dir: &Path, batch_dir: &Path) {
@@ -865,13 +906,80 @@ fn assert_prepare_hook_edge_cases(env: &ScriptEnv, root: &Path) {
         &fs::read(root.join("fg-state/batches/fg122/config/batch-meta.json")).unwrap(),
     )
     .unwrap();
+    assert_eq!(partial_meta["status"], "rolled_back");
+    assert!(!root.join("fg-state/batches/fg122/worktrees/dev").exists());
+    let br_out = Command::new("git")
+        .args([
+            "-C",
+            fail_repo.to_str().unwrap(),
+            "branch",
+            "--list",
+            "feat/fg-122",
+        ])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&br_out.stdout).trim().is_empty());
+    let ex_text = fs::read_to_string(fail_repo.join(".git/info/exclude")).unwrap_or_default();
+    assert!(!ex_text.lines().any(|line| line == ".agents/hooks.json"));
+
+    // Non-default HC_TERMINAL_SOCKET must flow into app-target generate --socket and command_hint,
+    // and {{ROLE_CWD}} placeholders in extra_entries/extra_allow must be substituted.
+    fs::create_dir_all(fail_repo.join(".crewmoor")).unwrap();
+    fs::write(
+        fail_repo.join(".crewmoor/project.json"),
+        serde_json::json!({
+            "restricted_rules_overrides": {
+                "extra_entries": [{"argv": ["{{ROLE_CWD}}/scripts/deny.sh"], "label": "deny"}],
+                "extra_allow": [["{{ROLE_CWD}}/scripts/deny.sh", "--safe"]]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git_ok(&fail_repo, &["add", ".crewmoor/project.json"]);
+    git_ok(&fail_repo, &["commit", "-q", "-m", "project contract"]);
+    let custom_sock = "/run/user/9999/herdr-core/custom.sock";
+    let ok_out = Command::new("python3")
+        .arg("-B")
+        .arg(&env.prepare)
+        .args(["--repo", fail_repo.to_str().unwrap()])
+        .args([
+            "--issue",
+            "122",
+            "--batch",
+            "sk122",
+            "--branch",
+            "feat/sk-122",
+        ])
+        .args(["--profile", "local", "--runtime", "core"])
+        .args(["--crewmoor", env.crewmoor.to_str().unwrap()])
+        .args(["--checker", env.checker.to_str().unwrap()])
+        .args(["--codex-store", env.codex_store.to_str().unwrap()])
+        .args(["--state-root", root.join("sk-state").to_str().unwrap()])
+        .args(["--issue-json-file", issue.to_str().unwrap()])
+        .env("HC_TERMINAL_ID", "t99")
+        .env("HC_TERMINAL_SOCKET", custom_sock)
+        .output()
+        .unwrap();
     assert!(
-        partial_meta["hook_records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["added_exclude"] == true)
+        ok_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_out.stderr)
     );
+    let sk_manifest: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert!(
+        sk_manifest["contact"]["command_hint"]
+            .as_str()
+            .unwrap()
+            .contains(custom_sock)
+    );
+    let app_target_text =
+        fs::read_to_string(root.join("sk-state/batches/sk122/config/app-target.toml")).unwrap();
+    assert!(app_target_text.contains(custom_sock), "{app_target_text}");
+    let dev_rules_text =
+        fs::read_to_string(root.join("sk-state/batches/sk122/rules/dev.json")).unwrap();
+    assert!(!dev_rules_text.contains("{{ROLE_CWD}}"), "{dev_rules_text}");
+    assert!(dev_rules_text.contains("worktrees/dev/scripts/deny.sh"));
 }
 
 fn assert_prepare_profiles_and_issue_mismatch(env: &ScriptEnv, root: &Path) {
@@ -1031,6 +1139,8 @@ fn assert_status_script_outputs(script: &Path, team_dir: &Path) {
     );
     let table = String::from_utf8_lossy(&table_out.stdout);
     assert!(table.contains("ROLE"), "{table}");
+    assert!(table.contains("CONTEXT"), "{table}");
+    assert!(table.contains("ctx=unknown"), "{table}");
     assert!(table.contains("lead"), "{table}");
     assert!(table.contains("lead-s1"), "{table}");
 

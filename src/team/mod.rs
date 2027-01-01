@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-pub use allow_rule::allow_rule;
+pub use allow_rule::{allow_rule, allow_rule_with_trusted_checker};
 pub use bind::{bind, bind_all};
 use cli::USAGE;
 pub use cli::cli;

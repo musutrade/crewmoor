@@ -1,12 +1,21 @@
 # Readable forwarded feedback
 
 Native system forwarding (`SessionEnd`, `session-rejected` halt, and OpenCode
-`permission.*`/`form.*` SSE events) delivers a slim compact single-line JSON envelope
-with an explicit `feedback_view`. System notices omit `recipient_constraints`, omit
-empty/default fields (`reply_to`, `summary`, `system_halt_notification: false`), and
-place a brief label (`"SessionEnd"`, `"halt: Stop"`, `"permission.asked"`) in
-`message.content` instead of duplicating the structured fact as escaped JSON.
-Read `feedback_view.fact` for the structured record, and `message` for its id and roles:
+`permission.*`/`form.*` SSE events) delivers a human-readable system notice
+(`【CrewMoor 系统通知】from → to · <event>`) followed by one compact structured
+`事实：{...}` line carrying `feedback_view.fact`. System notices omit
+`recipient_constraints`, omit empty/default fields (`reply_to`, `summary`,
+`system_halt_notification: false`), and place a brief label (`"SessionEnd"`,
+`"halt: Stop"`, `"permission.asked"`) in `message.content` instead of
+duplicating the structured fact as escaped JSON:
+
+```text
+【CrewMoor 系统通知】worker → lead · SessionEnd
+事实：{"agent":"codex","feedback_instance":"worker-instance","record":{"event":"SessionEnd","native":{},"native_session_id":"worker-session","received_ms":1793836800000,"source":"native-hook"}}
+```
+
+The `Receipt` JSON returned by internal forwarding preserves the structured
+`feedback_view` object (`version: 1`) alongside `message`:
 
 ```json
 {
@@ -35,61 +44,49 @@ Read `feedback_view.fact` for the structured record, and `message` for its id an
 ```
 
 This is an expanded shape example for documentation, not literal wire or a
-real receipt. Actual wire has no formatting newlines. The fact is serialized from
-the exact record returned by this append, not from the latest journal entry. It does
-not expose the original unfiltered Hook input. Halt notices include
-`"system_halt_notification": true`; non-halt notices omit that field. `Stop` events
-stay in the local journal (`feedback show` / zero-write `feedback show --summary`,
-and team-wide `crewmoor team status`) and are not forwarded. This view adds no
-dispatch, completion decision or recovery behavior.
+real receipt. The fact is serialized from the exact record returned by this
+append, not from the latest journal entry. It does not expose the original
+unfiltered Hook input. Halt notices include `"system_halt_notification": true`;
+non-halt notices omit that field. `Stop` events stay in the local journal
+(`feedback show` / zero-write `feedback show --summary`, and team-wide
+`crewmoor team status`) and are not forwarded. This view adds no dispatch,
+completion decision or recovery behavior.
 
 ## Version and compatibility
 
-`feedback_view.version = 1` identifies this additive presentation extension.
-`feedback_view.fact` is an object equal to the JSON value in the legacy
-`message.content`. The old String content, message fields and team association
-remain available with their existing semantics. Keeping both copies costs extra
-prompt bytes and leaves the escaped legacy content visible below the readable
-object; readers can use the first object without unpacking that string.
+`feedback_view.version = 1` identifies this structured system-notice
+presentation. `message.content` carries a concise event label while
+`feedback_view.fact` carries the structured record object without duplicating
+escaped JSON inside `message.content`. The `message send` input schema is
+unchanged and still accepts only its existing flat fields, including String
+content.
 
-Consumers selecting `team` and `message` can keep using the existing content.
-Consumers that reject unknown envelope fields must add the optional
-`feedback_view` field before consuming these updated feedback envelopes; such
-strict consumers are not automatically compatible. A migrating reader should
-use the view only when its version is understood, and otherwise retain the
-legacy message path. There is no new legacy-output switch. Saved old envelopes
-without a view remain valid. The `message send` input schema is unchanged and
-still accepts only its existing flat fields, including String content.
+Only the native feedback producer requests a `feedback_view`. Ordinary
+`message send` and the public Rust `message::send` do not parse or inspect
+content for JSON, even when it resembles a feedback fact, a view, malformed
+JSON or plain text; they render the standard body-first human-readable team
+message (`【CrewMoor】from → to`) with no `feedback_view`.
 
-Only the feedback producer requests a view. Ordinary `message send` and the
-public Rust `message::send` do not parse or inspect content for JSON, even when
-it resembles a feedback fact, a view, malformed JSON or plain text. They keep
-their compact envelope with no `feedback_view`. The copied fact is data: a
-JSON-looking authored summary stays a summary String.
-
-The same serialized feedback envelope is sent through the existing TUI
-`agent prompt` or core `terminal.send`; routing, session checks, halt routing,
-native parameters and single-attempt submission semantics are unchanged.
-Receipts include that same view, but `transport: accepted` still proves only
-native acceptance. Actual dispatcher receipt and readability require a real
-recipient's confirmation. Serialization/fixture tests cannot prove that.
+The rendered notice is sent through the existing TUI `agent prompt`, core
+`terminal.send`, Antigravity `PreInvocation` ticket injection, or OpenCode
+native session prompt; routing, session checks, halt routing, native parameters
+and single-attempt submission semantics are unchanged. Receipts include that
+same view, but `transport: accepted` still proves only native acceptance.
+Actual dispatcher receipt requires a real recipient's confirmation.
 
 ## Choice of layer
 
-Pretty-printing only the previous envelope leaves its nested JSON escaped.
-Changing every content to an object would change ordinary text semantics, while
-guessing a feedback type from JSON-looking content would misclassify text.
-The explicit feedback presentation preserves the legacy fact and ordinary
-message schema, with the additive-field migration and duplicate-byte tradeoff
-described above. It requires no container changes or recipient-side decoder.
+Separating ordinary business messages from producer-constructed `feedback_view`
+system notices guarantees that business text containing JSON or notice-like
+headings can never masquerade as a system halt or Hook event, while keeping
+delivered prompts readable without container changes or recipient-side decoders.
 
-`tests/feedback_forward.rs` checks complete-view equality, literal Chinese,
-quotes, backslashes, newlines, JSON-looking and invalid/nonstructured summaries.
-`tests/feedback_hook_forward.rs` checks the same view equality on native Hook
-and halt paths. `tests/message.rs` verifies ordinary content is never decoded;
-`tests/core_message.rs` checks authored and Hook views with the existing native
-core send parameters. These are synthetic tests. Actual receipt evidence is
-kept with the task's batch records, outside this documentation.
+`tests/feedback_hook_forward.rs` checks `feedback_view` rendering on native
+Hook `SessionEnd` and halt paths; `tests/message.rs` verifies ordinary content
+is never decoded as a system notice; `tests/core_message.rs` checks Hook views
+and ordinary messages with native core send parameters. These are synthetic
+tests. Actual receipt evidence is kept with the task's batch records, outside
+this documentation.
 
 ## Read-only diagnostic matrix (Issue #26)
 

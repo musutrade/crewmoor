@@ -73,20 +73,21 @@ fn bind(config: &str, binding: &str) -> Result<()> {
     print(&result)
 }
 fn send(binding_path: &str, message: &str, compact: bool) -> Result<()> {
-    let binding: Binding = serde_json::from_slice(&fs::read(binding_path)?)?;
+    let path = Path::new(binding_path);
+    let binding = super::receipt::load_binding_readonly(path)?;
     let message = read_message(message)?;
-    let result = super::send_with_receipts(Path::new(binding_path), &binding, &message, &Native);
+    let result = super::send_with_receipts(path, &binding, &message, &Native);
     emit_send(&message, result, compact)
 }
 fn query_args(args: &[String]) -> Result<()> {
-    let (compact, binding_path, message_id) = parse_query_args(args)?;
+    let (compact, binding_path, message_id) = parse_format_args("query", args)?;
     let path = Path::new(binding_path);
     let binding = super::receipt::load_binding_readonly(path)?;
     let report = super::receipt::query(path, &binding, message_id)?;
     emit_query(&report, compact)
 }
 fn reconcile_args(args: &[String]) -> Result<()> {
-    let (compact, binding_path, message_id) = parse_query_args(args)?;
+    let (compact, binding_path, message_id) = parse_format_args("reconcile", args)?;
     let path = Path::new(binding_path);
     let binding = super::receipt::load_binding_readonly(path)?;
     let report = super::reconcile(path, &binding, message_id, &Native)?;
@@ -100,6 +101,7 @@ fn emit_reconcile(report: &super::ReconcileReport, compact: bool) -> Result<()> 
     print(report)
 }
 struct QueryParser<'a> {
+    subcommand: &'a str,
     mode: Option<bool>,
     literal: bool,
     positional: Vec<&'a str>,
@@ -118,17 +120,21 @@ impl<'a> QueryParser<'a> {
     }
     fn feed_option_or_pos(&mut self, arg: &'a str) -> Result<()> {
         if let Some(compact) = send_format_flag(arg) {
-            return set_query_mode(&mut self.mode, compact);
+            return set_format_mode(&mut self.mode, compact, self.subcommand);
         }
         if arg.starts_with('-') {
-            return Err(format!("unknown query option: {arg}").into());
+            return Err(format!("unknown {} option: {arg}", self.subcommand).into());
         }
         self.positional.push(arg);
         Ok(())
     }
 }
-fn parse_query_args(args: &[String]) -> Result<(bool, &str, &str)> {
+fn parse_format_args<'a>(
+    subcommand: &'a str,
+    args: &'a [String],
+) -> Result<(bool, &'a str, &'a str)> {
     let mut parser = QueryParser {
+        subcommand,
         mode: None,
         literal: false,
         positional: Vec::new(),
@@ -141,9 +147,11 @@ fn parse_query_args(args: &[String]) -> Result<(bool, &str, &str)> {
     };
     Ok((parser.mode.unwrap_or(false), binding, message_id))
 }
-fn set_query_mode(mode: &mut Option<bool>, compact: bool) -> Result<()> {
+fn set_format_mode(mode: &mut Option<bool>, compact: bool, subcommand: &str) -> Result<()> {
     if mode.is_some() {
-        return Err("conflicting or duplicate format option for message query".into());
+        return Err(
+            format!("conflicting or duplicate format option for message {subcommand}").into(),
+        );
     }
     *mode = Some(compact);
     Ok(())
@@ -163,7 +171,18 @@ fn read_message_bytes(source: &str) -> Result<Vec<u8>> {
     if source == "-" {
         return read_stdin_bytes(std::io::stdin().lock());
     }
-    Ok(fs::read(source)?)
+    read_message_file(Path::new(source))
+}
+fn read_message_file(path: &Path) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(format!("message input is not a regular file: {}", path.display()).into());
+    }
+    crate::fs_util::read_bounded(
+        fs::File::open(path)?,
+        MAX_STDIN_MESSAGE_BYTES as u64,
+        "message file input",
+    )
 }
 fn read_stdin_bytes(reader: impl Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -253,5 +272,35 @@ mod tests {
 
         let io_err = read_stdin_bytes(FailingReader).unwrap_err().to_string();
         assert!(io_err.contains("broken stdin"), "{io_err}");
+    }
+
+    #[test]
+    fn read_message_file_rejects_fifo_and_oversized_and_reconcile_errors_name_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("msg.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let fifo_err = read_message_file(&fifo).unwrap_err().to_string();
+        assert!(fifo_err.contains("not a regular file"), "{fifo_err}");
+
+        let huge = dir.path().join("huge.json");
+        fs::write(&huge, vec![b'a'; MAX_STDIN_MESSAGE_BYTES + 1]).unwrap();
+        let huge_err = read_message_file(&huge).unwrap_err().to_string();
+        assert!(huge_err.contains("exceeds"), "{huge_err}");
+
+        let bad_opt = parse_format_args("reconcile", &["--bogus".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(bad_opt.contains("unknown reconcile option"), "{bad_opt}");
+        let dup_opt = parse_format_args(
+            "reconcile",
+            &["--compact".into(), "--json".into(), "b".into(), "id".into()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(dup_opt.contains("for message reconcile"), "{dup_opt}");
     }
 }

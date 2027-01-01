@@ -446,7 +446,8 @@ mod tests {
     }
 
     #[test]
-    fn revoke_instance_reports_malformed_pending_while_revoking_valid_ones() {
+    fn revoke_instance_skips_malformed_pending_while_revoking_valid_ones_and_rejects_oversized_write()
+     {
         let root = tempfile::tempdir().unwrap();
         let directory = ticket_directory(root.path()).unwrap();
         let valid = ticket(&directory, &"7".repeat(TOKEN_LENGTH));
@@ -454,10 +455,18 @@ mod tests {
         valid.publish(&pending("a", u64::MAX)).unwrap();
         other.publish(&pending("b", u64::MAX)).unwrap();
         fs::write(directory.join("junk.pending"), b"not json").unwrap();
-        let error = revoke_instance(root.path(), "a").unwrap_err().to_string();
-        assert!(error.contains("revocation incomplete"), "{error}");
+        assert_eq!(revoke_instance(root.path(), "a").unwrap(), 1);
         assert!(!valid.path(PENDING).exists());
         assert!(other.path(PENDING).exists());
+        assert!(!has_pending_tickets(root.path(), "a").unwrap());
+        assert!(has_pending_tickets(root.path(), "b").unwrap());
+
+        let huge_ticket = ticket(&directory, &"9".repeat(TOKEN_LENGTH));
+        let mut oversized = pending("a", u64::MAX);
+        oversized.envelope = "x".repeat(INPUT_LIMIT as usize + 64);
+        let err = huge_ticket.publish(&oversized).unwrap_err().to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(!huge_ticket.path(PENDING).exists());
     }
 
     #[test]

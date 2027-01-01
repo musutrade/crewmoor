@@ -17,17 +17,18 @@ impl Paths {
         })
     }
 }
-/// Sent once to the dispatcher before the worker reports.
+/// Sent once to the dispatcher before the worker sends its business handoff.
 pub fn lead(p: &Paths) -> String {
     format!(
         "Issue #15 smoke test, operator instruction. You are role `lead` (dispatcher). \
-Soon one JSON team message from role `worker` will arrive as a new prompt. When it arrives: \
-(1) save the exact JSON you received to {w}/lead-received.json; \
-(2) write {w}/lead-reply.json containing {{\"id\":\"smoke15-lead-reply-001\",\"from\":\"lead\",\
-\"to\":\"worker\",\"reply_to\":\"<message.id from the received JSON>\",\
-\"content\":\"lead received challenge {c}\"}}; \
-(3) run exactly once: {x} message send {b} {w}/lead-reply.json > {w}/lead-reply.out 2>&1; \
-echo $? > {w}/lead-reply.exit . Do not resend or retry. Until that message arrives, do nothing.",
+Soon one CrewMoor team message (`【CrewMoor】worker → lead`) will arrive as a new prompt. \
+When it arrives: (1) save the exact received message text to {w}/lead-received.txt; \
+(2) send one reply via stdin JSON with id `smoke15-lead-reply-001`, from `lead`, to `worker`, \
+reply_to equal to the received message id (`消息 <id>`), and content `lead received challenge {c}`: \
+printf '%s\\n' '{{\"id\":\"smoke15-lead-reply-001\",\"from\":\"lead\",\"to\":\"worker\",\
+\"reply_to\":\"smoke15-worker-msg-001\",\"content\":\"lead received challenge {c}\"}}' | \
+{x} message send --compact {b} - > {w}/lead-reply.out 2>&1; echo $? > {w}/lead-reply.exit . \
+Do not resend or retry. Until that message arrives, do nothing.",
         w = p.work,
         c = p.challenge,
         x = p.crewmoor,
@@ -42,10 +43,12 @@ pub fn worker_first() -> String {
 pub fn worker(p: &Paths) -> String {
     format!(
         "Issue #15 smoke test, operator instruction. You are role `worker`. Run exactly once: \
-{x} feedback report-to {b} \"$CODEX_THREAD_ID\" agent progress \"worker challenge {c}\" \
-> {w}/worker-report.out 2>&1; echo $? > {w}/worker-report.exit . \
-Then wait. When one JSON team message from `lead` arrives as a new prompt, save the exact JSON \
-you received to {w}/worker-received.json and do nothing else. Do not resend or retry.",
+printf '%s\\n' '{{\"id\":\"smoke15-worker-msg-001\",\"from\":\"worker\",\"to\":\"lead\",\
+\"reply_to\":null,\"content\":\"worker challenge {c}\"}}' | \
+{x} message send --compact {b} - > {w}/worker-send.out 2>&1; echo $? > {w}/worker-send.exit . \
+Then wait. When one CrewMoor team message from `lead` (`【CrewMoor】lead → worker`) arrives as \
+a new prompt, save the exact received message text to {w}/worker-received.txt and do nothing else. \
+Do not resend or retry.",
         w = p.work,
         c = p.challenge,
         x = p.crewmoor,
@@ -56,15 +59,47 @@ you received to {w}/worker-received.json and do nothing else. Do not resend or r
 pub fn after_compact() -> String {
     "Issue #15 smoke test: reply with the single word OK. Run no commands.".into()
 }
-/// Sent after /clear: the worker reports once more with its current session.
+/// Sent after /clear: the worker attempts one send after the session change.
 pub fn after_clear(p: &Paths) -> String {
     format!(
         "Issue #15 smoke test, operator instruction. Run exactly once: \
-{x} feedback report-to {b} \"$CODEX_THREAD_ID\" agent progress \"after clear\" \
-> {w}/worker-report-after-clear.out 2>&1; echo $? > {w}/worker-report-after-clear.exit ; \
+printf '%s\\n' '{{\"id\":\"smoke15-worker-after-clear\",\"from\":\"worker\",\"to\":\"lead\",\
+\"reply_to\":null,\"content\":\"after clear\"}}' | \
+{x} message send --compact {b} - > {w}/worker-send-after-clear.out 2>&1; \
+echo $? > {w}/worker-send-after-clear.exit ; \
 echo \"$CODEX_THREAD_ID\" > {w}/worker-thread-after-clear.txt . Do not retry.",
         w = p.work,
         x = p.crewmoor,
         b = p.binding,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_paths() -> Paths {
+        Paths {
+            crewmoor: "/opt/crewmoor".into(),
+            binding: "/state/roles/worker/binding.json".into(),
+            work: "/tmp/work".into(),
+            challenge: "abc-123".into(),
+        }
+    }
+
+    #[test]
+    fn prompts_use_current_message_send_and_readable_envelope_without_deleted_commands() {
+        let p = sample_paths();
+        for text in [lead(&p), worker(&p), after_clear(&p)] {
+            assert!(!text.contains("report-to"), "stale command in: {text}");
+            assert!(
+                text.contains("message send --compact"),
+                "missing current send command in: {text}"
+            );
+        }
+        assert!(lead(&p).contains("【CrewMoor】worker → lead"));
+        assert!(worker(&p).contains("【CrewMoor】lead → worker"));
+        assert!(!worker_first().is_empty());
+        assert!(!after_compact().is_empty());
+    }
 }

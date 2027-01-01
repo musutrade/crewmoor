@@ -13,7 +13,7 @@ pub use launch::{Guard, prepare};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 pub(crate) use store::{
-    SessionState, bind_codex, end_codex, query_session, update_rules_file, update_session,
+    SessionState, bind_codex, end_session, query_session, update_rules_file_fd, update_session_fd,
 };
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -80,10 +80,7 @@ impl Policy {
         if self.opencode_plugin.is_some() || self.session_scope.is_some() {
             return Err("Codex role cannot set opencode_plugin or session_scope".into());
         }
-        if self.session_store.is_none() {
-            codex::validate(args)?;
-        }
-        Ok(())
+        codex::validate(args)
     }
     fn validate_opencode(&self) -> Result<()> {
         if self.opencode_plugin.is_none()

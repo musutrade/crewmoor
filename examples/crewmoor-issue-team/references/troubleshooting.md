@@ -22,10 +22,10 @@ crewmoor feedback show REGISTRY INSTANCE --summary
 
 调度通过已核实的入口联系配置方，提交角色、完整命令、cwd、对应验收要求、必要性和拦截原文。业务角色不得自行改规则或绕过。
 
-配置方按 [交付档位与代理授权](delivery-profiles.json) 和 [工具规则](tool-policy.md) 核对授权，只调整该角色：直接执行单命令更新文件规则并同步活跃 `session_store`（Codex 或 OpenCode）：
+配置方按 [交付档位与代理授权](delivery-profiles.json) 和 [工具规则](tool-policy.md) 核对授权，只调整该角色：设置可信的 `TOOL_RULE_HOOK_EXECUTABLE` 锚点后，执行单命令更新文件规则并同步活跃 `session_store`（Codex 或 OpenCode）：
 
 ```bash
-crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>
+TOOL_RULE_HOOK_EXECUTABLE=/absolute/bin/tool-rule-hook crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] -- <ARGV...>
 ```
 
 Python 多命令脚本经核实需跳过源码静态扫描时附加 `--skip-source`。验证返回 JSON 中的 `rules`、`session_updated` 与 `revision` 并主动回复调度，包括失败或需要用户决定的情况。配置方不可用时报告用户并明确新联系人，不重启或收养已有会话。
@@ -42,7 +42,7 @@ Python 多命令脚本经核实需跳过源码静态扫描时附加 `--skip-sour
 - **需要保留当前会话压缩时**：对空闲角色运行 `crewmoor team compact TEAM_DIR ROLE`。调度处理 worker，调度自身在空闲前通知配置方代办，配置方反馈结果。命令会核对原生会话与最新 `Stop`，agy 还需明确报告 `fullyIdle: true` 且无待领票据。受理仅说明已提交，拒绝或结果不明时不强制重试。
 - **agy 异常输出**：若 agy 输出末尾空行持续增多，或出现 `<USER_REQUEST>`、`<ADDITIONAL_METADATA>` 等内部标签，暂停向该角色派工。不要把模型续写的 `CM-` 或 `<hc>` 文本当作收件证据。确认原生空闲后再按上面流程换班或压缩，核实会话和交接状态后继续。
 - **防无声卡死看门狗与后台任务复查（零守护进程、零 `sleep` 轮询）**：
-  1. **调度条件看门狗**：`dispatcher`（Antigravity）向 worker 派单准备结束本轮前，挂一次性原生定时器 `schedule(DurationSeconds=600~900, TimerCondition="any", Prompt=...)`（重型门禁/CI 设 `900~1200` 秒；禁 `CronExpression`/`IsDaemon`；收尾待解散前不挂或 `manage_task(kill)` 清理）。任何新消息到达会自动取消该定时器；仅当超时未收到任何消息时唤醒 `dispatcher` 执行零写入 `crewmoor team status TEAM_DIR --json` 与 `crewmoor message query`：
+  1. **调度条件看门狗**：`dispatcher`（Antigravity）向 worker 派单准备结束本轮前，挂一次性原生定时器 `schedule(DurationSeconds=600~900, TimerCondition="any", Prompt=...)`（重型门禁/CI 设 `900~1200` 秒；禁 `CronExpression`/`IsDaemon`）。**注意：`TimerCondition="any"` 仅会被子 agent 或后台任务消息自动取消，不会被终端注入的用户消息（含 `CM-` 票据）自动取消**；滞留看门狗会使最新 `Stop` 持续为 `fully_idle=false` 并阻塞外部 `crewmoor team compact`，因此收到 worker 回复后，以及进入卡点、压缩或解散待命前，**必须显式调用 `manage_task(kill)` 清理该轮定时器**。仅当超时未收到交接被唤醒时，执行零写入 `crewmoor team status TEAM_DIR --json` 与 `crewmoor message query`：
      - 若 worker 已 `halted`（`session-rejected`）或 `SessionEnd`：严禁继续发信，立即报配置方；
      - 若原消息 `unconfirmed`：严禁原样重发业务请求，先按 `#74` 查回执或报配置方；
      - 若 worker 仍 `not_halted`，但长时间挂在后台任务（`Stop` `fully_idle: false`）或早已空闲（`fully_idle: true` / Codex `Stop`）漏发交接：发送一条新 `id` 的简短进度核查消息敲醒 worker（让其 `manage_task(status/kill)` 自检或补发交接）并续挂一次 `schedule`；连续敲醒仍无响应则立即报配置方告警。

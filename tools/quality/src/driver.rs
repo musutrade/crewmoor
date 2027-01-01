@@ -273,7 +273,10 @@ fn compiler_sources() -> Result<Vec<PathBuf>> {
     ])
 }
 fn rustc_output(arg: &str) -> Result<String> {
-    let output = Command::new("rustc").arg(arg).output()?;
+    let output = Command::new("rustc")
+        .arg(arg)
+        .current_dir(root())
+        .output()?;
     if !output.status.success() {
         return Err("rustc identity query failed".into());
     }

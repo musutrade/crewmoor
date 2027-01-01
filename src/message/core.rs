@@ -142,7 +142,7 @@ fn verify_location(member: &Member, identity: &Identity, value: &Value) -> Resul
     if value["address"].as_str() != Some(&member.handle)
         || value["created_ms"].as_u64() != Some(identity.created_ms)
         || value["pid"].as_u64() != Some(u64::from(identity.process.pid))
-        || value["cwd"].as_str() != member.context.registration.cwd.to_str()
+        || !crate::core::same_cwd(value["cwd"].as_str(), &member.context.registration.cwd)
     {
         return Err("core terminal generation/process/location changed".into());
     }

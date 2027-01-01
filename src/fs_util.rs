@@ -18,7 +18,7 @@ pub(crate) fn write_new_atomic_synced(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn write_new_atomic_opt(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
-    let parent = path.parent().ok_or("target file has no parent directory")?;
+    let parent = parent_dir(path)?;
     let name = file_name(path)?;
     let staged = parent.join(format!(".{name}.{}", uuid::Uuid::new_v4().simple()));
     let written = write_staged(&staged, bytes, 0o600, sync);
@@ -30,6 +30,14 @@ fn write_new_atomic_opt(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let _ = fs::remove_file(&staged);
     linked?;
     sync_dir_if(parent, sync)
+}
+
+fn parent_dir(path: &Path) -> Result<&Path> {
+    let parent = path.parent().ok_or("target file has no parent directory")?;
+    if parent.as_os_str().is_empty() {
+        return Ok(Path::new("."));
+    }
+    Ok(parent)
 }
 
 /// Atomically replace `directory/file` via a unique sibling file with `0o600` permissions.

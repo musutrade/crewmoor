@@ -1,6 +1,6 @@
 {
-  "version": "hc 0.1.15",
-  "schema_sha256": "42b43a1bf63f87f785b5ad20a79e22484bd51f81bdca3729fde1a17e3f993ee3",
+  "version": "hc 0.1.23",
+  "schema_sha256": "7bc905ce0b0f8a1d36a2064db7a54ded631090253da1b6e5149a12bd5dee22fa",
   "contracts": {
     "CoreInfo": {
       "required": [
@@ -42,7 +42,9 @@
         "holder",
         "holders",
         "installed_by",
+        "keeps_running_after_logout",
         "live",
+        "logout_linger_user",
         "pid",
         "uptime_ms",
         "version"
@@ -69,6 +71,7 @@
         "die_with_parent",
         "exit_code",
         "finished_ms",
+        "first_message",
         "foreground",
         "identity",
         "keep",

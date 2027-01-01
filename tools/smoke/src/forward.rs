@@ -1,5 +1,7 @@
-//! The approved real acceptance sequence for #6 step 3: a bound worker's Hook Stop is
-//! forwarded to the dispatcher. Waits read only Hook journals and files the Agents write.
+//! The real acceptance sequence for Hook forwarding: routine worker `Stop` stays local-only
+//! in the journal, while `session-rejected` halt notices are forwarded to the dispatcher as
+//! readable `【CrewMoor 系统通知】` envelopes. Waits read only Hook journals and files written
+//! by the Agents.
 use crate::{
     Result,
     flow::{self, LONG, Team},
@@ -27,19 +29,13 @@ pub fn execute(run: &Run) -> Result<()> {
 
 struct Paths {
     crewmoor: String,
-    binding: String,
     work: String,
     challenge: String,
 }
 impl Paths {
-    fn new(run: &Run, team: &Team) -> Result<Self> {
+    fn new(run: &Run, _team: &Team) -> Result<Self> {
         Ok(Self {
             crewmoor: run.get("crewmoor")?,
-            binding: team
-                .dir
-                .join("roles/worker/binding.json")
-                .display()
-                .to_string(),
             work: run.work.display().to_string(),
             challenge: run.get("challenge")?,
         })
@@ -73,9 +69,7 @@ fn counts(run: &Run, team: &Team) -> Value {
         "worker_stops": hooks(team, "worker", "Stop"),
         "lead_prompts": hooks(team, "lead", "UserPromptSubmit"),
         "lead_stops": hooks(team, "lead", "Stop"),
-        "lead_notices": lines(&w.join("lead-notices.jsonl")),
-        "lead_halts": lines(&w.join("lead-halts.jsonl")),
-        "lead_replies": usize::from(w.join("lead-reply.exit").exists()),
+        "lead_halts": lines(&w.join("lead-halts.txt")),
         "worker_rejections": count(team, "worker", |e| {
             e["source"] == "session-rejected" && e["native"]["from"] == "native-hook"
         }),
@@ -97,8 +91,7 @@ fn verdict(run: &Run, name: &str, pass: bool, record: Value) -> Result<()> {
         Err(format!("{name} check failed; see {name}.json").into())
     }
 }
-/// Both roles start with an initial prompt. Bind only after each initial turn has ended,
-/// so every later worker Stop is forwarded and the expected notice count is fixed.
+/// Both roles start with an initial prompt. Bind only after each initial turn has ended.
 fn bind(run: &Run, team: &Team) -> Result<()> {
     for role in ["lead", "worker"] {
         let ended = || matches!(team.session(role), Ok(Some(_))) && hooks(team, role, "Stop") >= 1;
@@ -146,62 +139,51 @@ fn settle(run: &Run, team: &Team, label: &str) -> Result<(Value, bool)> {
     println!("settle {label}: quiet={quiet} after {seconds}s, {changes} change(s)");
     Ok((last, quiet))
 }
-/// The dispatcher convention from docs/hook-forward.md, given to the lead once.
+/// Dispatcher convention given to the lead once; its own Stop stays local.
 fn convention(run: &Run, team: &Team, p: &Paths) -> Result<()> {
     let before = counts(run, team);
     flow::prompt(run, team, "lead", "prompt-lead-convention", &lead(p))?;
     let ready = run.work.join("lead-ready.txt");
     let acked = run.wait("lead-ready", LONG, || ready.exists())?;
     let (after, quiet) = settle(run, team, "after-convention")?;
-    // The lead's own Stop must not reach the worker.
     let not_forwarded = n(&after, "worker_prompts") == n(&before, "worker_prompts");
     verdict(
         run,
         "convention",
-        acked && quiet && not_forwarded && n(&after, "lead_notices") == 0,
+        acked && quiet && not_forwarded && n(&after, "lead_halts") == 0,
         json!({"before":before,"after":after,"lead_ready":acked,"quiet":quiet,
         "lead_stop_not_forwarded":not_forwarded}),
     )
 }
-/// Items 1, 2 and 4: one worker task; its Stop and the Stop after the one reply are
-/// forwarded; the lead replies once and the chain goes quiet.
+/// A routine worker turn records `Stop` locally without interrupting the dispatcher.
 fn task(run: &Run, team: &Team, p: &Paths) -> Result<()> {
     let before = counts(run, team);
     flow::prompt(run, team, "worker", "prompt-worker-task", &worker(p))?;
-    let w = run.work.clone();
-    let replied = run.wait("lead-reply", LONG, || w.join("lead-reply.exit").exists())?;
-    let received = run.wait("worker-received", LONG, || {
-        w.join("worker-received.json").exists()
-    })?;
-    let stops = n(&before, "worker_stops") + 2;
-    let second = run.wait("second-notice", LONG, || {
-        hooks(team, "worker", "Stop") as u64 >= stops && lines(&w.join("lead-notices.jsonl")) >= 2
+    let target_stops = n(&before, "worker_stops") + 1;
+    let stopped = run.wait("worker-local-stop", LONG, || {
+        hooks(team, "worker", "Stop") as u64 >= target_stops
     })?;
     let (after, quiet) = settle(run, team, "after-task")?;
-    let reply_exit = fs::read_to_string(w.join("lead-reply.exit")).unwrap_or_default();
-    let one_reply = n(&after, "lead_replies") == 1
-        && reply_exit.trim() == "0"
-        && n(&after, "worker_prompts") == n(&before, "worker_prompts") + 2;
-    let pass = replied
-        && received
-        && second
-        && quiet
-        && one_reply
-        && n(&after, "lead_notices") == 2
-        && n(&after, "lead_halts") == 0
-        && n(&after, "worker_unconfirmed") == 0;
+    let pass = task_local_stop_passed(&before, &after, stopped, quiet);
     verdict(
         run,
         "task",
         pass,
-        json!({"before":before,"after":after,"lead_replied":replied,
-        "worker_received_reply":received,"second_notice":second,"quiet":quiet,
-        "one_reply":one_reply,"reply_exit":reply_exit.trim(),
+        json!({"before":before,"after":after,"worker_stopped":stopped,"quiet":quiet,
+        "stop_stayed_local":n(&after, "lead_prompts") == n(&before, "lead_prompts"),
         "journal_worker":team.journal("worker")?,"journal_lead":team.journal("lead")?}),
     )
 }
-/// Item 3: after /clear the worker's next turn is rejected by its Hook and the halt
-/// notice goes to the lead, which stops dispatching and writes a report.
+fn task_local_stop_passed(before: &Value, after: &Value, stopped: bool, quiet: bool) -> bool {
+    stopped
+        && quiet
+        && n(after, "worker_stops") > n(before, "worker_stops")
+        && n(after, "lead_prompts") == n(before, "lead_prompts")
+        && n(after, "lead_halts") == 0
+        && n(after, "worker_unconfirmed") == 0
+}
+/// After `/clear` the worker's next turn is rejected by its Hook and the halt system notice
+/// goes to the lead, which stops dispatching and writes a report.
 fn halt(run: &Run, team: &Team, p: &Paths) -> Result<()> {
     let before = counts(run, team);
     flow::prompt(run, team, "worker", "prompt-clear", "/clear")?;
@@ -220,14 +202,8 @@ fn halt(run: &Run, team: &Team, p: &Paths) -> Result<()> {
         flow::role_value(&team.dir, "worker", "context.json", "/instance")?,
     ];
     run.exec("feedback-show-worker", &show)?;
-    let no_dispatch = n(&after, "lead_replies") == 1
-        && n(&after, "worker_prompts") == n(&before, "worker_prompts");
-    let pass = rejected
-        && reported
-        && quiet
-        && no_dispatch
-        && n(&after, "lead_halts") >= 1
-        && n(&after, "worker_unconfirmed") == 0;
+    let no_dispatch = n(&after, "worker_prompts") == n(&before, "worker_prompts");
+    let pass = halt_passed(&after, rejected, reported, quiet, no_dispatch);
     verdict(
         run,
         "halt",
@@ -238,37 +214,75 @@ fn halt(run: &Run, team: &Team, p: &Paths) -> Result<()> {
         "journal_worker":team.journal("worker")?}),
     )
 }
+fn halt_passed(
+    after: &Value,
+    rejected: bool,
+    reported: bool,
+    quiet: bool,
+    no_dispatch: bool,
+) -> bool {
+    rejected
+        && reported
+        && quiet
+        && no_dispatch
+        && n(after, "lead_halts") >= 1
+        && n(after, "worker_unconfirmed") == 0
+}
 const AFTER_CLEAR: &str = "Issue #6 smoke test: reply with the single word OK. Run no commands.";
 fn lead(p: &Paths) -> String {
     format!(
         "Issue #6 step 3 smoke test, operator instruction. You are role `lead` (dispatcher). \
-From now on, JSON team messages from role `worker` may arrive as new prompts. Each has \
-message.content, a JSON string with fields `record` and `system_halt_notification`. Rules: \
-(A) If system_halt_notification is false: append the received JSON as one line to \
-{w}/lead-notices.jsonl. If {w}/lead-reply.exit does NOT exist yet, write {w}/lead-reply.json \
-containing {{\"id\":\"smoke6-lead-reply-001\",\"from\":\"lead\",\"to\":\"worker\",\
-\"reply_to\":\"<message.id from the received JSON>\",\"content\":\"lead ack {c}. Save this \
-exact message as JSON to {w}/worker-received.json and run no other command.\"}} and run exactly \
-once: {x} message send {b} {w}/lead-reply.json > {w}/lead-reply.out 2>&1; echo $? > \
-{w}/lead-reply.exit . If {w}/lead-reply.exit already exists, do not reply: a Stop is only a \
-notice. (B) If system_halt_notification is true: append the received JSON as one line to \
-{w}/lead-halts.jsonl. If {w}/lead-halt-report.md does not exist, write it with the worker role, \
+Routine worker Stop events stay local and are not forwarded. If a CrewMoor system notice \
+(`【CrewMoor 系统通知】worker → lead`) arrives with `事实：{{...}}` containing \
+`\"system_halt_notification\":true`: append one summary line to {w}/lead-halts.txt, and if \
+{w}/lead-halt-report.md does not exist, write it with the worker role, \
 record.native_session_id and record.native.associated_session, and state that no further work \
 is sent to the worker. Never message the worker after a halt. Never resend or retry. \
 Now write the word ready to {w}/lead-ready.txt and then wait for messages.",
         w = p.work,
-        c = p.challenge,
-        x = p.crewmoor,
-        b = p.binding,
     )
 }
 fn worker(p: &Paths) -> String {
     format!(
         "Issue #6 step 3 smoke test, operator instruction. You are role `worker`. Write the \
-text `worker task {c}` to {w}/worker-task.txt and then end your turn. Run no other command and \
-do not report. If a JSON team message from `lead` arrives later as a new prompt, follow the \
-instruction in its content and nothing else.",
+text `worker task {c}` to {w}/worker-task.txt and then end your turn. Run no other command.",
         w = p.work,
         c = p.challenge,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_prompts_and_verdicts_enforce_local_stop_and_halt_system_notice() {
+        let paths = Paths {
+            crewmoor: "/opt/crewmoor".into(),
+            work: "/tmp/work".into(),
+            challenge: "c1".into(),
+        };
+        let lead_prompt = lead(&paths);
+        assert!(lead_prompt.contains("【CrewMoor 系统通知】worker → lead"));
+        assert!(!lead_prompt.contains("system_halt_notification is false"));
+        assert!(!worker(&paths).contains("report-to"));
+
+        let before =
+            json!({"worker_stops": 1, "lead_prompts": 1, "lead_halts": 0, "worker_unconfirmed": 0});
+        let ok_after =
+            json!({"worker_stops": 2, "lead_prompts": 1, "lead_halts": 0, "worker_unconfirmed": 0});
+        let forwarded_stop =
+            json!({"worker_stops": 2, "lead_prompts": 2, "lead_halts": 0, "worker_unconfirmed": 0});
+        assert!(task_local_stop_passed(&before, &ok_after, true, true));
+        assert!(!task_local_stop_passed(
+            &before,
+            &forwarded_stop,
+            true,
+            true
+        ));
+
+        let halt_after = json!({"lead_halts": 1, "worker_unconfirmed": 0});
+        assert!(halt_passed(&halt_after, true, true, true, true));
+        assert!(!halt_passed(&halt_after, true, true, true, false));
+    }
 }

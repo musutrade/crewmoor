@@ -218,17 +218,17 @@ and never resends messages or rebinds sessions.
 
 Allowed report types are `ready`, `progress`, `complete`, `blocked`; sources are `agent` or `skill`. Unknown/mismatched session, unsupported native event or missing evidence does not become successful business completion. Registration distinguishes operator-declared `synthetic` and `native` evidence; a declaration alone does not prove a real model ran. Audit/acceptance must identify the actual native invocation and authored report separately. No queue, continuous monitoring, workflow state machine, container-specific semantic state or automatic task retry is involved.
 
-Issue #6's [first-step report forwarding entry](feedback-forward.md) explicitly
-records one new authored report and transfers that exact fact to the bound
 Business reports written via `feedback report` stay local; worker→dispatcher business
-handoffs use `crewmoor message send`. A bound worker's native `SessionEnd` and
-session-rejected halt events use the separate [Hook forwarding](hook-forward.md) path;
-all `Stop` events, unbound roles and the dispatcher's own events stay local. Neither
-path infers business completion from a native event.
+handoffs use `crewmoor message send` (see [feedback-forward.md](feedback-forward.md)).
+A bound worker's native `SessionEnd` and session-rejected halt events use the separate
+[Hook forwarding](hook-forward.md) path; all `Stop` events, unbound roles and the
+dispatcher's own events stay local. Neither path infers business completion from a
+native event.
 
-All forwarded system notices use slim compact single-line JSON with `feedback_view`,
-a short label in `message.content`, and no repeated `recipient_constraints`. Ordinary
-JSON-looking content is never used to select this presentation.
+All forwarded system notices render as `【CrewMoor 系统通知】from → to · <event>` with a
+compact `事实：{...}` structured fact line (`feedback_view`), a short label in
+`message.content`, and no repeated `recipient_constraints`. Ordinary JSON-looking
+content is never used to select this presentation.
 
 ## OpenCode v2 native API facts
 

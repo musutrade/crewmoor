@@ -41,11 +41,20 @@ pub struct PromptReceipt {
 
 impl Api {
     pub fn stream(&self) -> Result<Response> {
-        Ok(shared_client()?
+        let request = shared_client()?
             .get(self.url.join("/api/event")?)
-            .basic_auth("opencode", Some(&self.password))
-            .send()?
-            .error_for_status()?)
+            .basic_auth("opencode", Some(&self.password));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let outcome = request
+                .send()
+                .and_then(Response::error_for_status)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(outcome);
+        });
+        rx.recv_timeout(self.timeout)
+            .map_err(|_| "OpenCode native SSE response header timed out")?
+            .map_err(Into::into)
     }
     pub fn new(url: &str, password: &str, timeout: Duration) -> Result<Self> {
         let url = local_url(url)?;
@@ -148,4 +157,31 @@ fn decode(response: Response) -> Result<Value> {
         .into());
     }
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, time::Instant};
+
+    #[test]
+    fn stream_enforces_finite_response_header_timeout_on_stalled_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        let api = Api::new(
+            &format!("http://127.0.0.1:{}/", addr.port()),
+            "secret",
+            Duration::from_millis(120),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let err = api.stream().unwrap_err().to_string();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(err.contains("timed out"), "{err}");
+        let _ = server.join();
+    }
 }

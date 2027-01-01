@@ -109,7 +109,13 @@ pub fn send_with_receipts<'a>(
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     let result = send(binding, message, transport);
-    let _ = receipt::record_outcome(binding_path, binding, message, &result);
+    if let Err(error) = receipt::record_outcome(binding_path, binding, message, &result) {
+        eprintln!(
+            "crewmoor warning: failed to persist message receipt for id={} ({}): {error}",
+            message.id,
+            binding_path.display()
+        );
+    }
     result
 }
 /// Send a halt notification to the dispatcher only.

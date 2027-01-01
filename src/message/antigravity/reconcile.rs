@@ -7,10 +7,7 @@
 //! is observed and reported honestly without claiming revocation.
 use super::{
     has_active_invocation, now_ms,
-    ticket::{
-        PENDING, Pending, TICKET_DIRECTORY, Ticket, pending_is_regular, private,
-        read_pending_if_present,
-    },
+    ticket::{PENDING, Pending, TICKET_DIRECTORY, Ticket, private, read_scannable_pending},
 };
 use crate::{
     Result,
@@ -193,17 +190,10 @@ fn match_pending_entry(
     let Some(token) = pending_token(path) else {
         return Ok(None);
     };
-    let Some(pending) = read_regular_pending(path)? else {
+    let Some(pending) = read_scannable_pending(path) else {
         return Ok(None);
     };
     build_matched(directory, token, pending, binding, message_id)
-}
-
-fn read_regular_pending(path: &Path) -> Result<Option<Pending>> {
-    if !pending_is_regular(path)? {
-        return Ok(None);
-    }
-    read_pending_if_present(path)
 }
 
 fn build_matched(

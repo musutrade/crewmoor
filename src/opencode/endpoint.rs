@@ -115,7 +115,7 @@ impl Endpoint {
 
     pub fn confirm_exit(&self) -> Result<()> {
         for identity in [&self.tui, &self.launcher, &self.server] {
-            process::wait_exited(identity)?;
+            process::wait_exited_within(identity, Duration::from_secs(8))?;
         }
         Ok(())
     }

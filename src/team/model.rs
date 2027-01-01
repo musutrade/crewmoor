@@ -265,11 +265,12 @@ impl Team {
     ) -> Result<Config> {
         let app = self.role_app(role)?;
         let app_target = app.is_none().then(|| self.app_target.clone()).flatten();
+        let cwd = role.cwd.canonicalize().unwrap_or_else(|_| role.cwd.clone());
         Ok(Config {
             team: self.team.clone(),
             role: role.role.clone(),
             runtime: self.runtime.clone(),
-            cwd: role.cwd.clone(),
+            cwd,
             store: self.store(role, dir),
             endpoint_dir: None,
             runtime_binary: self.runtime_binary.clone(),

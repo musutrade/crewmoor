@@ -208,9 +208,16 @@ fn show(host: &str, root: &Path, identity: Identity) -> Result<Value> {
         .bindings
         .get(&key(host, &identity.scope, &identity.session)?)
         .ok_or("session is unbound")?;
-    Ok(
-        json!({"scope":binding.scope,"session":binding.session,"revision":binding.revision,"ended":binding.ended,"rules":binding.rules}),
-    )
+    Ok(json!({
+        "scope": binding.scope,
+        "session": binding.session,
+        "directory": binding.directory,
+        "revision": binding.revision,
+        "ended": binding.ended,
+        "rules": binding.rules,
+        "verifier": binding.verifier,
+        "policy": binding.policy,
+    }))
 }
 pub fn resolve(root: &Path, scope: &str, event: &Value) -> Result<Binding> {
     let session = event["sessionID"]

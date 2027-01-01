@@ -53,14 +53,6 @@ def load_required_json(path: Path, label: str, errors: list[str]) -> dict | None
     return data
 
 
-def is_within(path: Path, root: Path) -> bool:
-    try:
-        path.resolve().relative_to(root.resolve())
-        return True
-    except ValueError:
-        return False
-
-
 def verify_ownership(
     team_dir: Path,
     batch_dir: Path,
@@ -196,6 +188,78 @@ def verify_hook_record_target(rec: dict, approved_worktrees: set[Path]) -> tuple
     return hooks_path, None
 
 
+def expected_git_exclude(worktree: Path) -> tuple[Path | None, str | None]:
+    rc, out, err = run_cmd(["git", "-C", str(worktree), "rev-parse", "--git-path", "info/exclude"])
+    if rc != 0 or not out.strip():
+        return None, f"git rev-parse --git-path info/exclude failed ({worktree}): {(err or out).strip()}"
+    ex = Path(out.strip())
+    if not ex.is_absolute():
+        ex = worktree / ex
+    return ex.resolve(), None
+
+
+def verify_exclude_path(rec: dict, worktree: Path) -> tuple[Path | None, str | None]:
+    if not rec.get("added_exclude"):
+        return None, None
+    raw_ex = rec.get("exclude_path")
+    if not raw_ex:
+        return None, f"hook record sets added_exclude without exclude_path: {rec!r}"
+    ex_file = Path(raw_ex)
+    if ex_file.is_symlink():
+        return None, f"refusing symlink exclude_path: {ex_file}"
+    expected, err = expected_git_exclude(worktree)
+    if err is not None:
+        return None, err
+    assert expected is not None
+    if ex_file.resolve() != expected:
+        return None, f"exclude_path ({ex_file}) does not match git info/exclude ({expected})"
+    return ex_file, None
+
+
+def other_active_worktree_uses_hook(
+    repo: Path,
+    approved_worktrees: set[Path],
+    batch_dir: Path,
+    exclude_path: Path,
+) -> bool:
+    rc, out, _ = run_cmd(["git", "-C", str(repo), "worktree", "list", "--porcelain"])
+    if rc == 0:
+        for line in out.splitlines():
+            if not line.startswith("worktree "):
+                continue
+            wt = Path(line[len("worktree ") :].strip()).resolve()
+            if wt in approved_worktrees:
+                continue
+            hook = wt / ".agents" / "hooks.json"
+            if hook.is_file() and not hook.is_symlink():
+                try:
+                    data = json.loads(hook.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and HOOK_BLOCK_KEY in data:
+                        return True
+                except (OSError, json.JSONDecodeError):
+                    return True
+    batches_root = batch_dir.parent
+    if batches_root.is_dir():
+        for sibling in batches_root.iterdir():
+            if sibling.resolve() == batch_dir or not sibling.is_dir():
+                continue
+            meta_file = sibling / "config" / "batch-meta.json"
+            if not meta_file.is_file():
+                continue
+            try:
+                other = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if other.get("status") not in ("ready", "preparing"):
+                continue
+            for hrec in other.get("hook_records") or []:
+                raw_ex = hrec.get("exclude_path")
+                if hrec.get("added_exclude") and raw_ex and Path(raw_ex).resolve() == exclude_path.resolve():
+                    if any(Path(p).is_dir() for p in (other.get("worktrees") or {}).values()):
+                        return True
+    return False
+
+
 def preflight_hooks(
     hook_records: list[dict],
     approved_worktrees: set[Path],
@@ -207,6 +271,11 @@ def preflight_hooks(
             errors.append(err)
             continue
         assert hooks_path is not None
+        wt = Path(rec["worktree"]).resolve()
+        _, ex_err = verify_exclude_path(rec, wt)
+        if ex_err is not None:
+            errors.append(ex_err)
+            continue
         if rec.get("action") == "unchanged":
             continue
         if not hooks_path.exists():
@@ -252,7 +321,7 @@ def verify_codex_stores_ended(
         instance = json.loads(ctx_path.read_text(encoding="utf-8")).get("instance")
         if not instance:
             raise RuntimeError(f"role {role} context.json missing instance id")
-        rc, out, err = run_cmd([crewmoor, "feedback", "show", str(registry), str(instance)])
+        rc, out, err = run_cmd([crewmoor, "feedback", "show", str(registry), str(instance), "--summary"])
         if rc != 0 or not out.strip():
             raise RuntimeError(
                 f"crewmoor feedback show failed for {role} (rc={rc}): {(err or out).strip()}"
@@ -263,11 +332,16 @@ def verify_codex_stores_ended(
             raise RuntimeError(f"invalid feedback show JSON for {role}: {exc}") from exc
         if not isinstance(fb, dict):
             raise RuntimeError(f"feedback show output for {role} must be a JSON object")
-        session_id = None
-        for ev in fb.get("events") or []:
-            if ev.get("event") == "SessionStart" and ev.get("native_session_id"):
-                session_id = ev["native_session_id"]
-                break
+        session_id = fb.get("native_session")
+        if not session_id:
+            for ev in fb.get("events") or []:
+                if (
+                    ev.get("source") == "native-hook"
+                    and ev.get("event") == "SessionStart"
+                    and ev.get("native_session_id")
+                ):
+                    session_id = ev["native_session_id"]
+                    break
         if not session_id:
             session_id = (
                 ((fb.get("context") or {}).get("registration") or {}).get("native_session_id")
@@ -299,13 +373,22 @@ def verify_codex_stores_ended(
     return checked
 
 
-def rollback_hooks(hook_records: list[dict], approved_worktrees: set[Path]) -> list[str]:
+def rollback_hooks(
+    hook_records: list[dict],
+    approved_worktrees: set[Path],
+    repo: Path,
+    batch_dir: Path,
+) -> list[str]:
     reverted: list[str] = []
     for rec in hook_records:
         hooks_path, err = verify_hook_record_target(rec, approved_worktrees)
         if err is not None:
             raise RuntimeError(f"hook rollback refused: {err}")
         assert hooks_path is not None
+        wt = Path(rec["worktree"]).resolve()
+        ex_file, ex_err = verify_exclude_path(rec, wt)
+        if ex_err is not None:
+            raise RuntimeError(f"exclude rollback refused: {ex_err}")
         action = rec.get("action")
         if action == "unchanged":
             continue
@@ -326,10 +409,11 @@ def rollback_hooks(hook_records: list[dict], approved_worktrees: set[Path]) -> l
             agents_dir = hooks_path.parent
             if agents_dir.is_dir() and not agents_dir.is_symlink() and not any(agents_dir.iterdir()):
                 agents_dir.rmdir()
-        if rec.get("added_exclude") and rec.get("exclude_path"):
-            ex_file = Path(rec["exclude_path"])
-            entry = rec.get("exclude_entry", ".agents/hooks.json")
-            if ex_file.is_file():
+        if ex_file is not None and ex_file.is_file():
+            if other_active_worktree_uses_hook(repo, approved_worktrees, batch_dir, ex_file):
+                reverted.append(f"exclude-retained:{ex_file}")
+            else:
+                entry = rec.get("exclude_entry", ".agents/hooks.json")
                 lines = ex_file.read_text(encoding="utf-8").splitlines()
                 new_lines = [line for line in lines if line != entry]
                 ex_file.write_text(("\n".join(new_lines) + "\n") if new_lines else "", encoding="utf-8")
@@ -411,11 +495,11 @@ def main(argv: list[str] | None = None) -> int:
     codex_checks = verify_codex_stores_ended(team_dir, team, crewmoor, checker, args.codex_store)
 
     # 4. Roll back only batch-created temporary `.agents/hooks.json` additions.
-    reverted_hooks = rollback_hooks(meta.get("hook_records") or [], approved_worktrees)
+    repo = resolve_repo(meta, args.repo)
+    reverted_hooks = rollback_hooks(meta.get("hook_records") or [], approved_worktrees, repo, batch_dir)
 
     # 5. Remove worktrees via git worktree remove.
     removed_worktrees: list[str] = []
-    repo = resolve_repo(meta, args.repo)
     for wt in worktrees:
         rc_rm, out_rm, err_rm = run_cmd(["git", "-C", str(repo), "worktree", "remove", str(wt)])
         if rc_rm != 0:

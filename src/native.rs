@@ -111,8 +111,7 @@ impl Runner for Native {
         }
         let output = crate::transport::output(command(record).args(args), Duration::from_secs(10))?;
         if !output.status.success() {
-            let value = serde_json::from_slice::<Value>(&output.stderr).unwrap_or(Value::Null);
-            return Err(crate::failure::NativeFailure::decode(&value).into());
+            return Err(crate::failure::NativeFailure::decode_stderr(&output.stderr).into());
         }
         // Herdr 0.9.5 pane run/rename and tab rename use send_ok_request: no success JSON.
         if record.config.runtime == Runtime::Tui && empty_success(args) && output.stdout.is_empty()

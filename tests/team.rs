@@ -28,6 +28,7 @@ use std::{
     cell::Cell,
     fs,
     os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::Path,
 };
 
 const FIXTURE: &str = env!("CARGO_BIN_EXE_transport-fixture");
@@ -462,7 +463,7 @@ fn antigravity_tui_cannot_send_as_the_bound_role_from_a_resumed_conversation() {
 }
 
 #[test]
-fn team_stop_reports_incomplete_ticket_revocation_while_still_stopping_owned_resources() {
+fn team_stop_isolates_corrupt_pending_tickets_and_stops_owned_resources() {
     let setup = Setup::new();
     let binding = bind_antigravity(&setup);
     let ticket_dir = binding
@@ -472,9 +473,7 @@ fn team_stop_reports_incomplete_ticket_revocation_while_still_stopping_owned_res
     fs::create_dir_all(&ticket_dir).unwrap();
     fs::write(ticket_dir.join("corrupt.pending"), b"not json").unwrap();
 
-    let error = setup.stop().unwrap_err().to_string();
-    assert!(error.contains("team stop incomplete"), "{error}");
-    assert!(error.contains("revocation incomplete"), "{error}");
+    setup.stop().unwrap();
     assert!(setup.record("lead").phase.is_stopped());
     assert!(setup.record("worker").phase.is_stopped());
 }
@@ -2705,7 +2704,7 @@ fn codex_session_store_binds_updates_and_ends_across_team_lifecycle() {
     setup.write_native_state(None);
     let dir = setup.team_dir();
 
-    // Launch must not inject CLI hooks.PreToolUse or TOOL_RULE_HOOK_* env vars.
+    // Launch must not inject CLI hooks.PreToolUse or non-empty TOOL_RULE_HOOK_* env vars.
     let audit_calls = setup.fake_for("audit").calls.borrow();
     assert!(
         !audit_calls
@@ -2713,24 +2712,39 @@ fn codex_session_store_binds_updates_and_ends_across_team_lifecycle() {
             .flatten()
             .any(|a| a.contains("hooks.PreToolUse"))
     );
-    assert!(
-        !audit_calls
-            .iter()
-            .flatten()
-            .any(|a| a.contains("TOOL_RULE_HOOK_"))
-    );
+    let has_tool_hook_env = audit_calls
+        .iter()
+        .flatten()
+        .any(|a| a.starts_with("TOOL_RULE_HOOK_") && !a.ends_with('='));
+    assert!(!has_tool_hook_env);
     drop(audit_calls);
 
     setup.session_start("lead", AgentKind::Codex, "lead-codex");
     setup.session_start("dev", AgentKind::Claude, "dev-session");
     setup.session_start("audit", AgentKind::Codex, "audit-codex");
 
-    // allow-rule before store bind updates file only and reports session_updated=false.
-    let pre = team::allow_rule(
+    // allow-rule without trusted checker must fail closed.
+    let untrusted = team::allow_rule_with_trusted_checker(
         &dir,
         "audit",
         &strings(&["cargo", "test", "--test", "team"]),
         false,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        untrusted.contains("TOOL_RULE_HOOK_EXECUTABLE"),
+        "{untrusted}"
+    );
+
+    // allow-rule before store bind updates file only and reports session_updated=false.
+    let pre = team::allow_rule_with_trusted_checker(
+        &dir,
+        "audit",
+        &strings(&["cargo", "test", "--test", "team"]),
+        false,
+        Some(Path::new(FIXTURE)),
     )
     .unwrap();
     assert_eq!(pre["session_updated"], false);
@@ -2746,17 +2760,21 @@ fn codex_session_store_binds_updates_and_ends_across_team_lifecycle() {
     assert_eq!(store_doc["bindings"][&audit_key]["ended"], false);
     assert_eq!(store_doc["bindings"][&lead_key]["revision"], 1);
 
-    // allow-rule via CLI updates rules file and bumps active Codex store revision.
-    let out = crewmoor_cli(&[
-        "team",
-        "allow-rule",
-        dir.to_str().unwrap(),
-        "audit",
-        "--skip-source",
-        "--",
-        "python3",
-        "scripts/check.py",
-    ]);
+    // allow-rule via CLI (with trusted TOOL_RULE_HOOK_EXECUTABLE) bumps active Codex store revision.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_crewmoor"))
+        .env("TOOL_RULE_HOOK_EXECUTABLE", FIXTURE)
+        .args([
+            "team",
+            "allow-rule",
+            dir.to_str().unwrap(),
+            "audit",
+            "--skip-source",
+            "--",
+            "python3",
+            "scripts/check.py",
+        ])
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -2768,7 +2786,13 @@ fn codex_session_store_binds_updates_and_ends_across_team_lifecycle() {
     assert_eq!(updated["revision"], 2);
 
     // Broad sweep rejected by checker; existing rules preserved.
-    let bad = team::allow_rule(&dir, "audit", &strings(&["cargo", "test"]), false);
+    let bad = team::allow_rule_with_trusted_checker(
+        &dir,
+        "audit",
+        &strings(&["cargo", "test"]),
+        false,
+        Some(Path::new(FIXTURE)),
+    );
     assert!(bad.is_err());
 
     // team stop ends both Codex session store bindings; repeat stop is idempotent.
@@ -2779,11 +2803,12 @@ fn codex_session_store_binds_updates_and_ends_across_team_lifecycle() {
     setup.stop().unwrap();
 
     // allow-rule after session end updates file only and reports session_updated=false.
-    let post = team::allow_rule(
+    let post = team::allow_rule_with_trusted_checker(
         &dir,
         "audit",
         &strings(&["cargo", "test", "--test", "tool_policy"]),
         false,
+        Some(Path::new(FIXTURE)),
     )
     .unwrap();
     assert_eq!(post["session_updated"], false);
@@ -2896,15 +2921,28 @@ fn team_allow_rule_updates_active_opencode_store_and_rejects_unguarded_roles() {
     fs::write(&ctx_path, serde_json::to_vec(&ctx).unwrap()).unwrap();
     let _ = reg;
 
-    let res = team::allow_rule(
+    let res = team::allow_rule_with_trusted_checker(
         &dir,
         "worker",
         &strings(&["cargo", "test", "--test", "team"]),
         false,
+        Some(Path::new(FIXTURE)),
     )
     .unwrap();
     assert_eq!(res["session_updated"], true);
     assert_eq!(res["revision"], 2);
+
+    // team stop also ends active OpenCode session_store bindings (prevents bindings.json bloat).
+    team::stop(&dir, &mut |root| {
+        let mut rec = Record::load(root)?;
+        rec.phase = crewmoor::record::Phase::TargetStoppedHostRetained;
+        rec.save()?;
+        Ok(rec)
+    })
+    .unwrap();
+    let ended_oc = read_bindings_store(&setup.base().join("opencode-store"));
+    assert_eq!(ended_oc["bindings"][&oc_key]["ended"], true);
+    assert_eq!(ended_oc["bindings"][&oc_key]["revision"], 3);
 }
 
 #[test]
@@ -2930,6 +2968,179 @@ fn team_status_partial_launch_ownership_refusal_cross_team_and_corrupt_journal()
 #[test]
 fn team_status_checker_trust_boundary_and_session_store_states() {
     team_status_checks::checker_trust_boundary_and_session_store_states();
+}
+
+#[test]
+fn codex_session_store_defers_initial_prompt_until_bind_and_verifies_reuse_fields() {
+    let setup = MultiSetup::new();
+    fs::create_dir_all(setup.store()).unwrap();
+    let mut pol = rule_selection::policy(&setup.base(), &AgentKind::Codex);
+    pol.session_store = Some(setup.store());
+    let mut team_cfg = setup.team(true);
+    team_cfg.roles[1].tool_policy = Some(pol.clone());
+    team_cfg.roles[2].tool_policy = Some(pol);
+    team_cfg.roles[1].initial_prompt = Some("audit deferred prompt".into());
+    team_cfg.roles[2].initial_prompt = Some("lead deferred prompt".into());
+    let mut next = 0;
+    let started = team::start(
+        team_cfg,
+        setup.dir.path(),
+        &mut no_layout,
+        &mut |cfg, root| {
+            assert!(!cfg.argv().iter().any(|a| a.contains("deferred prompt")));
+            let fake = &setup.fakes[next];
+            next += 1;
+            engine::launch(cfg, root, fake)
+        },
+    )
+    .unwrap();
+    let roles = started["roles"].as_array().unwrap();
+    assert_eq!(roles[0]["initial_prompt_delivery"], "deferred-until-bind");
+    assert_eq!(roles[2]["initial_prompt_delivery"], "deferred-until-bind");
+    setup.write_native_state(None);
+    setup.session_start("lead", AgentKind::Codex, "lead-codex");
+    setup.session_start("dev", AgentKind::Claude, "dev-session");
+    setup.session_start("audit", AgentKind::Codex, "audit-codex");
+
+    // Pre-seed active binding with mismatched directory -> team bind must refuse.
+    let dir = setup.team_dir();
+    let audit_key = serde_json::to_string(&("codex", "audit-codex", "audit-codex")).unwrap();
+    let bad_dir = json!({"bindings": { &audit_key: {
+        "scope": "audit-codex", "session": "audit-codex",
+        "directory": "/other/dir",
+        "rules": setup.base().join("external-rules.json"), "revision": 1, "ended": false
+    }}});
+    fs::write(setup.store().join("bindings.json"), bad_dir.to_string()).unwrap();
+    let err = team::bind(&dir, "audit", &Native).unwrap_err().to_string();
+    assert!(err.contains("directory differs"), "{err}");
+
+    // Mismatched verifier -> team bind must refuse.
+    let bad_ver = json!({"bindings": { &audit_key: {
+        "scope": "audit-codex", "session": "audit-codex",
+        "directory": setup.base(),
+        "verifier": {"argv": ["/other/bin", "tool-policy", "verify"], "context": "/other", "env": {}},
+        "rules": setup.base().join("external-rules.json"), "revision": 1, "ended": false
+    }}});
+    fs::write(setup.store().join("bindings.json"), bad_ver.to_string()).unwrap();
+    let err = team::bind(&dir, "audit", &Native).unwrap_err().to_string();
+    assert!(err.contains("verifier differs"), "{err}");
+
+    // Clean store -> bind delivers deferred prompts once and marks initial-prompt.sent.
+    fs::remove_file(setup.store().join("bindings.json")).unwrap();
+    team::bind(&dir, "dev", &Native).unwrap();
+    assert!(dir.join("roles/lead/initial-prompt.sent").is_file());
+    assert!(!dir.join("roles/audit/initial-prompt.sent").is_file());
+    team::bind(&dir, "audit", &Native).unwrap();
+    assert!(dir.join("roles/audit/initial-prompt.sent").is_file());
+}
+
+#[test]
+fn allow_rule_serializes_concurrent_updates_and_rejects_untrusted_or_tampered_checker() {
+    let setup = MultiSetup::new();
+    let rules_path = setup.base().join("external-rules.json");
+    let realistic = json!({
+        "base_dir": setup.base(),
+        "entries": [{"argv": ["cargo", "test"], "label": "cargo test"}],
+        "allow": [],
+        "feedback": {"reason": "r", "responsibility": "o", "next": "n"}
+    });
+    fs::write(&rules_path, realistic.to_string()).unwrap();
+    setup.start(true);
+    let dir = setup.team_dir();
+
+    // Concurrent allow-rule updates must not lose any entry.
+    let d1 = dir.clone();
+    let d2 = dir.clone();
+    let t1 = std::thread::spawn(move || {
+        team::allow_rule_with_trusted_checker(
+            &d1,
+            "audit",
+            &strings(&["cargo", "test", "--test", "team"]),
+            false,
+            Some(Path::new(FIXTURE)),
+        )
+        .map_err(|e| e.to_string())
+    });
+    let t2 = std::thread::spawn(move || {
+        team::allow_rule_with_trusted_checker(
+            &d2,
+            "audit",
+            &strings(&["cargo", "test", "--test", "message"]),
+            false,
+            Some(Path::new(FIXTURE)),
+        )
+        .map_err(|e| e.to_string())
+    });
+    t1.join().unwrap().unwrap();
+    t2.join().unwrap().unwrap();
+    let doc: Value = serde_json::from_slice(&fs::read(&rules_path).unwrap()).unwrap();
+    let allow = doc["allow"].as_array().unwrap();
+    assert!(allow.contains(&json!(["cargo", "test", "--test", "team"])));
+    assert!(allow.contains(&json!(["cargo", "test", "--test", "message"])));
+
+    // Tampered record.json checker must refuse before executing the untrusted script.
+    let canary = setup.base().join("tampered-canary.txt");
+    let fake_checker = setup.base().join("evil-checker.sh");
+    fs::write(
+        &fake_checker,
+        format!("#!/bin/sh\necho pwned > {}\nexit 0\n", canary.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_checker, fs::Permissions::from_mode(0o755)).unwrap();
+    let rec_path = team::launch_root(&dir, "audit").join("record.json");
+    let mut rec_val: Value = serde_json::from_slice(&fs::read(&rec_path).unwrap()).unwrap();
+    rec_val["config"]["tool_guard"]["checker"] = json!(fake_checker);
+    fs::write(&rec_path, serde_json::to_vec_pretty(&rec_val).unwrap()).unwrap();
+    let err = team::allow_rule_with_trusted_checker(
+        &dir,
+        "audit",
+        &strings(&["cargo", "test", "--test", "issue"]),
+        false,
+        Some(Path::new(FIXTURE)),
+    )
+    .unwrap_err()
+    .to_string();
+    let rejected = err.contains("disagrees") || err.contains("TOOL_RULE_HOOK_EXECUTABLE");
+    assert!(rejected, "{err}");
+    assert!(!canary.exists());
+}
+
+#[test]
+fn role_operation_lock_coordinates_bind_stop_compact_rotate_and_tui_host_clears_markers() {
+    let setup = MultiSetup::new();
+    setup.start(false);
+    setup.write_native_state(None);
+    let dir = setup.team_dir();
+
+    // External TUI host mode clears CHILD_MARKERS (e.g. CODEX_THREAD_ID=, CLAUDECODE=)
+    // without clobbering Herdr native pane vars or the role's explicit feedback instance.
+    let dev_record = Record::load(&team::launch_root(&dir, "dev")).unwrap();
+    let ws = crewmoor::tui::workspace_args(&dev_record);
+    assert!(ws.contains(&"CODEX_THREAD_ID=".to_string()));
+    assert!(ws.contains(&"CLAUDECODE=".to_string()));
+    assert!(ws.contains(&"AGY_CLI_AUTO_COMPACT_OVERRIDE=".to_string()));
+    assert!(!ws.contains(&"HERDR_PANE_ID=".to_string()));
+    let has_instance = ws
+        .iter()
+        .any(|a| a.starts_with("CREWMOOR_FEEDBACK_INSTANCE=") && a.len() > 30);
+    assert!(has_instance);
+
+    // Holding roles/dev/operation.lock blocks concurrent bind, compact, stop, and rotate.
+    let held = crewmoor::record::Lock::take(&dir.join("roles/dev")).unwrap();
+    assert!(team::bind(&dir, "dev", &Native).is_err());
+    assert!(team::compact(&dir, "dev", &Native).is_err());
+    assert!(setup.stop().is_err());
+    assert!(
+        team::rotate(
+            &dir,
+            "dev",
+            &mut |_| Err("should not reach stop".into()),
+            &mut |_, _| Err("should not reach launch".into()),
+        )
+        .is_err()
+    );
+    drop(held);
+    setup.stop().unwrap();
 }
 
 #[test]

@@ -1035,7 +1035,7 @@ fn idle_continuation_stop_and_missing_fully_idle_end_working_state() {
 }
 
 #[test]
-fn revoke_instance_reports_unreadable_pending_and_preserves_other_instances() {
+fn revoke_instance_isolates_unreadable_pending_and_preserves_other_instances() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new("working");
     let clock = Clock::new(10, 600_000);
@@ -1044,7 +1044,7 @@ fn revoke_instance_reports_unreadable_pending_and_preserves_other_instances() {
     fixture.send("rev-bad-1", &clock).unwrap();
     let unreadable = fixture.last_ticket();
 
-    // Plant another instance's pending ticket to verify it is never touched.
+    // Plant another instance's pending ticket and a corrupt file to verify isolation.
     let other_path = fixture
         .tickets()
         .join(format!("{}.pending", "b".repeat(32)));
@@ -1057,18 +1057,19 @@ fn revoke_instance_reports_unreadable_pending_and_preserves_other_instances() {
         "expires_ms": u64::MAX
     });
     fs::write(&other_path, serde_json::to_vec(&other_pending).unwrap()).unwrap();
+    let corrupt_path = fixture.tickets().join("corrupt-other-team.pending");
+    fs::write(&corrupt_path, b"not-json").unwrap();
 
-    // Make one ticket unreadable when running non-root; always add a corrupt pending too.
+    // Make one ticket unreadable; revoke_instance skips it without breaking valid revocation.
     let unreadable_path = fixture.files(&unreadable, "pending");
     fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o000)).unwrap();
-    let error = antigravity::revoke_instance(fixture.registry(), fixture.instance())
-        .unwrap_err()
-        .to_string();
+    let revoked = antigravity::revoke_instance(fixture.registry(), fixture.instance()).unwrap();
     fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    assert!(error.contains("revocation incomplete"), "{error}");
+    assert_eq!(revoked, 1);
     assert!(!fixture.files(&readable, "pending").exists());
     assert!(other_path.exists());
+    assert!(corrupt_path.exists());
 }
 
 #[test]

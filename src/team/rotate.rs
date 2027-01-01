@@ -29,6 +29,7 @@ const OPTIONAL_ROLE_FILES: &[&str] = &[
     "binding.json",
     "binding.json.receipts.jsonl",
     "binding.json.receipts.lock",
+    "initial-prompt.sent",
     "tool-policy.json",
     "tool-policy-claude-settings.json",
 ];
@@ -540,15 +541,27 @@ fn create_archive_dir(root: &Path, archive: &Path) -> Result<()> {
 }
 
 fn move_role_artifacts(dir: &Path, prep: &Prepared, root: &Path, archive: &Path) -> Result<()> {
-    run_archive_step(dir, prep, archive, "move context.json", || {
-        move_required(root, archive, "context.json")
+    let _receipt_lock = run_archive_step(dir, prep, archive, "lock receipts", || {
+        crate::message::receipt::lock_if_present(&root.join("binding.json"))
     })?;
-    run_archive_step(dir, prep, archive, "move launch", || {
-        move_required(root, archive, "launch")
-    })?;
+    move_required_role_files(dir, prep, root, archive)?;
     for name in OPTIONAL_ROLE_FILES {
         run_archive_step(dir, prep, archive, name, || {
             move_if_present(root, archive, name)
+        })?;
+    }
+    Ok(())
+}
+
+fn move_required_role_files(
+    dir: &Path,
+    prep: &Prepared,
+    root: &Path,
+    archive: &Path,
+) -> Result<()> {
+    for name in ["context.json", "launch"] {
+        run_archive_step(dir, prep, archive, &format!("move {name}"), || {
+            move_required(root, archive, name)
         })?;
     }
     Ok(())

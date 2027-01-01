@@ -13,34 +13,79 @@ use std::path::{Path, PathBuf};
 pub fn bind(dir: &Path, worker: &str, transport: &impl Transport) -> Result<Value> {
     let team = load(dir)?;
     let path = binding_path(&team, dir, worker)?;
-    let binding = prepare_binding(&team, dir, worker, transport)?;
-    for member in [&binding.dispatcher, &binding.worker] {
-        bind_codex_store(dir, member)?;
+    let _lock = take_role_lock(dir, worker)?;
+    if path.symlink_metadata().is_ok() {
+        return Err("worker binding already exists; never overwritten".into());
     }
-    record_binding(&team, &path, &binding)?;
+    let binding = prepare_binding(&team, dir, worker, transport)?;
+    commit_single_binding(&team, dir, &path, &binding, transport)?;
     Ok(
         json!({"binding":path,"dispatcher_session":binding.dispatcher.native_session,
         "worker_session":binding.worker.native_session}),
     )
 }
+fn take_role_lock(dir: &Path, role: &str) -> Result<Option<crate::record::Lock>> {
+    let role_root = role_dir(dir, role);
+    if role_root.is_dir() {
+        return Ok(Some(crate::record::Lock::take(&role_root)?));
+    }
+    Ok(None)
+}
+fn commit_single_binding(
+    team: &Team,
+    dir: &Path,
+    path: &Path,
+    binding: &Binding,
+    transport: &impl Transport,
+) -> Result<()> {
+    for member in [&binding.dispatcher, &binding.worker] {
+        bind_codex_store(dir, member)?;
+    }
+    record_binding(team, path, binding)?;
+    deliver_deferred_codex_prompts(dir, binding, transport)
+}
 /// Bind every unbound worker after an all-or-nothing preflight across dispatcher and pending roles.
 /// Already-bound workers are reported without modifying their existing `binding.json`/`binding-ref`.
 pub fn bind_all(dir: &Path, transport: &impl Transport) -> Result<Value> {
     let team = load(dir)?;
+    let _locks = lock_worker_roles(&team, dir)?;
     let (already, pending) = partition_workers(&team, dir);
     if pending.is_empty() {
         return all_already_bound(&team, dir, &already);
     }
     let prepared = preflight_all(&team, dir, &pending, transport)?;
-    commit_all(&team, dir, prepared)
+    commit_all(&team, dir, prepared, transport)
 }
-fn commit_all(team: &Team, dir: &Path, prepared: Vec<(String, PathBuf, Binding)>) -> Result<Value> {
+fn lock_worker_roles(team: &Team, dir: &Path) -> Result<Vec<crate::record::Lock>> {
+    let mut names: Vec<&str> = team
+        .roles
+        .iter()
+        .filter(|role| role.role != team.dispatcher)
+        .map(|role| role.role.as_str())
+        .collect();
+    names.sort_unstable();
+    let mut locks = Vec::new();
+    for name in names {
+        let root = role_dir(dir, name);
+        if root.is_dir() {
+            locks.push(crate::record::Lock::take(&root)?);
+        }
+    }
+    Ok(locks)
+}
+fn commit_all(
+    team: &Team,
+    dir: &Path,
+    prepared: Vec<(String, PathBuf, Binding)>,
+    transport: &impl Transport,
+) -> Result<Value> {
     let dispatcher_session = prepared[0].2.dispatcher.native_session.clone();
     bind_codex_store(dir, &prepared[0].2.dispatcher)?;
     let mut newly_bound = std::collections::BTreeMap::new();
     for (role, path, binding) in prepared {
         bind_codex_store(dir, &binding.worker)?;
         record_binding(team, &path, &binding)?;
+        deliver_deferred_codex_prompts(dir, &binding, transport)?;
         newly_bound.insert(role, (path, binding.worker.native_session));
     }
     let bound_count = newly_bound.len();
@@ -51,6 +96,16 @@ fn commit_all(team: &Team, dir: &Path, prepared: Vec<(String, PathBuf, Binding)>
         "bound_count": bound_count,
         "workers": workers,
     }))
+}
+fn deliver_deferred_codex_prompts(
+    dir: &Path,
+    binding: &Binding,
+    transport: &impl Transport,
+) -> Result<()> {
+    for member in [&binding.dispatcher, &binding.worker] {
+        super::prompt::deliver_bound_codex_prompt(dir, binding, member, transport)?;
+    }
+    Ok(())
 }
 fn prepare_binding(
     team: &Team,

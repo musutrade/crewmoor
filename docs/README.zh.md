@@ -38,11 +38,12 @@ dispatcher 使用固定 worker binding 派工并接收回报，只设这一层�
 
 | 子命令 | 职责 |
 |---|---|
-| `crewmoor team` | 发现配置事实、启动团队、绑定 worker，跟踪会话 |
-| `crewmoor message` | 在调度与 worker 之间传递消息 |
-| `crewmoor feedback` | 记录 Hook 事件，转交调度 |
+| `crewmoor team` | 发现配置事实、启动/停止团队、绑定 worker、零写入 `status`、受控换班 `rotate`、`compact`、`constraint`、`allow-rule`、`rename-tabs` |
+| `crewmoor message` | 绑定通道、`send`（文件或 `-` stdin 直传）、零写入 `query` 回执、`reconcile` 撤销孤儿 Antigravity 票据、`source` |
+| `crewmoor feedback` | 注册实例、处理 `hook`、查看 `show` / `show --summary`、`repair` 修复损坏日志、本地 `report`、管理 `hooks` |
 | `crewmoor issue` | 分配 GitHub Issue，查询完成状态，取下一项 |
 | `crewmoor app-target` | 从运行中的 herdr-core 生成 `app-target.toml` |
+| `crewmoor tool-policy` | 校验受信任角色 `tool-rule-hook` 上下文 |
 
 ## 快速上手
 
@@ -78,8 +79,13 @@ crewmoor team start /absolute/team.toml /absolute/state
 # 使用返回的 team_dir；可绑定单个 worker 或一次性绑定全部未绑 worker。
 crewmoor team bind /absolute/state/teams/sample-team worker
 crewmoor team bind /absolute/state/teams/sample-team --all
-# 为受限角色原子追加精确定向白名单（若配置了活跃 session_store 会自动 CAS 刷新）：
-crewmoor team allow-rule /absolute/state/teams/sample-team worker -- cargo test --locked --test team
+# 为受限角色原子追加精确定向白名单（需提供可信 TOOL_RULE_HOOK_EXECUTABLE 锚点；若配置活跃 session_store 自动 CAS 刷新）：
+TOOL_RULE_HOOK_EXECUTABLE=/absolute/bin/tool-rule-hook crewmoor team allow-rule /absolute/state/teams/sample-team worker -- cargo test --locked --test team
+# 零写入只读团队状态快照：
+crewmoor team status /absolute/state/teams/sample-team --compact
+# 受控换班或空闲压缩：
+crewmoor team rotate /absolute/state/teams/sample-team worker --compact
+crewmoor team compact /absolute/state/teams/sample-team worker
 ```
 
 **Herdr App / herdr-core**（`runtime = "core"`，配置含 `app_target`）：
@@ -124,11 +130,17 @@ crewmoor issue next musutrade/crewmoor
 crewmoor issue next musutrade/crewmoor --label sprint
 ```
 
-### 5. 发送消息
+### 5. 发送、查询与对账消息
 
 ```bash
-# 复用 team bind 生成的固定 binding，不重复绑定。
+# 首选：经 stdin 管道直传平铺 JSON（复用 team bind 生成的固定 binding，不重复绑定）。
+printf '%s\n' '{"id":"request-001","from":"lead","to":"worker","reply_to":null,"content":"实现已分配需求并主动回报结果。"}' |
+  crewmoor message send --compact /absolute/state/teams/sample-team/roles/worker/binding.json -
+# 或传消息 JSON 文件：
 crewmoor message send /absolute/state/teams/sample-team/roles/worker/binding.json /absolute/request.json
+# 零写入回执查询与安全撤销孤儿 Antigravity 票据：
+crewmoor message query --compact -- /absolute/state/teams/sample-team/roles/worker/binding.json request-001
+crewmoor message reconcile --compact -- /absolute/state/teams/sample-team/roles/worker/binding.json request-001
 ```
 
 dispatcher 创建平铺请求，例如
@@ -142,7 +154,8 @@ worker 用同一 binding 主动回复：新 `id`、交换 `from` / `to`，
 ### 6. 查看反馈记录
 
 ```bash
-crewmoor feedback show ~/.local/state/crewmoor/feedback <instance>
+crewmoor feedback show ~/.local/state/crewmoor/feedback <instance> --summary
+crewmoor feedback repair ~/.local/state/crewmoor/feedback <instance>
 ```
 
 业务结束后，仅清理团队记录的自有资源：

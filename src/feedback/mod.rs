@@ -77,31 +77,25 @@ fn record_antigravity_mismatch(
     }
 }
 
-pub(crate) fn record_native(
+pub(crate) fn forward_native_record(
     registry: &Path,
-    context: &Context,
-    event: &Event,
-    forward: bool,
+    instance: &str,
+    record: &Event,
     transport: &impl Transport,
 ) -> Result<()> {
-    match journal::record(registry, context, event, false)? {
-        Appended::Recorded(record) => {
-            if forward
-                && let Err(error) =
-                    try_forward(registry, &context.instance, &record, false, transport)
-            {
-                note_unconfirmed(
-                    registry,
-                    &context.instance,
-                    &record,
-                    false,
-                    &error.to_string(),
-                )?;
-            }
-            Ok(())
-        }
-        _ => Err("native OpenCode session event refused; binding retained".into()),
+    if let Err(error) = try_forward(registry, instance, record, false, transport) {
+        note_unconfirmed(registry, instance, record, false, &error.to_string())?;
     }
+    Ok(())
+}
+
+pub(crate) fn note_forward_dropped(
+    registry: &Path,
+    instance: &str,
+    record: &Event,
+    reason: &str,
+) -> Result<()> {
+    note_unconfirmed(registry, instance, record, false, reason)
 }
 
 /// What one Hook callback recorded or forwarded. Its native response remains neutral.

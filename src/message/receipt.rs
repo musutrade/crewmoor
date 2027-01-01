@@ -368,15 +368,26 @@ fn classify_refusal(error: &(dyn std::error::Error + 'static), text: &str) -> &'
         .map_or("rejected_before_submit", |&(_, kind)| kind)
 }
 
-fn append_record(binding_path: &Path, record: &ReceiptRecord) -> Result<()> {
-    let line = encode_record_line(record)?;
-    let (_lock, mut file) = lock_and_open_log(binding_path)?;
-    append_line_with(&mut file, &line, |f, b| f.write_all(b))
+/// Acquire the sibling receipt lock if a receipt lock file or log already exists (used by `rotate`).
+pub(crate) fn lock_if_present(binding_path: &Path) -> Result<Option<File>> {
+    let lock = lock_path(binding_path)?;
+    let log = log_path(binding_path)?;
+    if !lock.exists() && !log.exists() {
+        return Ok(None);
+    }
+    acquire_lock(&lock).map(Some)
 }
 
-fn lock_and_open_log(binding_path: &Path) -> Result<(File, File)> {
+fn append_record(binding_path: &Path, record: &ReceiptRecord) -> Result<()> {
+    let line = encode_record_line(record)?;
+    let path = log_path(binding_path)?;
+    let (_lock, mut file) = lock_and_open_log(binding_path, &path)?;
+    append_line_with(&path, &mut file, &line, |f, b| f.write_all(b))
+}
+
+fn lock_and_open_log(binding_path: &Path, log: &Path) -> Result<(File, File)> {
     let lock = acquire_lock(&lock_path(binding_path)?)?;
-    let file = open_log_for_append(&log_path(binding_path)?)?;
+    let file = open_log_for_append(log)?;
     Ok((lock, file))
 }
 
@@ -425,12 +436,13 @@ fn lock_with_retry(file: &File, wait: Duration) -> Result<()> {
 }
 
 fn append_line_with(
+    path: &Path,
     file: &mut File,
     line: &[u8],
     write_fn: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
 ) -> Result<()> {
-    let start_len = file.seek(SeekFrom::End(0))?;
-    ensure_newline_boundary(file, start_len)?;
+    let start_len = reconcile_unterminated_tail(path, file)?;
+    file.seek(SeekFrom::Start(start_len))?;
     write_or_rollback(file, start_len, line, write_fn)?;
     file.sync_data()?;
     Ok(())
@@ -448,14 +460,45 @@ fn write_or_rollback(
     Ok(())
 }
 
-fn ensure_newline_boundary(file: &mut File, len: u64) -> Result<()> {
-    if len == 0 {
-        return Ok(());
+fn reconcile_unterminated_tail(path: &Path, file: &mut File) -> Result<u64> {
+    let len = file.seek(SeekFrom::End(0))?;
+    if len == 0 || read_last_byte(file, len)? == b'\n' {
+        return Ok(len);
     }
-    if read_last_byte(file, len)? != b'\n' {
-        return Err("receipt log ends with an unterminated line; refusing to splice".into());
-    }
-    Ok(())
+    quarantine_and_truncate_tail(path, file)
+}
+
+fn quarantine_and_truncate_tail(path: &Path, file: &mut File) -> Result<u64> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut all = Vec::new();
+    file.read_to_end(&mut all)?;
+    let complete = all
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |end| end + 1);
+    let fragment = &all[complete..];
+    let quarantine = quarantine_tail_path(path)?;
+    crate::fs_util::write_new_atomic_synced(&quarantine, fragment)?;
+    file.set_len(complete as u64)?;
+    file.sync_all()?;
+    eprintln!(
+        "crewmoor warning: quarantined unterminated receipt tail ({} bytes) from {} to {}",
+        fragment.len(),
+        path.display(),
+        quarantine.display()
+    );
+    Ok(complete as u64)
+}
+
+fn quarantine_tail_path(path: &Path) -> Result<PathBuf> {
+    let parent = path.parent().ok_or("receipt log parent missing")?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid receipt log filename")?;
+    let ms = now_ms()?;
+    let id = uuid::Uuid::new_v4().simple();
+    Ok(parent.join(format!("{name}.quarantine.{ms}.{id}.frag")))
 }
 
 fn read_last_byte(file: &mut File, len: u64) -> Result<u8> {
@@ -486,10 +529,13 @@ fn now_ms() -> Result<u64> {
     )?)
 }
 
-/// Read a binding file strictly read-only after confirming it is a regular file (FIFO-safe).
+/// Read a binding file strictly read-only after confirming it is a regular file (FIFO-safe)
+/// and bounded to 1 MiB.
 pub fn load_binding_readonly(binding_path: &Path) -> Result<Binding> {
     ensure_regular_required(binding_path, "binding")?;
-    let bytes = fs::read(binding_path).map_err(|e| format_io_error("binding", binding_path, &e))?;
+    let file =
+        File::open(binding_path).map_err(|e| format_io_error("binding", binding_path, &e))?;
+    let bytes = crate::fs_util::read_bounded(file, 1_048_576, "binding")?;
     serde_json::from_slice(&bytes)
         .map_err(|e| format_json_error("binding", binding_path, &e).into())
 }
@@ -1046,12 +1092,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn append_line_with_rolls_back_on_partial_write_and_rejects_unterminated_log() {
+    fn append_line_with_rolls_back_on_partial_write_and_quarantines_unterminated_tail() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("binding.json.receipts.jsonl");
         let mut file = open_log_for_append(&path).unwrap();
-        append_line_with(&mut file, b"{\"ok\":1}\n", |f, b| f.write_all(b)).unwrap();
-        let err = append_line_with(&mut file, b"{\"ok\":2}\n", |f, b| {
+        append_line_with(&path, &mut file, b"{\"ok\":1}\n", |f, b| f.write_all(b)).unwrap();
+        let err = append_line_with(&path, &mut file, b"{\"ok\":2}\n", |f, b| {
             f.write_all(&b[..4])?;
             Err(std::io::Error::other("simulated ENOSPC"))
         })
@@ -1059,12 +1105,20 @@ mod tests {
         assert!(err.to_string().contains("simulated ENOSPC"));
         assert_eq!(fs::read(&path).unwrap(), b"{\"ok\":1}\n");
 
-        fs::write(&path, b"{\"partial\":true").unwrap();
+        fs::write(&path, b"{\"ok\":1}\n{\"partial\":true").unwrap();
         let mut reopened = open_log_for_append(&path).unwrap();
-        let splice_err =
-            append_line_with(&mut reopened, b"{\"next\":1}\n", |f, b| f.write_all(b)).unwrap_err();
-        assert!(splice_err.to_string().contains("unterminated"));
-        assert_eq!(fs::read(&path).unwrap(), b"{\"partial\":true");
+        append_line_with(&path, &mut reopened, b"{\"next\":1}\n", |f, b| {
+            f.write_all(b)
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"ok\":1}\n{\"next\":1}\n");
+        let frags: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".frag"))
+            .collect();
+        assert_eq!(frags.len(), 1);
+        assert_eq!(fs::read(frags[0].path()).unwrap(), b"{\"partial\":true");
     }
 
     #[test]
