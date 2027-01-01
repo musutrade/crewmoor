@@ -443,7 +443,7 @@ pub(super) fn read_regular_json<T: serde::de::DeserializeOwned>(
     path: &Path,
     label: &str,
 ) -> Result<T> {
-    let file = crate::message::verify_handoff::open_regular_nofollow(path)?;
+    let file = crate::fs_util::open_regular_nofollow(path)?;
     let bytes = crate::fs_util::read_bounded(file, MAX_JSON_BYTES, label)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -455,7 +455,7 @@ fn read_optional_regular_json<T: serde::de::DeserializeOwned>(
     if !ensure_regular_if_present(path, label)? {
         return Ok(None);
     }
-    let file = crate::message::verify_handoff::open_regular_nofollow(path)?;
+    let file = crate::fs_util::open_regular_nofollow(path)?;
     let bytes = crate::fs_util::read_bounded(file, MAX_JSON_BYTES, label)?;
     Ok(Some(serde_json::from_slice(&bytes)?))
 }

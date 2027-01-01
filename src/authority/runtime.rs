@@ -886,11 +886,12 @@ pub fn compute_unrecovered_gaps(
 ) -> Result<Vec<Span>, RattleAuthorityError> {
     let mut req = Vec::with_capacity(9 + recovered.len() * 8);
     codec::enc_compute_unrecovered_gaps(&mut req, total_len, recovered)?;
-    let local = journal_repair::compute_unrecovered_gaps(total_len, recovered).ok_or_else(|| {
-        RattleAuthorityError::ProtocolViolation(
-            "invalid recovered span sequence for gap computation".into(),
-        )
-    })?;
+    let local =
+        journal_repair::compute_unrecovered_gaps(total_len, recovered).ok_or_else(|| {
+            RattleAuthorityError::ProtocolViolation(
+                "invalid recovered span sequence for gap computation".into(),
+            )
+        })?;
     eval_global(
         "compute_unrecovered_gaps",
         &req,

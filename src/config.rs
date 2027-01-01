@@ -5,6 +5,21 @@ use std::path::PathBuf;
 /// Antigravity CLI per-session auto-compaction threshold override environment variable.
 pub const ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 
+/// Current schema version for `Config`, `Team`, and `Record` persisted files (Issue #142).
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// Validates an optional `schema_version` field: omitted (`None`, legacy v1) and
+/// `Some(CURRENT_SCHEMA_VERSION)` are accepted; `0` or future versions fail closed.
+pub fn validate_schema_version(version: Option<u32>, label: &str) -> Result<()> {
+    match version {
+        None | Some(CURRENT_SCHEMA_VERSION) => Ok(()),
+        Some(other) => Err(format!(
+            "unsupported {label} schema_version {other} (supported: {CURRENT_SCHEMA_VERSION})"
+        )
+        .into()),
+    }
+}
+
 /// Role workspace write policy (`read_write` default or `read_only` for audit roles).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +85,8 @@ impl AgentKind {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     pub team: String,
     pub role: String,
     pub runtime: Runtime,
@@ -202,6 +219,7 @@ impl Config {
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
+        validate_schema_version(self.schema_version, "config")?;
         name(&self.team)?;
         name(&self.role)?;
         self.validate_cross_fields()?;
@@ -282,9 +300,6 @@ impl Config {
     }
     fn validate_opencode(&self) -> Result<()> {
         if let Some(options) = &self.opencode {
-            if self.agent != AgentKind::OpenCode {
-                return Err("opencode options require agent=opencode".into());
-            }
             options.validate()?;
         }
         if let Some(registry) = &self.feedback_registry {
@@ -296,9 +311,6 @@ impl Config {
         let Some(host) = &self.host else {
             return Ok(());
         };
-        if self.runtime != Runtime::Tui {
-            return Err("external host mode requires tui".into());
-        }
         absolute(&host.socket)?;
         if let Some(id) = &host.workspace_id {
             native_id(id)?;
@@ -314,32 +326,14 @@ impl Config {
         if let Some(value) = &self.label {
             label(value)?;
         }
-        let mut tui = false;
         for value in [&self.workspace_label, &self.team_workspace]
             .into_iter()
             .flatten()
         {
-            tui = true;
             label(value)?;
         }
-        if tui && self.runtime != Runtime::Tui {
-            return Err("workspace labels and team workspace require tui".into());
-        }
-        self.validate_team_placement()
-    }
-    fn validate_team_placement(&self) -> Result<()> {
         if let Some(id) = &self.team_workspace {
             native_id(id)?;
-            if self.host.as_ref().is_none_or(|h| h.workspace_id.is_some()) {
-                return Err("team workspace needs a host without workspace_id".into());
-            }
-        }
-        if self.team_project.is_some()
-            && (self.runtime != Runtime::Core
-                || (self.app.is_none() && self.app_target.is_none())
-                || self.app.as_ref().is_some_and(|app| app.space_id.is_some()))
-        {
-            return Err("team project requires core project placement".into());
         }
         Ok(())
     }
@@ -363,10 +357,6 @@ impl Config {
         let Some(instance) = &self.feedback_instance else {
             return Ok(());
         };
-        if self.runtime == Runtime::Core && self.app.is_none() && self.agent != AgentKind::OpenCode
-        {
-            return Err("core feedback marker needs an existing App/core target".into());
-        }
         crate::feedback::model::instance_dir(std::path::Path::new("/"), instance).map(|_| ())
     }
     fn validate_paths(&self) -> Result<()> {

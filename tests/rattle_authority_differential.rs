@@ -1220,7 +1220,8 @@ fn check_journal_span_and_gap_ops(disp: &AuthorityDispatcher) {
             .unwrap();
         let mut prev_end = 0usize;
         for &s in &spans {
-            assert!(s.start < s.end && s.end <= sample.len());
+            assert!(s.start < s.end);
+            assert!(s.end <= sample.len());
             assert!(prev_end <= s.start);
             prev_end = s.end;
         }
@@ -1283,33 +1284,41 @@ fn check_journal_rejection_and_verdict_ops(disp: &AuthorityDispatcher) {
 fn check_journal_verdict_and_quarantine_theorems(disp: &AuthorityDispatcher) {
     for hc in [false, true] {
         for hf in [false, true] {
-            for hrec in [false, true] {
-                for hrej in [false, true] {
-                    let facts = RepairDecisionFacts {
-                        has_corrupt_fragments: hc,
-                        has_rejection_flag: hf,
-                        has_recovered_hook_rejection: hrec,
-                        any_unrecovered_has_rejection_fragment: hrej,
-                    };
-                    let mut buf = Vec::new();
-                    codec::enc_decide_repair_verdict(&mut buf, facts);
-                    let verdict = disp
-                        .dispatch(
-                            "decide_repair_verdict",
-                            &buf,
-                            || journal_repair::decide_repair_verdict(facts),
-                            codec::dec_repair_verdict,
-                        )
-                        .unwrap();
-                    if !hc {
-                        assert_eq!(verdict, RepairVerdict::CleanNoOp);
-                    } else if hrej && !hf && !hrec {
-                        assert_eq!(verdict, RepairVerdict::BlockedRejectionFragment);
-                    }
-                }
+            check_journal_verdict_pair(disp, hc, hf);
+        }
+    }
+    check_journal_quarantine_action(disp);
+}
+
+fn check_journal_verdict_pair(disp: &AuthorityDispatcher, hc: bool, hf: bool) {
+    for hrec in [false, true] {
+        for hrej in [false, true] {
+            let facts = RepairDecisionFacts {
+                has_corrupt_fragments: hc,
+                has_rejection_flag: hf,
+                has_recovered_hook_rejection: hrec,
+                any_unrecovered_has_rejection_fragment: hrej,
+            };
+            let mut buf = Vec::new();
+            codec::enc_decide_repair_verdict(&mut buf, facts);
+            let verdict = disp
+                .dispatch(
+                    "decide_repair_verdict",
+                    &buf,
+                    || journal_repair::decide_repair_verdict(facts),
+                    codec::dec_repair_verdict,
+                )
+                .unwrap();
+            if !hc {
+                assert_eq!(verdict, RepairVerdict::CleanNoOp);
+            } else if hrej && !hf && !hrec {
+                assert_eq!(verdict, RepairVerdict::BlockedRejectionFragment);
             }
         }
     }
+}
+
+fn check_journal_quarantine_action(disp: &AuthorityDispatcher) {
     for existing in [false, true] {
         let mut buf = Vec::new();
         codec::enc_decide_blocked_quarantine_action(&mut buf, existing);
@@ -1321,16 +1330,12 @@ fn check_journal_verdict_and_quarantine_theorems(disp: &AuthorityDispatcher) {
                 codec::dec_blocked_quarantine_action,
             )
             .unwrap();
-        assert_eq!(
-            action,
-            if existing {
-                BlockedQuarantineAction::ReuseExisting
-            } else {
-                BlockedQuarantineAction::WriteOnce
-            }
-        );
+        let expected = if existing {
+            BlockedQuarantineAction::ReuseExisting
+        } else {
+            BlockedQuarantineAction::WriteOnce
+        };
+        assert_eq!(action, expected);
     }
-    assert!(
-        journal_repair::compute_unrecovered_gaps(5, &[Span { start: 3, end: 2 }]).is_none()
-    );
+    assert!(journal_repair::compute_unrecovered_gaps(5, &[Span { start: 3, end: 2 }]).is_none());
 }

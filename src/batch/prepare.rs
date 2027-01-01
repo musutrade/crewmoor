@@ -269,7 +269,7 @@ fn load_rendered_rules(
     role: &BatchRoleSpec,
     wt_path: &Path,
 ) -> Result<Value> {
-    let file = crate::message::verify_handoff::open_regular_nofollow(tpl_path)?;
+    let file = crate::fs_util::open_regular_nofollow(tpl_path)?;
     let raw = String::from_utf8(crate::fs_util::read_bounded(
         file,
         1_048_576,

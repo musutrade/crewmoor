@@ -102,7 +102,7 @@ pub fn disband_batch(batch_dir: &Path) -> Result<BatchDisbandReport> {
 
 fn load_manifest(batch_dir: &Path) -> Result<BatchManifest> {
     let path = batch_dir.join("batch.json");
-    let file = crate::message::verify_handoff::open_regular_nofollow(&path)?;
+    let file = crate::fs_util::open_regular_nofollow(&path)?;
     let bytes = crate::fs_util::read_bounded(file, 1_048_576, "batch manifest")?;
     Ok(serde_json::from_slice(&bytes)?)
 }

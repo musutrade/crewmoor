@@ -15,7 +15,7 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const USAGE: &str = "usage: crewmoor team allow-rule TEAM_DIR ROLE [--skip-source] [--reason TEXT] [--for-message ID] [--expires EPOCH_SECS] [--until-rotate] -- ARGV...";
@@ -339,15 +339,7 @@ fn verify_policy_matches_record(spec: &super::Role, guard: &Guard, rules: &Path)
 
 fn acquire_rules_lock(rules: &Path) -> Result<File> {
     let lock_path = rules_lock_path(rules)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)?;
-    lock_file_with_retry(&file, LOCK_WAIT)?;
-    Ok(file)
+    crate::fs_util::acquire_advisory_lock(&lock_path, LOCK_WAIT, "rules file lock")
 }
 
 fn rules_lock_path(rules: &Path) -> Result<PathBuf> {
@@ -357,19 +349,6 @@ fn rules_lock_path(rules: &Path) -> Result<PathBuf> {
         .and_then(|s| s.to_str())
         .ok_or("rules file name must be UTF-8")?;
     Ok(parent.join(format!(".{name}.lock")))
-}
-
-fn lock_file_with_retry(file: &File, wait: Duration) -> Result<()> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(error) => return Err(format!("rules file is locked: {error}").into()),
-        }
-    }
 }
 
 pub(super) fn cli(args: &[String]) -> Result<Value> {
@@ -502,7 +481,7 @@ fn read_regular_json<T: serde::de::DeserializeOwned>(
     path: &Path,
     label: &'static str,
 ) -> Result<T> {
-    let file = crate::message::verify_handoff::open_regular_nofollow(path)?;
+    let file = crate::fs_util::open_regular_nofollow(path)?;
     let bytes = crate::fs_util::read_bounded(file, 1_048_576, label)?;
     Ok(serde_json::from_slice(&bytes)?)
 }

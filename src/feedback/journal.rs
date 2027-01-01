@@ -384,11 +384,8 @@ fn replace_tail_with_recovered(
 
 fn read_journal_with_tail(file: &mut fs::File) -> Result<(Vec<u8>, usize)> {
     file.seek(SeekFrom::Start(0))?;
-    let all = crate::fs_util::read_bounded(
-        file,
-        super::repair::MAX_JOURNAL_BYTES,
-        "feedback journal",
-    )?;
+    let all =
+        crate::fs_util::read_bounded(file, super::repair::MAX_JOURNAL_BYTES, "feedback journal")?;
     let complete = last_newline_end(&all);
     Ok((all, complete))
 }

@@ -226,6 +226,7 @@ mod tests {
 
     fn stub_record(runtime: Runtime, cwd: &Path) -> Record {
         let config = Config {
+            schema_version: None,
             team: "t".into(),
             role: "dev".into(),
             runtime,

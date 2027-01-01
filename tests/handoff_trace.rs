@@ -696,6 +696,7 @@ fn populate_trace_fixture(base: &Path, team_dir: &Path, reg: &Path) -> TraceFixt
     fs::create_dir_all(team_dir.join("roles/worker/rotations/1")).unwrap();
 
     let team = Team {
+        schema_version: None,
         team: "alpha".into(),
         task: "issue-144".into(),
         runtime: Runtime::Tui,
@@ -744,6 +745,7 @@ fn populate_trace_fixture(base: &Path, team_dir: &Path, reg: &Path) -> TraceFixt
 
     // Archived launch record for gen#1.
     let arch_cfg = crewmoor::config::Config {
+        schema_version: None,
         team: "alpha".into(),
         role: "worker".into(),
         runtime: Runtime::Tui,

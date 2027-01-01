@@ -1,6 +1,8 @@
 //! Zero-write, lock-free read-only team status snapshot (`crewmoor team status`).
 use super::{
-    Role, Team, launch_root, role_dir,
+    Role, Team,
+    cli::{OutputFormat, parse_positional_and_format},
+    launch_root, role_dir,
     status_checks::{PeerSnapshot, inspect_binding, inspect_session_store},
     status_context::{ContextSummary, format_compact_context, inspect_role_context},
 };
@@ -924,12 +926,6 @@ fn compact_store(store: &SessionStoreSummary) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OutputFormat {
-    Json,
-    Compact,
-}
-
 pub(super) fn cli(args: &[String]) -> Result<()> {
     let (dir, format) = parse_args(args)?;
     let snapshot = status(Path::new(dir))?;
@@ -955,44 +951,9 @@ fn emit_status(snapshot: &TeamStatus, format: OutputFormat) -> Result<()> {
 }
 
 fn parse_args(args: &[String]) -> Result<(&str, OutputFormat)> {
-    let mut format = None;
-    let mut positional = Vec::new();
-    for arg in args {
-        apply_arg(arg, &mut format, &mut positional)?;
-    }
+    let (positional, format) = parse_positional_and_format(args, "status")?;
     let [dir] = positional.as_slice() else {
         return Err(STATUS_USAGE.into());
     };
-    Ok((dir, format.unwrap_or(OutputFormat::Json)))
-}
-
-fn apply_arg<'a>(
-    arg: &'a str,
-    format: &mut Option<OutputFormat>,
-    positional: &mut Vec<&'a str>,
-) -> Result<()> {
-    if let Some(selected) = parse_format_flag(arg) {
-        return set_format(format, selected);
-    }
-    if arg.starts_with('-') {
-        return Err(format!("unknown team status option: {arg}").into());
-    }
-    positional.push(arg);
-    Ok(())
-}
-
-fn parse_format_flag(arg: &str) -> Option<OutputFormat> {
-    match arg {
-        "--compact" => Some(OutputFormat::Compact),
-        "--json" => Some(OutputFormat::Json),
-        _ => None,
-    }
-}
-
-fn set_format(slot: &mut Option<OutputFormat>, value: OutputFormat) -> Result<()> {
-    if slot.is_some() {
-        return Err("duplicate or conflicting output format option".into());
-    }
-    *slot = Some(value);
-    Ok(())
+    Ok((dir, format))
 }

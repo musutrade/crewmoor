@@ -8,9 +8,8 @@ use crate::config::AgentKind;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -328,18 +327,8 @@ fn is_real_dir(path: &Path) -> bool {
 }
 
 fn read_regular_tail(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let mut file = open_regular_readonly(path)?;
+    let mut file = crate::fs_util::open_regular_nofollow_capped(path, u64::MAX).ok()?;
     read_complete_tail_lines(&mut file, max_bytes)
-}
-
-fn open_regular_readonly(path: &Path) -> Option<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    meta.is_file().then_some(file)
 }
 
 fn read_complete_tail_lines(file: &mut File, max_bytes: u64) -> Option<Vec<u8>> {

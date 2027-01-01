@@ -32,6 +32,8 @@ pub struct Clock<N, P> {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Team {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     pub team: String,
     pub task: String,
     pub runtime: Runtime,
@@ -118,13 +120,14 @@ impl Team {
     }
     /// Pure structural validation (no external checker subprocess); safe for `stop`/`bind`.
     pub(crate) fn validate_schema(&self) -> Result<()> {
+        crate::config::validate_schema_version(self.schema_version, "team")?;
         crate::config::name(&self.team)?;
         model::identifier(&self.task)?;
         crate::config::absolute(&self.feedback_registry)?;
         self.validate_team_authority()?;
         self.validate_target()?;
         self.validate_role_schemas()?;
-        self.validate_tabs()?;
+        self.validate_labels()?;
         self.role(&self.dispatcher).map(|_| ())
     }
     fn validate_team_authority(&self) -> Result<()> {
@@ -171,17 +174,17 @@ impl Team {
         }
         Ok(())
     }
-    /// TUI teams use an existing host; core teams use an existing App/core target.
+    /// Validates host workspace_id / core app_target path shapes after authority cross-field checks.
     fn validate_target(&self) -> Result<()> {
-        match (&self.runtime, &self.host, &self.app_target) {
-            (Runtime::Tui, Some(host), None) => host
-                .workspace_id
-                .as_deref()
-                .map_or(Ok(()), crate::config::native_id),
-            (Runtime::Core, None, Some(path)) => crate::config::absolute(path),
-            (Runtime::Tui, _, _) => Err("runtime=tui team needs host and no app_target".into()),
-            (Runtime::Core, _, _) => Err("runtime=core team needs app_target and no host".into()),
+        if let Some(host) = &self.host
+            && let Some(id) = host.workspace_id.as_deref()
+        {
+            crate::config::native_id(id)?;
         }
+        if let Some(path) = &self.app_target {
+            crate::config::absolute(path)?;
+        }
+        Ok(())
     }
     /// Role names become path components; validate names and reminders before any write.
     fn validate_role_schemas(&self) -> Result<()> {
@@ -189,18 +192,6 @@ impl Team {
             validate_role_schema(role)?;
         }
         crate::config::name(&self.dispatcher)
-    }
-    /// Per-role tabs place core terminals in the existing App only; workspace_label is TUI-only.
-    fn validate_tabs(&self) -> Result<()> {
-        if self.runtime != Runtime::Core
-            && let Some(role) = self.roles.iter().find(|r| r.tab_id.is_some())
-        {
-            return Err(format!("role {} tab_id needs runtime=core", role.role).into());
-        }
-        if self.runtime != Runtime::Tui && self.workspace_label.is_some() {
-            return Err("workspace_label needs runtime=tui".into());
-        }
-        self.validate_labels()
     }
     fn validate_labels(&self) -> Result<()> {
         for role in &self.roles {
@@ -313,6 +304,7 @@ impl Team {
         let app_target = app.is_none().then(|| self.app_target.clone()).flatten();
         let cwd = role.cwd.canonicalize().unwrap_or_else(|_| role.cwd.clone());
         Ok(Config {
+            schema_version: self.schema_version,
             team: self.team.clone(),
             role: role.role.clone(),
             runtime: self.runtime.clone(),

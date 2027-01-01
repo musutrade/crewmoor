@@ -592,6 +592,7 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
         session_scope: None,
     };
     let team = Team {
+        schema_version: None,
         team: "alpha".into(),
         task: "issue-145".into(),
         runtime: Runtime::Tui,
@@ -887,7 +888,7 @@ fn trust_check_verifies_components_and_detects_sha256_symlink_and_protocol_drift
     );
     let checker_sha = sha256_file(&checker);
 
-    // 1. Trusted checker with matching SHA-256 -> trusted (verifies CMRA/v2 protocol metadata).
+    // 1. Trusted checker with matching SHA-256 -> trusted (verifies CMRA/v3 protocol metadata).
     let ok = run_trust_check(&TrustCheckOptions {
         checker: Some(checker.clone()),
         expected_checker_sha256: Some(checker_sha.clone()),
@@ -896,8 +897,8 @@ fn trust_check_verifies_components_and_detects_sha256_symlink_and_protocol_drift
     });
     assert!(!ok.drift_detected);
     assert_eq!(ok.overall, "trusted");
-    assert_eq!(ok.cmra_protocol_version, 2);
-    assert_eq!(ok.cmra_required_capabilities, 0x0007);
+    assert_eq!(ok.cmra_protocol_version, 3);
+    assert_eq!(ok.cmra_required_capabilities, 0x000F);
     let compact = format_trust_compact(&ok);
     assert!(compact.contains("信任锚握手：trusted"));
 
@@ -1075,6 +1076,7 @@ fn prepare_observed_role(
     )
     .unwrap();
     let cfg = crewmoor::config::Config {
+        schema_version: None,
         team: team.team.clone(),
         role: role.into(),
         runtime: Runtime::Tui,

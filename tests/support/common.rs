@@ -16,6 +16,7 @@ pub fn directory() -> tempfile::TempDir {
 }
 pub fn config(base: &Path, runtime: Runtime) -> Config {
     Config {
+        schema_version: None,
         team: "test-team".into(),
         role: "probe".into(),
         runtime,

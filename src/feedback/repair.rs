@@ -442,7 +442,8 @@ fn blocked_quarantine_dir(root: &Path, raw: &[u8]) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(raw);
     let hex = hasher.finalize_hex();
-    root.join("quarantine").join(format!("blocked-{}", &hex[..16]))
+    root.join("quarantine")
+        .join(format!("blocked-{}", &hex[..16]))
 }
 
 fn write_blocked_evidence(

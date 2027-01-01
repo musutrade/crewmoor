@@ -447,7 +447,8 @@ fn verify_journal_repair_codec_tags() {
     assert!(codec::enc_scan_object_spans(&mut buf, &huge).is_err());
     assert!(codec::enc_has_rejection_fragment(&mut buf, &huge).is_err());
     assert!(
-        codec::enc_compute_unrecovered_gaps(&mut buf, codec::MAX_JOURNAL_LINE_LEN + 1, &[]).is_err()
+        codec::enc_compute_unrecovered_gaps(&mut buf, codec::MAX_JOURNAL_LINE_LEN + 1, &[])
+            .is_err()
     );
     assert!(codec::dec_spans(&mut Decoder::new(&[1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0])).is_ok());
     assert!(codec::dec_spans(&mut Decoder::new(&[0xff, 0xff, 0x01, 0x00])).is_err());

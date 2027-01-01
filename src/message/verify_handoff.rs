@@ -29,15 +29,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(target_os = "linux")]
-use std::{
-    ffi::CString,
-    os::{
-        fd::{FromRawFd, OwnedFd},
-        unix::ffi::OsStrExt,
-    },
-};
-
 const MAX_EVIDENCE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const VERIFY_NOTE: &str =
@@ -522,61 +513,8 @@ fn read_retry_eintr(src: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-pub(crate) fn open_regular_nofollow(path: &Path) -> std::result::Result<File, String> {
-    open_regular_nofollow_capped(path, MAX_EVIDENCE_FILE_BYTES)
-}
-
-pub(crate) fn open_regular_nofollow_capped(
-    path: &Path,
-    max_bytes: u64,
-) -> std::result::Result<File, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let cpath = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| format!("invalid NUL byte in path: {}", path.display()))?;
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        // SAFETY: `cpath` is a valid NUL-terminated C string; `open` returns an owned fd or -1.
-        let raw = unsafe { libc::open(cpath.as_ptr(), flags) };
-        if raw < 0 {
-            return Err(format_open_error(path, io::Error::last_os_error()));
-        }
-        // SAFETY: `raw` is a freshly opened valid file descriptor.
-        let file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
-        verify_regular_fd(path, file, max_bytes)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (path, max_bytes);
-        Err("nofollow regular-file verification requires Linux".into())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn format_open_error(path: &Path, err: io::Error) -> String {
-    if err.raw_os_error() == Some(libc::ELOOP) {
-        return format!("symlink rejected: {}", path.display());
-    }
-    format!("cannot open {}: {err}", path.display())
-}
-
-#[cfg(target_os = "linux")]
-fn verify_regular_fd(path: &Path, file: File, max_bytes: u64) -> std::result::Result<File, String> {
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "not a regular file (FIFO/dir/special rejected): {}",
-            path.display()
-        ));
-    }
-    if meta.len() > max_bytes {
-        return Err(format!(
-            "file exceeds {max_bytes} bytes: {}",
-            path.display()
-        ));
-    }
-    Ok(file)
+fn open_regular_nofollow(path: &Path) -> std::result::Result<File, String> {
+    crate::fs_util::open_regular_nofollow_capped(path, MAX_EVIDENCE_FILE_BYTES)
 }
 
 // ── Gate check exit code, log SHA-256, and CRAP/diff scope verification ─────

@@ -8,6 +8,58 @@ use std::{path::Path, time::Instant};
 
 pub(super) const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | status TEAM_DIR [--compact|--json] | bind TEAM_DIR (WORKER|--all) | rotate TEAM_DIR WORKER [--compact|--json] | stop TEAM_DIR | compact TEAM_DIR ROLE | constraint TEAM_DIR ROLE TEXT_FILE | allow-rule TEAM_DIR ROLE [--skip-source] -- ARGV... | rename-tabs TEAM_DIR";
 
+/// Shared output format selector for `team status` and `team rotate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputFormat {
+    Json,
+    Compact,
+}
+
+/// Parses positional arguments alongside an optional `--compact` or `--json` flag.
+pub(super) fn parse_positional_and_format<'a>(
+    args: &'a [String],
+    cmd: &str,
+) -> Result<(Vec<&'a str>, OutputFormat)> {
+    let mut format = None;
+    let mut positional = Vec::new();
+    for arg in args {
+        apply_format_arg(arg, &mut format, &mut positional, cmd)?;
+    }
+    Ok((positional, format.unwrap_or(OutputFormat::Json)))
+}
+
+fn apply_format_arg<'a>(
+    arg: &'a str,
+    format: &mut Option<OutputFormat>,
+    positional: &mut Vec<&'a str>,
+    cmd: &str,
+) -> Result<()> {
+    if let Some(selected) = parse_format_flag(arg) {
+        return set_format(format, selected);
+    }
+    if arg.starts_with('-') {
+        return Err(format!("unknown team {cmd} option: {arg}").into());
+    }
+    positional.push(arg);
+    Ok(())
+}
+
+fn parse_format_flag(arg: &str) -> Option<OutputFormat> {
+    match arg {
+        "--compact" => Some(OutputFormat::Compact),
+        "--json" => Some(OutputFormat::Json),
+        _ => None,
+    }
+}
+
+fn set_format(slot: &mut Option<OutputFormat>, value: OutputFormat) -> Result<()> {
+    if slot.is_some() {
+        return Err("duplicate or conflicting output format option".into());
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
         return Ok(());
