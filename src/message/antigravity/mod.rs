@@ -225,12 +225,27 @@ pub(crate) fn has_active_invocation(
     session: &str,
     stop_ms: u64,
 ) -> Result<bool> {
+    Ok(active_invocation_ms(registry, instance, session, stop_ms)?.is_some())
+}
+
+/// Returns `Some(received_ms)` when an active `PreInvocation` exists for `instance` newer than
+/// `stop_ms` or from a foreign conversation, or `None` when no active invocation is recorded.
+pub(super) fn active_invocation_ms(
+    registry: &Path,
+    instance: &str,
+    session: &str,
+    stop_ms: u64,
+) -> Result<Option<u64>> {
     let path = feedback::model::instance_dir(registry, instance)?.join(INVOCATION_FILE);
     let Some(bytes) = read_optional(&path)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let invocation: Invocation = serde_json::from_slice(&bytes)?;
-    Ok(invocation.received_ms > stop_ms || invocation.conversation_id != session)
+    if invocation.received_ms > stop_ms || invocation.conversation_id != session {
+        Ok(Some(invocation.received_ms))
+    } else {
+        Ok(None)
+    }
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {

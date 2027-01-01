@@ -1,0 +1,731 @@
+//! CrewMoor verified message protocol, receipt timeline aggregation,
+//! Antigravity PreInvocation / reconcile state machine, and feedback halt-storm
+//! deduplication kernel (`//message_protocol`).
+//!
+//! All production functions are `#![total]` with machine-checked AnTT contracts.
+
+#![total]
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum SendOutcome {
+    Accepted = 0,
+    TicketQueued = 1,
+    HookInjected = 2,
+    RejectedAgentBlocked = 3,
+    RejectedNotStarted = 4,
+    RejectedSpawnFailed = 5,
+    RejectedCoreNotSubmitted = 6,
+    RejectedCoreRejected = 7,
+    RejectedJournalCorrupt = 8,
+    RejectedSessionChanged = 9,
+    RejectedSocketChanged = 10,
+    RejectedRoleInvalid = 11,
+    RejectedMessageInvalid = 12,
+    RejectedProcessOrLocationMismatch = 13,
+    RejectedBeforeSubmitOther = 14,
+    UnconfirmedTimeout = 15,
+    UnconfirmedPostSubmitIdentityChanged = 16,
+    UnconfirmedPostSubmitWithdrawn = 17,
+    UnconfirmedHookRefused = 18,
+    UnconfirmedOther = 19,
+}
+
+impl Model for SendOutcome {
+    ghost Value = { specs.SendOutcome };
+    ghost Accepted = { specs.SendOutcome.Accepted };
+    ghost TicketQueued = { specs.SendOutcome.TicketQueued };
+    ghost HookInjected = { specs.SendOutcome.HookInjected };
+    ghost RejectedAgentBlocked = { specs.SendOutcome.RejectedAgentBlocked };
+    ghost RejectedNotStarted = { specs.SendOutcome.RejectedNotStarted };
+    ghost RejectedSpawnFailed = { specs.SendOutcome.RejectedSpawnFailed };
+    ghost RejectedCoreNotSubmitted = { specs.SendOutcome.RejectedCoreNotSubmitted };
+    ghost RejectedCoreRejected = { specs.SendOutcome.RejectedCoreRejected };
+    ghost RejectedJournalCorrupt = { specs.SendOutcome.RejectedJournalCorrupt };
+    ghost RejectedSessionChanged = { specs.SendOutcome.RejectedSessionChanged };
+    ghost RejectedSocketChanged = { specs.SendOutcome.RejectedSocketChanged };
+    ghost RejectedRoleInvalid = { specs.SendOutcome.RejectedRoleInvalid };
+    ghost RejectedMessageInvalid = { specs.SendOutcome.RejectedMessageInvalid };
+    ghost RejectedProcessOrLocationMismatch = { specs.SendOutcome.RejectedProcessOrLocationMismatch };
+    ghost RejectedBeforeSubmitOther = { specs.SendOutcome.RejectedBeforeSubmitOther };
+    ghost UnconfirmedTimeout = { specs.SendOutcome.UnconfirmedTimeout };
+    ghost UnconfirmedPostSubmitIdentityChanged = { specs.SendOutcome.UnconfirmedPostSubmitIdentityChanged };
+    ghost UnconfirmedPostSubmitWithdrawn = { specs.SendOutcome.UnconfirmedPostSubmitWithdrawn };
+    ghost UnconfirmedHookRefused = { specs.SendOutcome.UnconfirmedHookRefused };
+    ghost UnconfirmedOther = { specs.SendOutcome.UnconfirmedOther };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum ReceiptCategory {
+    ChannelAccepted = 0,
+    RejectedBeforeSubmit = 1,
+    Unconfirmed = 2,
+}
+
+impl Model for ReceiptCategory {
+    ghost Value = { specs.ReceiptCategory };
+    ghost ChannelAccepted = { specs.ReceiptCategory.ChannelAccepted };
+    ghost RejectedBeforeSubmit = { specs.ReceiptCategory.RejectedBeforeSubmit };
+    ghost Unconfirmed = { specs.ReceiptCategory.Unconfirmed };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum CliDisplayKind {
+    Accepted = 0,
+    TicketQueued = 1,
+    HookInjected = 2,
+    RejectedBeforeSubmit = 3,
+    Unconfirmed = 4,
+}
+
+impl Model for CliDisplayKind {
+    ghost Value = { specs.CliDisplayKind };
+    ghost Accepted = { specs.CliDisplayKind.Accepted };
+    ghost TicketQueued = { specs.CliDisplayKind.TicketQueued };
+    ghost HookInjected = { specs.CliDisplayKind.HookInjected };
+    ghost RejectedBeforeSubmit = { specs.CliDisplayKind.RejectedBeforeSubmit };
+    ghost Unconfirmed = { specs.CliDisplayKind.Unconfirmed };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct OutcomeMapping {
+    pub receipt_category: ReceiptCategory,
+    pub cli_display: CliDisplayKind,
+}
+
+impl Model for OutcomeMapping {
+    ghost Value = { specs.OutcomeMapping };
+    ghost OutcomeMapping = {
+        λ receipt_category cli_display.
+        record {
+            receipt_category = receipt_category;
+            cli_display = cli_display;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum ReceiptStatus {
+    ChannelAccepted = 0,
+    RejectedBeforeSubmit = 1,
+    Unconfirmed = 2,
+    TicketRevoked = 3,
+}
+
+impl Model for ReceiptStatus {
+    ghost Value = { specs.ReceiptStatus };
+    ghost ChannelAccepted = { specs.ReceiptStatus.ChannelAccepted };
+    ghost RejectedBeforeSubmit = { specs.ReceiptStatus.RejectedBeforeSubmit };
+    ghost Unconfirmed = { specs.ReceiptStatus.Unconfirmed };
+    ghost TicketRevoked = { specs.ReceiptStatus.TicketRevoked };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum BusinessCompletion {
+    Unknown = 0,
+    InferredForbidden = 1,
+}
+
+impl Model for BusinessCompletion {
+    ghost Value = { specs.BusinessCompletion };
+    ghost Unknown = { specs.BusinessCompletion.Unknown };
+    ghost InferredForbidden = { specs.BusinessCompletion.InferredForbidden };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct TimelineState {
+    pub has_any: bool,
+    pub latest_status: ReceiptStatus,
+    pub had_accepted: bool,
+    pub had_unconfirmed: bool,
+    pub business_completion: BusinessCompletion,
+}
+
+impl Model for TimelineState {
+    ghost Value = { specs.TimelineState };
+    ghost TimelineState = {
+        λ has_any latest_status had_accepted had_unconfirmed business_completion.
+        record {
+            has_any = has_any;
+            latest_status = latest_status;
+            had_accepted = had_accepted;
+            had_unconfirmed = had_unconfirmed;
+            business_completion = business_completion;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum QueryReplyMode {
+    NoReplies = 0,
+    OrphanSingleDirectionReplies = 1,
+    OrphanMultipleDirectionReplies = 2,
+    PrimaryDirectionReplies = 3,
+    AmbiguousMultiDirectionReplies = 4,
+}
+
+impl Model for QueryReplyMode {
+    ghost Value = { specs.QueryReplyMode };
+    ghost NoReplies = { specs.QueryReplyMode.NoReplies };
+    ghost OrphanSingleDirectionReplies = { specs.QueryReplyMode.OrphanSingleDirectionReplies };
+    ghost OrphanMultipleDirectionReplies = { specs.QueryReplyMode.OrphanMultipleDirectionReplies };
+    ghost PrimaryDirectionReplies = { specs.QueryReplyMode.PrimaryDirectionReplies };
+    ghost AmbiguousMultiDirectionReplies = { specs.QueryReplyMode.AmbiguousMultiDirectionReplies };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum TicketBatchPlan {
+    HandleUnavailable = 0,
+    RefuseAllAndTerminateFirst = 1,
+    IsolateRefuseMismatchedAndClaimValid = 2,
+    ClaimAllAndInject = 3,
+}
+
+impl Model for TicketBatchPlan {
+    ghost Value = { specs.TicketBatchPlan };
+    ghost HandleUnavailable = { specs.TicketBatchPlan.HandleUnavailable };
+    ghost RefuseAllAndTerminateFirst = { specs.TicketBatchPlan.RefuseAllAndTerminateFirst };
+    ghost IsolateRefuseMismatchedAndClaimValid = { specs.TicketBatchPlan.IsolateRefuseMismatchedAndClaimValid };
+    ghost ClaimAllAndInject = { specs.TicketBatchPlan.ClaimAllAndInject };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum TerminateReason {
+    Unavailable = 0,
+    Refused = 1,
+}
+
+impl Model for TerminateReason {
+    ghost Value = { specs.TerminateReason };
+    ghost Unavailable = { specs.TerminateReason.Unavailable };
+    ghost Refused = { specs.TerminateReason.Refused };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum ReconcileVerdict {
+    AllowExpired = 0,
+    DenyWaitWindowNotElapsed = 1,
+    AllowCoreIdle = 2,
+    AllowTuiIdle = 3,
+    DenyNotIdleOrActiveInvocation = 4,
+}
+
+impl Model for ReconcileVerdict {
+    ghost Value = { specs.ReconcileVerdict };
+    ghost AllowExpired = { specs.ReconcileVerdict.AllowExpired };
+    ghost DenyWaitWindowNotElapsed = { specs.ReconcileVerdict.DenyWaitWindowNotElapsed };
+    ghost AllowCoreIdle = { specs.ReconcileVerdict.AllowCoreIdle };
+    ghost AllowTuiIdle = { specs.ReconcileVerdict.AllowTuiIdle };
+    ghost DenyNotIdleOrActiveInvocation = { specs.ReconcileVerdict.DenyNotIdleOrActiveInvocation };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct ReconcileFacts {
+    pub now_ms: u64,
+    pub created_ms: u64,
+    pub expires_ms: u64,
+    pub required_wait_ms: u64,
+    pub is_core_runtime: bool,
+    pub core_reports_idle_or_done: bool,
+    pub tui_reports_idle: bool,
+    pub has_active_invocation: bool,
+    pub invocation_received_ms: u64,
+    pub latest_stop_non_idle: bool,
+}
+
+impl Model for ReconcileFacts {
+    ghost Value = { specs.ReconcileFacts };
+    ghost ReconcileFacts = {
+        λ now_ms created_ms expires_ms required_wait_ms is_core_runtime core_reports_idle_or_done tui_reports_idle has_active_invocation invocation_received_ms latest_stop_non_idle.
+        record {
+            now_ms = now_ms;
+            created_ms = created_ms;
+            expires_ms = expires_ms;
+            required_wait_ms = required_wait_ms;
+            is_core_runtime = is_core_runtime;
+            core_reports_idle_or_done = core_reports_idle_or_done;
+            tui_reports_idle = tui_reports_idle;
+            has_active_invocation = has_active_invocation;
+            invocation_received_ms = invocation_received_ms;
+            latest_stop_non_idle = latest_stop_non_idle;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum FeedbackForwardAction {
+    RecordAndForwardNormal = 0,
+    RecordLocalOnly = 1,
+    RejectAndForwardHaltOnce = 2,
+    RejectLocalOnlySuppressed = 3,
+    RefuseUnbound = 4,
+}
+
+impl Model for FeedbackForwardAction {
+    ghost Value = { specs.FeedbackForwardAction };
+    ghost RecordAndForwardNormal = { specs.FeedbackForwardAction.RecordAndForwardNormal };
+    ghost RecordLocalOnly = { specs.FeedbackForwardAction.RecordLocalOnly };
+    ghost RejectAndForwardHaltOnce = { specs.FeedbackForwardAction.RejectAndForwardHaltOnce };
+    ghost RejectLocalOnlySuppressed = { specs.FeedbackForwardAction.RejectLocalOnlySuppressed };
+    ghost RefuseUnbound = { specs.FeedbackForwardAction.RefuseUnbound };
+}
+
+pub fn decode_send_outcome(tag: u8) -> Option<SendOutcome> {
+    match tag {
+        0 => Some(SendOutcome::Accepted),
+        1 => Some(SendOutcome::TicketQueued),
+        2 => Some(SendOutcome::HookInjected),
+        3 => Some(SendOutcome::RejectedAgentBlocked),
+        4 => Some(SendOutcome::RejectedNotStarted),
+        5 => Some(SendOutcome::RejectedSpawnFailed),
+        6 => Some(SendOutcome::RejectedCoreNotSubmitted),
+        7 => Some(SendOutcome::RejectedCoreRejected),
+        8 => Some(SendOutcome::RejectedJournalCorrupt),
+        9 => Some(SendOutcome::RejectedSessionChanged),
+        10 => Some(SendOutcome::RejectedSocketChanged),
+        11 => Some(SendOutcome::RejectedRoleInvalid),
+        12 => Some(SendOutcome::RejectedMessageInvalid),
+        13 => Some(SendOutcome::RejectedProcessOrLocationMismatch),
+        14 => Some(SendOutcome::RejectedBeforeSubmitOther),
+        15 => Some(SendOutcome::UnconfirmedTimeout),
+        16 => Some(SendOutcome::UnconfirmedPostSubmitIdentityChanged),
+        17 => Some(SendOutcome::UnconfirmedPostSubmitWithdrawn),
+        18 => Some(SendOutcome::UnconfirmedHookRefused),
+        19 => Some(SendOutcome::UnconfirmedOther),
+        _ => None,
+    }
+}
+
+pub fn decode_cli_display_kind(tag: u8) -> Option<CliDisplayKind> {
+    match tag {
+        0 => Some(CliDisplayKind::Accepted),
+        1 => Some(CliDisplayKind::TicketQueued),
+        2 => Some(CliDisplayKind::HookInjected),
+        3 => Some(CliDisplayKind::RejectedBeforeSubmit),
+        4 => Some(CliDisplayKind::Unconfirmed),
+        _ => None,
+    }
+}
+
+pub fn decode_receipt_status(tag: u8) -> Option<ReceiptStatus> {
+    match tag {
+        0 => Some(ReceiptStatus::ChannelAccepted),
+        1 => Some(ReceiptStatus::RejectedBeforeSubmit),
+        2 => Some(ReceiptStatus::Unconfirmed),
+        3 => Some(ReceiptStatus::TicketRevoked),
+        _ => None,
+    }
+}
+
+pub fn decode_business_completion(tag: u8) -> Option<BusinessCompletion> {
+    match tag {
+        0 => Some(BusinessCompletion::Unknown),
+        1 => Some(BusinessCompletion::InferredForbidden),
+        _ => None,
+    }
+}
+
+pub fn decode_ticket_batch_plan(tag: u8) -> Option<TicketBatchPlan> {
+    match tag {
+        0 => Some(TicketBatchPlan::HandleUnavailable),
+        1 => Some(TicketBatchPlan::RefuseAllAndTerminateFirst),
+        2 => Some(TicketBatchPlan::IsolateRefuseMismatchedAndClaimValid),
+        3 => Some(TicketBatchPlan::ClaimAllAndInject),
+        _ => None,
+    }
+}
+
+pub fn decode_terminate_reason(tag: u8) -> Option<TerminateReason> {
+    match tag {
+        0 => Some(TerminateReason::Unavailable),
+        1 => Some(TerminateReason::Refused),
+        _ => None,
+    }
+}
+
+pub fn map_send_outcome(outcome: SendOutcome) -> OutcomeMapping
+    ensures { result ≡ specs.map-send-outcome outcome }
+{
+    match outcome {
+        SendOutcome::Accepted => OutcomeMapping {
+            receipt_category: ReceiptCategory::ChannelAccepted,
+            cli_display: CliDisplayKind::Accepted,
+        },
+        SendOutcome::TicketQueued => OutcomeMapping {
+            receipt_category: ReceiptCategory::ChannelAccepted,
+            cli_display: CliDisplayKind::TicketQueued,
+        },
+        SendOutcome::HookInjected => OutcomeMapping {
+            receipt_category: ReceiptCategory::ChannelAccepted,
+            cli_display: CliDisplayKind::HookInjected,
+        },
+        SendOutcome::RejectedAgentBlocked
+        | SendOutcome::RejectedNotStarted
+        | SendOutcome::RejectedSpawnFailed
+        | SendOutcome::RejectedCoreNotSubmitted
+        | SendOutcome::RejectedCoreRejected
+        | SendOutcome::RejectedJournalCorrupt
+        | SendOutcome::RejectedSessionChanged
+        | SendOutcome::RejectedSocketChanged
+        | SendOutcome::RejectedRoleInvalid
+        | SendOutcome::RejectedMessageInvalid
+        | SendOutcome::RejectedProcessOrLocationMismatch
+        | SendOutcome::RejectedBeforeSubmitOther => OutcomeMapping {
+            receipt_category: ReceiptCategory::RejectedBeforeSubmit,
+            cli_display: CliDisplayKind::RejectedBeforeSubmit,
+        },
+        SendOutcome::UnconfirmedTimeout
+        | SendOutcome::UnconfirmedPostSubmitIdentityChanged
+        | SendOutcome::UnconfirmedPostSubmitWithdrawn
+        | SendOutcome::UnconfirmedHookRefused
+        | SendOutcome::UnconfirmedOther => OutcomeMapping {
+            receipt_category: ReceiptCategory::Unconfirmed,
+            cli_display: CliDisplayKind::Unconfirmed,
+        },
+    }
+}
+
+pub fn cli_display_to_receipt_category(cli: CliDisplayKind) -> ReceiptCategory
+    ensures { result ≡ specs.cli-display-to-receipt-category cli }
+{
+    match cli {
+        CliDisplayKind::Accepted
+        | CliDisplayKind::TicketQueued
+        | CliDisplayKind::HookInjected => ReceiptCategory::ChannelAccepted,
+        CliDisplayKind::RejectedBeforeSubmit => ReceiptCategory::RejectedBeforeSubmit,
+        CliDisplayKind::Unconfirmed => ReceiptCategory::Unconfirmed,
+    }
+}
+
+fn is_receipt_accepted(s: ReceiptStatus) -> bool
+    ensures { result ≡ specs.is-receipt-accepted s }
+{
+    match s {
+        ReceiptStatus::ChannelAccepted => true,
+        ReceiptStatus::RejectedBeforeSubmit
+        | ReceiptStatus::Unconfirmed
+        | ReceiptStatus::TicketRevoked => false,
+    }
+}
+
+fn is_receipt_unconfirmed(s: ReceiptStatus) -> bool
+    ensures { result ≡ specs.is-receipt-unconfirmed s }
+{
+    match s {
+        ReceiptStatus::Unconfirmed => true,
+        ReceiptStatus::ChannelAccepted
+        | ReceiptStatus::RejectedBeforeSubmit
+        | ReceiptStatus::TicketRevoked => false,
+    }
+}
+
+pub fn timeline_init() -> TimelineState
+    ensures { result ≡ specs.timeline-init }
+{
+    TimelineState {
+        has_any: false,
+        latest_status: ReceiptStatus::RejectedBeforeSubmit,
+        had_accepted: false,
+        had_unconfirmed: false,
+        business_completion: BusinessCompletion::Unknown,
+    }
+}
+
+pub fn timeline_step(state: TimelineState, status: ReceiptStatus) -> TimelineState
+    ensures { result ≡ specs.timeline-step state status }
+{
+    TimelineState {
+        has_any: true,
+        latest_status: status,
+        had_accepted: state.had_accepted || is_receipt_accepted(status),
+        had_unconfirmed: state.had_unconfirmed || is_receipt_unconfirmed(status),
+        business_completion: BusinessCompletion::Unknown,
+    }
+}
+
+pub fn decide_query_reply_mode(
+    origin_dirs: u64,
+    bound_origin_dirs: u64,
+    orphan_replies: u64,
+    orphan_reply_dirs: u64,
+) -> QueryReplyMode
+    ensures {
+        result ≡ specs.decide-query-reply-mode origin_dirs bound_origin_dirs orphan_replies orphan_reply_dirs
+    }
+{
+    if origin_dirs == 0 {
+        if orphan_replies == 0 {
+            QueryReplyMode::NoReplies
+        } else if orphan_reply_dirs == 1 {
+            QueryReplyMode::OrphanSingleDirectionReplies
+        } else {
+            QueryReplyMode::OrphanMultipleDirectionReplies
+        }
+    } else if origin_dirs == 1 || bound_origin_dirs == 1 {
+        QueryReplyMode::PrimaryDirectionReplies
+    } else {
+        QueryReplyMode::AmbiguousMultiDirectionReplies
+    }
+}
+
+pub fn is_antigravity_subagent_facts(
+    has_nonempty_parent: bool,
+    has_nonempty_root: bool,
+    root_equals_conversation: bool,
+) -> bool
+    ensures {
+        result ≡ specs.is-antigravity-subagent-facts has_nonempty_parent has_nonempty_root root_equals_conversation
+    }
+{
+    has_nonempty_parent || (has_nonempty_root && !root_equals_conversation)
+}
+
+pub fn decide_pre_invocation_ticket_batch(
+    is_subagent: bool,
+    live_ticket_count: u64,
+    matching_ticket_count: u64,
+    mismatched_ticket_count: u64,
+    session_already_changed: bool,
+    session_differs_from_bound: bool,
+) -> TicketBatchPlan
+    ensures {
+        result ≡ specs.decide-pre-invocation-ticket-batch is_subagent live_ticket_count matching_ticket_count mismatched_ticket_count session_already_changed session_differs_from_bound
+    }
+{
+    if live_ticket_count == 0 {
+        return TicketBatchPlan::HandleUnavailable;
+    }
+    if is_subagent || session_already_changed || session_differs_from_bound {
+        return TicketBatchPlan::RefuseAllAndTerminateFirst;
+    }
+    if mismatched_ticket_count > 0 {
+        if matching_ticket_count > 0 {
+            TicketBatchPlan::IsolateRefuseMismatchedAndClaimValid
+        } else {
+            TicketBatchPlan::RefuseAllAndTerminateFirst
+        }
+    } else if matching_ticket_count > 0 {
+        TicketBatchPlan::ClaimAllAndInject
+    } else {
+        TicketBatchPlan::RefuseAllAndTerminateFirst
+    }
+}
+
+pub fn should_remember_terminated_batch(is_subagent: bool, reason: TerminateReason) -> bool
+    ensures { result ≡ specs.should-remember-terminated-batch is_subagent reason }
+{
+    if is_subagent {
+        return false;
+    }
+    match reason {
+        TerminateReason::Unavailable => true,
+        TerminateReason::Refused => false,
+    }
+}
+
+pub fn allow_stale_ticket_batch(
+    is_subagent: bool,
+    invocation_num: Option<u64>,
+    matches_terminated_batch: bool,
+    any_token_refused: bool,
+    session_already_changed: bool,
+) -> bool
+    ensures {
+        result ≡ specs.allow-stale-ticket-batch is_subagent invocation_num matches_terminated_batch any_token_refused session_already_changed
+    }
+{
+    if is_subagent || any_token_refused || session_already_changed {
+        return false;
+    }
+    match invocation_num {
+        Some(n) => {
+            if n > 0 {
+                true
+            } else {
+                matches_terminated_batch
+            }
+        }
+        None => matches_terminated_batch,
+    }
+}
+
+pub fn pre_invocation_must_refuse_before_forward(plan: TicketBatchPlan) -> bool
+    ensures { result ≡ specs.pre-invocation-must-refuse-before-forward plan }
+{
+    match plan {
+        TicketBatchPlan::RefuseAllAndTerminateFirst
+        | TicketBatchPlan::IsolateRefuseMismatchedAndClaimValid => true,
+        TicketBatchPlan::HandleUnavailable | TicketBatchPlan::ClaimAllAndInject => false,
+    }
+}
+
+fn elapsed_at_least(now: u64, start: u64, required: u64) -> bool
+    ensures { result ≡ specs.elapsed-at-least now start required }
+{
+    if now < start {
+        false
+    } else {
+        (now - start) >= required
+    }
+}
+
+pub fn decide_reconcile_admissibility(f: ReconcileFacts) -> ReconcileVerdict
+    ensures { result ≡ specs.decide-reconcile-admissibility f }
+{
+    if f.now_ms >= f.expires_ms {
+        return ReconcileVerdict::AllowExpired;
+    }
+    if !elapsed_at_least(f.now_ms, f.created_ms, f.required_wait_ms) {
+        return ReconcileVerdict::DenyWaitWindowNotElapsed;
+    }
+    if f.latest_stop_non_idle {
+        return ReconcileVerdict::DenyNotIdleOrActiveInvocation;
+    }
+    if f.is_core_runtime {
+        if !f.core_reports_idle_or_done {
+            return ReconcileVerdict::DenyNotIdleOrActiveInvocation;
+        }
+        if !f.has_active_invocation
+            || elapsed_at_least(f.now_ms, f.invocation_received_ms, f.required_wait_ms)
+        {
+            ReconcileVerdict::AllowCoreIdle
+        } else {
+            ReconcileVerdict::DenyNotIdleOrActiveInvocation
+        }
+    } else if f.tui_reports_idle && !f.has_active_invocation {
+        ReconcileVerdict::AllowTuiIdle
+    } else {
+        ReconcileVerdict::DenyNotIdleOrActiveInvocation
+    }
+}
+
+pub fn decide_feedback_session_event(
+    has_bound_session: bool,
+    session_matches_bound: bool,
+    enroll: bool,
+    session_rejected_already_marked: bool,
+    is_session_end_event: bool,
+) -> FeedbackForwardAction
+    ensures {
+        result ≡ specs.decide-feedback-session-event has_bound_session session_matches_bound enroll session_rejected_already_marked is_session_end_event
+    }
+{
+    if has_bound_session {
+        if session_matches_bound {
+            if is_session_end_event {
+                FeedbackForwardAction::RecordAndForwardNormal
+            } else {
+                FeedbackForwardAction::RecordLocalOnly
+            }
+        } else if session_rejected_already_marked {
+            FeedbackForwardAction::RejectLocalOnlySuppressed
+        } else {
+            FeedbackForwardAction::RejectAndForwardHaltOnce
+        }
+    } else if enroll {
+        if is_session_end_event {
+            FeedbackForwardAction::RecordAndForwardNormal
+        } else {
+            FeedbackForwardAction::RecordLocalOnly
+        }
+    } else {
+        FeedbackForwardAction::RefuseUnbound
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[partial]
+    fn message_protocol_kernel_decisions() {
+        let m_spawn = map_send_outcome(SendOutcome::RejectedSpawnFailed);
+        assert!(match m_spawn.receipt_category {
+            ReceiptCategory::RejectedBeforeSubmit => true,
+            _ => false,
+        });
+        assert!(match m_spawn.cli_display {
+            CliDisplayKind::RejectedBeforeSubmit => true,
+            _ => false,
+        });
+
+        let m_hook_ref = map_send_outcome(SendOutcome::UnconfirmedHookRefused);
+        assert!(match m_hook_ref.receipt_category {
+            ReceiptCategory::Unconfirmed => true,
+            _ => false,
+        });
+        assert!(match m_hook_ref.cli_display {
+            CliDisplayKind::Unconfirmed => true,
+            _ => false,
+        });
+
+        let s0 = timeline_init();
+        let s1 = timeline_step(s0, ReceiptStatus::ChannelAccepted);
+        let s2 = timeline_step(s1, ReceiptStatus::RejectedBeforeSubmit);
+        assert!(s2.had_accepted);
+        assert!(!s2.had_unconfirmed);
+        assert!(match s2.business_completion {
+            BusinessCompletion::Unknown => true,
+            _ => false,
+        });
+
+        assert!(match decide_query_reply_mode(0, 0, 2, 1) {
+            QueryReplyMode::OrphanSingleDirectionReplies => true,
+            _ => false,
+        });
+
+        assert!(match decide_pre_invocation_ticket_batch(false, 2, 1, 1, false, true) {
+            TicketBatchPlan::RefuseAllAndTerminateFirst => true,
+            _ => false,
+        });
+        assert!(match decide_pre_invocation_ticket_batch(false, 2, 1, 1, false, false) {
+            TicketBatchPlan::IsolateRefuseMismatchedAndClaimValid => true,
+            _ => false,
+        });
+        assert!(!should_remember_terminated_batch(false, TerminateReason::Refused));
+        assert!(!allow_stale_ticket_batch(false, None, true, true, false));
+        assert!(!allow_stale_ticket_batch(false, Some(2), true, true, false));
+        assert!(!allow_stale_ticket_batch(false, Some(2), true, false, true));
+        assert!(allow_stale_ticket_batch(false, Some(1), false, false, false));
+        assert!(!allow_stale_ticket_batch(true, Some(1), true, false, false));
+
+        let expired = ReconcileFacts {
+            now_ms: 1000,
+            created_ms: 900,
+            expires_ms: 1000,
+            required_wait_ms: 65000,
+            is_core_runtime: true,
+            core_reports_idle_or_done: false,
+            tui_reports_idle: false,
+            has_active_invocation: true,
+            invocation_received_ms: 999,
+            latest_stop_non_idle: true,
+        };
+        assert!(match decide_reconcile_admissibility(expired) {
+            ReconcileVerdict::AllowExpired => true,
+            _ => false,
+        });
+
+        assert!(match decide_feedback_session_event(true, false, false, true, false) {
+            FeedbackForwardAction::RejectLocalOnlySuppressed => true,
+            _ => false,
+        });
+        assert!(match decide_feedback_session_event(true, false, false, false, false) {
+            FeedbackForwardAction::RejectAndForwardHaltOnce => true,
+            _ => false,
+        });
+    }
+}

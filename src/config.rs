@@ -11,6 +11,14 @@ pub enum Runtime {
     Tui,
     Core,
 }
+impl Runtime {
+    pub fn as_decision(&self) -> crate::decisions::lifecycle::RuntimeKind {
+        match self {
+            Self::Tui => crate::decisions::lifecycle::RuntimeKind::Tui,
+            Self::Core => crate::decisions::lifecycle::RuntimeKind::Core,
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
@@ -21,6 +29,14 @@ pub enum AgentKind {
     Antigravity,
 }
 impl AgentKind {
+    pub fn as_decision(&self) -> crate::decisions::lifecycle::AgentKind {
+        match self {
+            Self::Codex => crate::decisions::lifecycle::AgentKind::Codex,
+            Self::Claude => crate::decisions::lifecycle::AgentKind::Claude,
+            Self::OpenCode => crate::decisions::lifecycle::AgentKind::OpenCode,
+            Self::Antigravity => crate::decisions::lifecycle::AgentKind::Antigravity,
+        }
+    }
     pub fn name(&self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -173,6 +189,7 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         name(&self.team)?;
         name(&self.role)?;
+        self.validate_cross_fields()?;
         self.validate_paths()?;
         if let Some(app) = &self.app {
             app.validate(&self.runtime)?;
@@ -181,6 +198,32 @@ impl Config {
             self.validate_tui()?;
         }
         self.validate_options()
+    }
+    fn validate_cross_fields(&self) -> Result<()> {
+        let reserved = crate::authority::runtime::is_reserved_core_team_name(self.team.as_bytes())?;
+        let facts = self.cross_field_facts(reserved);
+        let verdict = crate::authority::runtime::validate_config_cross_fields(facts)?;
+        config_cross_field_result(verdict)
+    }
+    fn cross_field_facts(&self, reserved: bool) -> crate::decisions::lifecycle::ConfigFacts {
+        crate::decisions::lifecycle::ConfigFacts {
+            runtime: self.runtime.as_decision(),
+            agent: self.agent.as_decision(),
+            has_app: self.app.is_some(),
+            has_app_target: self.app_target.is_some(),
+            has_host: self.host.is_some(),
+            host_has_workspace_id: self.host.as_ref().is_some_and(|h| h.workspace_id.is_some()),
+            has_workspace_label: self.workspace_label.is_some(),
+            has_team_workspace: self.team_workspace.is_some(),
+            has_team_project: self.team_project.is_some(),
+            app_has_space_id: self.app.as_ref().is_some_and(|a| a.space_id.is_some()),
+            has_opencode_options: self.opencode.is_some(),
+            has_feedback_instance: self.feedback_instance.is_some(),
+            trust_cwd: self.trust_cwd,
+            has_explicit_settings_arg: self.agent_args.iter().any(|a| a == "--settings"),
+            has_auto_compact_override: self.auto_compact_override.is_some(),
+            team_name_reserved_for_core: reserved,
+        }
     }
     fn validate_options(&self) -> Result<()> {
         self.validate_host()?;
@@ -618,6 +661,32 @@ fn model(value: Option<&String>) -> Result<()> {
     }
     Ok(())
 }
+const CONFIG_CROSS_FIELD_MESSAGES: &[&str] = &[
+    "",
+    "choose app or app_target, not both",
+    "external host mode requires tui",
+    "app binding requires core runtime",
+    "host and app cannot both be configured",
+    "workspace labels and team workspace require tui",
+    "team workspace needs a host without workspace_id",
+    "team project requires core project placement",
+    "opencode options require agent=opencode",
+    "core feedback marker needs an existing App/core target",
+    "trust_cwd is supported for antigravity and codex only",
+    "trust_cwd conflicts with explicit Antigravity --settings",
+    "auto_compact_override is supported for antigravity only",
+    "core team name collides with reserved role artifact filename",
+];
+
+fn config_cross_field_result(
+    err: crate::decisions::lifecycle::ConfigCrossFieldError,
+) -> Result<()> {
+    if err == crate::decisions::lifecycle::ConfigCrossFieldError::Ok {
+        return Ok(());
+    }
+    Err(CONFIG_CROSS_FIELD_MESSAGES[err as usize].into())
+}
+
 /// CrewMoor input limits for one native startup prompt, shared by all supported Agents.
 pub fn initial_prompt(_kind: &AgentKind, prompt: Option<&str>) -> Result<()> {
     let Some(prompt) = prompt else {

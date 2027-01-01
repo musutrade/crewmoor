@@ -142,8 +142,14 @@ pub(crate) fn is_antigravity_subagent(
     conversation: &str,
 ) -> bool {
     let has_parent = parent.is_some_and(|id| !id.is_empty());
-    let differs_from_root = root.is_some_and(|id| !id.is_empty() && id != conversation);
-    has_parent || differs_from_root
+    let has_root = root.is_some_and(|id| !id.is_empty());
+    let root_eq = root == Some(conversation);
+    crate::authority::runtime::is_antigravity_subagent_facts(has_parent, has_root, root_eq)
+        .unwrap_or_else(|_| {
+            crate::decisions::message_protocol::is_antigravity_subagent_facts(
+                has_parent, has_root, root_eq,
+            )
+        })
 }
 fn record_hook(
     registry: &Path,

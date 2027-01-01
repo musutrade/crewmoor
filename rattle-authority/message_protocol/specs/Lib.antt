@@ -1,0 +1,280 @@
+-- Formal specifications for CrewMoor message protocol, receipt timeline,
+-- Antigravity PreInvocation/reconcile state machine, and feedback halt-storm
+-- deduplication kernel (AnTT).
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+
+pub data SendOutcome : Type 0 where
+  Accepted : SendOutcome
+  TicketQueued : SendOutcome
+  HookInjected : SendOutcome
+  RejectedAgentBlocked : SendOutcome
+  RejectedNotStarted : SendOutcome
+  RejectedSpawnFailed : SendOutcome
+  RejectedCoreNotSubmitted : SendOutcome
+  RejectedCoreRejected : SendOutcome
+  RejectedJournalCorrupt : SendOutcome
+  RejectedSessionChanged : SendOutcome
+  RejectedSocketChanged : SendOutcome
+  RejectedRoleInvalid : SendOutcome
+  RejectedMessageInvalid : SendOutcome
+  RejectedProcessOrLocationMismatch : SendOutcome
+  RejectedBeforeSubmitOther : SendOutcome
+  UnconfirmedTimeout : SendOutcome
+  UnconfirmedPostSubmitIdentityChanged : SendOutcome
+  UnconfirmedPostSubmitWithdrawn : SendOutcome
+  UnconfirmedHookRefused : SendOutcome
+  UnconfirmedOther : SendOutcome
+
+pub data ReceiptCategory : Type 0 where
+  ChannelAccepted : ReceiptCategory
+  RejectedBeforeSubmit : ReceiptCategory
+  Unconfirmed : ReceiptCategory
+
+pub data CliDisplayKind : Type 0 where
+  Accepted : CliDisplayKind
+  TicketQueued : CliDisplayKind
+  HookInjected : CliDisplayKind
+  RejectedBeforeSubmit : CliDisplayKind
+  Unconfirmed : CliDisplayKind
+
+pub record OutcomeMapping : Type 0 where
+  pub receipt_category : ReceiptCategory
+  pub cli_display : CliDisplayKind
+
+pub data ReceiptStatus : Type 0 where
+  ChannelAccepted : ReceiptStatus
+  RejectedBeforeSubmit : ReceiptStatus
+  Unconfirmed : ReceiptStatus
+  TicketRevoked : ReceiptStatus
+
+pub data BusinessCompletion : Type 0 where
+  Unknown : BusinessCompletion
+  InferredForbidden : BusinessCompletion
+
+pub record TimelineState : Type 0 where
+  pub has_any : Bool
+  pub latest_status : ReceiptStatus
+  pub had_accepted : Bool
+  pub had_unconfirmed : Bool
+  pub business_completion : BusinessCompletion
+
+pub data QueryReplyMode : Type 0 where
+  NoReplies : QueryReplyMode
+  OrphanSingleDirectionReplies : QueryReplyMode
+  OrphanMultipleDirectionReplies : QueryReplyMode
+  PrimaryDirectionReplies : QueryReplyMode
+  AmbiguousMultiDirectionReplies : QueryReplyMode
+
+pub data TicketBatchPlan : Type 0 where
+  HandleUnavailable : TicketBatchPlan
+  RefuseAllAndTerminateFirst : TicketBatchPlan
+  IsolateRefuseMismatchedAndClaimValid : TicketBatchPlan
+  ClaimAllAndInject : TicketBatchPlan
+
+pub data TerminateReason : Type 0 where
+  Unavailable : TerminateReason
+  Refused : TerminateReason
+
+pub data ReconcileVerdict : Type 0 where
+  AllowExpired : ReconcileVerdict
+  DenyWaitWindowNotElapsed : ReconcileVerdict
+  AllowCoreIdle : ReconcileVerdict
+  AllowTuiIdle : ReconcileVerdict
+  DenyNotIdleOrActiveInvocation : ReconcileVerdict
+
+pub record ReconcileFacts : Type 0 where
+  pub now_ms : ℕ
+  pub created_ms : ℕ
+  pub expires_ms : ℕ
+  pub required_wait_ms : ℕ
+  pub is_core_runtime : Bool
+  pub core_reports_idle_or_done : Bool
+  pub tui_reports_idle : Bool
+  pub has_active_invocation : Bool
+  pub invocation_received_ms : ℕ
+  pub latest_stop_non_idle : Bool
+
+pub data FeedbackForwardAction : Type 0 where
+  RecordAndForwardNormal : FeedbackForwardAction
+  RecordLocalOnly : FeedbackForwardAction
+  RejectAndForwardHaltOnce : FeedbackForwardAction
+  RejectLocalOnlySuppressed : FeedbackForwardAction
+  RefuseUnbound : FeedbackForwardAction
+
+abbrev pub not-b : Bool → Bool
+not-b true = false
+not-b false = true
+
+abbrev pub and-b : Bool → Bool → Bool
+and-b true b = b
+and-b false _ = false
+
+abbrev pub or-b : Bool → Bool → Bool
+or-b true _ = true
+or-b false b = b
+
+abbrev pub map-send-outcome : SendOutcome → OutcomeMapping
+map-send-outcome = elim [
+    SendOutcome.Accepted ↦ record { receipt_category = ReceiptCategory.ChannelAccepted; cli_display = CliDisplayKind.Accepted; }
+  | SendOutcome.TicketQueued ↦ record { receipt_category = ReceiptCategory.ChannelAccepted; cli_display = CliDisplayKind.TicketQueued; }
+  | SendOutcome.HookInjected ↦ record { receipt_category = ReceiptCategory.ChannelAccepted; cli_display = CliDisplayKind.HookInjected; }
+  | SendOutcome.RejectedAgentBlocked ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedNotStarted ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedSpawnFailed ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedCoreNotSubmitted ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedCoreRejected ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedJournalCorrupt ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedSessionChanged ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedSocketChanged ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedRoleInvalid ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedMessageInvalid ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedProcessOrLocationMismatch ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.RejectedBeforeSubmitOther ↦ record { receipt_category = ReceiptCategory.RejectedBeforeSubmit; cli_display = CliDisplayKind.RejectedBeforeSubmit; }
+  | SendOutcome.UnconfirmedTimeout ↦ record { receipt_category = ReceiptCategory.Unconfirmed; cli_display = CliDisplayKind.Unconfirmed; }
+  | SendOutcome.UnconfirmedPostSubmitIdentityChanged ↦ record { receipt_category = ReceiptCategory.Unconfirmed; cli_display = CliDisplayKind.Unconfirmed; }
+  | SendOutcome.UnconfirmedPostSubmitWithdrawn ↦ record { receipt_category = ReceiptCategory.Unconfirmed; cli_display = CliDisplayKind.Unconfirmed; }
+  | SendOutcome.UnconfirmedHookRefused ↦ record { receipt_category = ReceiptCategory.Unconfirmed; cli_display = CliDisplayKind.Unconfirmed; }
+  | SendOutcome.UnconfirmedOther ↦ record { receipt_category = ReceiptCategory.Unconfirmed; cli_display = CliDisplayKind.Unconfirmed; }
+]
+
+abbrev pub cli-display-to-receipt-category : CliDisplayKind → ReceiptCategory
+cli-display-to-receipt-category = elim [
+    CliDisplayKind.Accepted ↦ ReceiptCategory.ChannelAccepted
+  | CliDisplayKind.TicketQueued ↦ ReceiptCategory.ChannelAccepted
+  | CliDisplayKind.HookInjected ↦ ReceiptCategory.ChannelAccepted
+  | CliDisplayKind.RejectedBeforeSubmit ↦ ReceiptCategory.RejectedBeforeSubmit
+  | CliDisplayKind.Unconfirmed ↦ ReceiptCategory.Unconfirmed
+]
+
+abbrev pub is-receipt-accepted : ReceiptStatus → Bool
+is-receipt-accepted = elim [
+    ReceiptStatus.ChannelAccepted ↦ true
+  | ReceiptStatus.RejectedBeforeSubmit ↦ false
+  | ReceiptStatus.Unconfirmed ↦ false
+  | ReceiptStatus.TicketRevoked ↦ false
+]
+
+abbrev pub is-receipt-unconfirmed : ReceiptStatus → Bool
+is-receipt-unconfirmed = elim [
+    ReceiptStatus.ChannelAccepted ↦ false
+  | ReceiptStatus.RejectedBeforeSubmit ↦ false
+  | ReceiptStatus.Unconfirmed ↦ true
+  | ReceiptStatus.TicketRevoked ↦ false
+]
+
+abbrev pub timeline-init : TimelineState
+timeline-init = record {
+  has_any = false;
+  latest_status = ReceiptStatus.RejectedBeforeSubmit;
+  had_accepted = false;
+  had_unconfirmed = false;
+  business_completion = BusinessCompletion.Unknown;
+}
+
+abbrev pub timeline-step : TimelineState → ReceiptStatus → TimelineState
+timeline-step st next = record {
+  has_any = true;
+  latest_status = next;
+  had_accepted = or-b st.had_accepted (is-receipt-accepted next);
+  had_unconfirmed = or-b st.had_unconfirmed (is-receipt-unconfirmed next);
+  business_completion = BusinessCompletion.Unknown;
+}
+
+abbrev pub decide-query-reply-mode : ℕ → ℕ → ℕ → ℕ → QueryReplyMode
+decide-query-reply-mode origin-dirs bound-origin-dirs orphan-replies orphan-reply-dirs =
+  cond (eqb origin-dirs 0)
+    (cond (eqb orphan-replies 0)
+      QueryReplyMode.NoReplies
+      (cond (eqb orphan-reply-dirs 1)
+        QueryReplyMode.OrphanSingleDirectionReplies
+        QueryReplyMode.OrphanMultipleDirectionReplies))
+    (cond (or-b (eqb origin-dirs 1) (eqb bound-origin-dirs 1))
+      QueryReplyMode.PrimaryDirectionReplies
+      QueryReplyMode.AmbiguousMultiDirectionReplies)
+
+abbrev pub is-antigravity-subagent-facts : Bool → Bool → Bool → Bool
+is-antigravity-subagent-facts has-parent has-root root-eq-conv =
+  or-b has-parent (and-b has-root (not-b root-eq-conv))
+
+abbrev pub decide-pre-invocation-ticket-batch : Bool → ℕ → ℕ → ℕ → Bool → Bool → TicketBatchPlan
+decide-pre-invocation-ticket-batch is-subagent live matching mismatched session-changed session-differs =
+  cond (eqb live 0)
+    TicketBatchPlan.HandleUnavailable
+    (cond (or-b is-subagent (or-b session-changed session-differs))
+      TicketBatchPlan.RefuseAllAndTerminateFirst
+      (cond (ltb 0 mismatched)
+        (cond (ltb 0 matching)
+          TicketBatchPlan.IsolateRefuseMismatchedAndClaimValid
+          TicketBatchPlan.RefuseAllAndTerminateFirst)
+        (cond (ltb 0 matching)
+          TicketBatchPlan.ClaimAllAndInject
+          TicketBatchPlan.RefuseAllAndTerminateFirst)))
+
+abbrev pub should-remember-terminated-batch : Bool → TerminateReason → Bool
+should-remember-terminated-batch is-subagent reason =
+  cond is-subagent
+    false
+    (elim reason [
+      TerminateReason.Unavailable ↦ true
+    | TerminateReason.Refused ↦ false
+    ])
+
+abbrev pub allow-stale-ticket-batch : Bool → Option ℕ → Bool → Bool → Bool → Bool
+allow-stale-ticket-batch is-subagent inv-num matches-terminated any-refused session-changed =
+  cond (or-b is-subagent (or-b any-refused session-changed))
+    false
+    (elim inv-num [
+        Some n ↦ cond (ltb 0 n) true matches-terminated
+      | None ↦ matches-terminated
+    ])
+
+abbrev pub pre-invocation-must-refuse-before-forward : TicketBatchPlan → Bool
+pre-invocation-must-refuse-before-forward = elim [
+    TicketBatchPlan.HandleUnavailable ↦ false
+  | TicketBatchPlan.RefuseAllAndTerminateFirst ↦ true
+  | TicketBatchPlan.IsolateRefuseMismatchedAndClaimValid ↦ true
+  | TicketBatchPlan.ClaimAllAndInject ↦ false
+]
+
+abbrev pub elapsed-at-least : ℕ → ℕ → ℕ → Bool
+elapsed-at-least now start required =
+  and-b (leb start now) (leb required (now - start))
+
+abbrev pub decide-reconcile-admissibility : ReconcileFacts → ReconcileVerdict
+decide-reconcile-admissibility f =
+  cond (leb f.expires_ms f.now_ms)
+    ReconcileVerdict.AllowExpired
+    (cond (not-b (elapsed-at-least f.now_ms f.created_ms f.required_wait_ms))
+      ReconcileVerdict.DenyWaitWindowNotElapsed
+      (cond f.latest_stop_non_idle
+        ReconcileVerdict.DenyNotIdleOrActiveInvocation
+        (cond f.is_core_runtime
+          (cond f.core_reports_idle_or_done
+            (cond (or-b (not-b f.has_active_invocation)
+                    (elapsed-at-least f.now_ms f.invocation_received_ms f.required_wait_ms))
+              ReconcileVerdict.AllowCoreIdle
+              ReconcileVerdict.DenyNotIdleOrActiveInvocation)
+            ReconcileVerdict.DenyNotIdleOrActiveInvocation)
+          (cond (and-b f.tui_reports_idle (not-b f.has_active_invocation))
+            ReconcileVerdict.AllowTuiIdle
+            ReconcileVerdict.DenyNotIdleOrActiveInvocation))))
+
+abbrev pub decide-feedback-session-event : Bool → Bool → Bool → Bool → Bool → FeedbackForwardAction
+decide-feedback-session-event has-bound matches-bound enroll rejected-marked is-session-end =
+  cond has-bound
+    (cond matches-bound
+      (cond is-session-end
+        FeedbackForwardAction.RecordAndForwardNormal
+        FeedbackForwardAction.RecordLocalOnly)
+      (cond rejected-marked
+        FeedbackForwardAction.RejectLocalOnlySuppressed
+        FeedbackForwardAction.RejectAndForwardHaltOnce))
+    (cond enroll
+      (cond is-session-end
+        FeedbackForwardAction.RecordAndForwardNormal
+        FeedbackForwardAction.RecordLocalOnly)
+      FeedbackForwardAction.RefuseUnbound)

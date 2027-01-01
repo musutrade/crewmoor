@@ -965,13 +965,12 @@ fn halted_session_stops_repeating_terminate_for_same_refused_batch() {
         json!({})
     );
 
-    // First arrival of the old ticket in B refuses and terminates once.
+    // First arrival of the old ticket in B refuses and terminates.
     let first_refusal = fixture.claim("halted-conv-b", &ticket);
     terminated(&first_refusal);
     assert!(fixture.files(&ticket, "refused").exists());
 
-    // Subsequent wakeups with the same stale lastUserInput (invocationNum=1 or 0) pass through {}
-    // without injecting any payload and while preserving the halted state.
+    // Refused tickets NEVER pass via same_terminated_batch or on a halted session (#140).
     let followup = json!({
         "hookEventName": "PreInvocation",
         "conversationId": "halted-conv-b",
@@ -979,11 +978,12 @@ fn halted_session_stops_repeating_terminate_for_same_refused_batch() {
         "lastUserInput": ticket,
         "invocationNum": 1
     });
-    assert_eq!(
-        subagent_callback(fixture.registry(), fixture.instance(), &followup),
-        json!({})
-    );
-    assert_eq!(fixture.claim("halted-conv-b", &ticket), json!({}));
+    terminated(&subagent_callback(
+        fixture.registry(),
+        fixture.instance(),
+        &followup,
+    ));
+    terminated(&fixture.claim("halted-conv-b", &ticket));
     assert!(
         feedback::require_unchanged(fixture.registry(), &fixture.binding.dispatcher.context)
             .is_err()

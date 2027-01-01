@@ -3,12 +3,12 @@ use crate::{Result, config::AgentKind, record::Record};
 use serde_json::{Value, json};
 use std::path::Path;
 
-/// Call the existing stop once for each launched role that is not already ended.
+/// Call the existing stop once for each launched role (workers first, dispatcher last).
 pub fn stop(dir: &Path, operate: &mut impl FnMut(&Path) -> Result<Record>) -> Result<Value> {
     let team = load(dir)?;
     let mut results = Vec::new();
     let mut failed = false;
-    for role in team.ordered() {
+    for role in team.stop_ordered()? {
         let result = stop_role_locked(&team, dir, &role.role, operate);
         failed |= result.is_err();
         let result = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
@@ -40,25 +40,29 @@ pub(super) fn stop_role(
     role: &str,
     operate: &mut impl FnMut(&Path) -> Result<Record>,
 ) -> Result<Value> {
-    let cleaned = cleanup_role(team, dir, role);
-    let stopped = stop_launched(dir, role, operate);
-    combine_stop(cleaned, stopped)
+    let (stopped_value, has_record, phase_after) = stop_launched(dir, role, operate)?;
+    let cleaned = run_post_stop_cleanup(team, dir, role, has_record, phase_after);
+    combine_stop(cleaned, Ok(stopped_value))
 }
 fn stop_launched(
     dir: &Path,
     role: &str,
     operate: &mut impl FnMut(&Path) -> Result<Record>,
-) -> Result<Value> {
+) -> Result<(Value, bool, crate::decisions::lifecycle::Phase)> {
     let root = launch_root(dir, role);
     if !root.join("record.json").exists() {
-        return Ok(json!("not-launched"));
+        return Ok((
+            json!("not-launched"),
+            false,
+            crate::decisions::lifecycle::Phase::Prepared,
+        ));
     }
     let record = Record::load(&root)?;
     if record.phase.is_stopped() {
-        return Ok(json!(record.phase));
+        return Ok((json!(record.phase), true, record.phase.as_decision()));
     }
     let stopped = operate(&root)?;
-    Ok(json!(stopped.phase))
+    Ok((json!(stopped.phase), true, stopped.phase.as_decision()))
 }
 fn combine_stop(cleaned: Result<()>, stopped: Result<Value>) -> Result<Value> {
     match (cleaned, stopped) {
@@ -72,19 +76,35 @@ fn combine_stop(cleaned: Result<()>, stopped: Result<Value>) -> Result<Value> {
         }
     }
 }
-fn cleanup_role(team: &Team, dir: &Path, role: &str) -> Result<()> {
-    let context_path = role_dir(dir, role).join("context.json");
-    if !context_path.exists() {
+fn run_post_stop_cleanup(
+    team: &Team,
+    dir: &Path,
+    role: &str,
+    has_record: bool,
+    phase_after: crate::decisions::lifecycle::Phase,
+) -> Result<()> {
+    use crate::decisions::lifecycle::PostStopCleanupAction;
+    let has_context = role_dir(dir, role).join("context.json").exists();
+    if !has_context {
         return Ok(());
     }
     let ctx = context(dir, role)?;
-    match ctx.registration.agent {
-        AgentKind::Antigravity => {
+    let action = crate::authority::runtime::plan_role_stop_cleanup(
+        true,
+        has_record,
+        phase_after,
+        has_context,
+        ctx.registration.agent.as_decision(),
+    )?;
+    match action {
+        PostStopCleanupAction::NoCleanup => Ok(()),
+        PostStopCleanupAction::RevokeAntigravity => {
             crate::message::antigravity::revoke_instance(&team.feedback_registry, &ctx.instance)
                 .map(|_| ())
         }
-        AgentKind::Codex | AgentKind::OpenCode => end_session_store(team, dir, role, &ctx),
-        AgentKind::Claude => Ok(()),
+        PostStopCleanupAction::EndCodexStore | PostStopCleanupAction::EndOpenCodeSession => {
+            end_session_store(team, dir, role, &ctx)
+        }
     }
 }
 fn end_session_store(

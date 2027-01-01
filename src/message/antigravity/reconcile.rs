@@ -6,7 +6,7 @@
 //! in-flight `PreInvocation` exists for that session. If a Hook claims the ticket first, `NotFound`
 //! is observed and reported honestly without claiming revocation.
 use super::{
-    has_active_invocation, now_ms,
+    active_invocation_ms, now_ms,
     ticket::{PENDING, Pending, TICKET_DIRECTORY, Ticket, private, read_scannable_pending},
 };
 use crate::{
@@ -95,11 +95,7 @@ fn prepare_reconcile<'a>(binding: &'a Binding, message_id: &str) -> Result<Prepa
     feedback::model::identifier(message_id)?;
     let matched = find_unique_pending(binding, message_id)?;
     let (sender, recipient) = resolve_pair(binding, &matched.pending)?;
-    let timing = check_wait_elapsed(
-        &binding.config.runtime,
-        message_id,
-        matched.pending.created_ms,
-    )?;
+    let timing = check_wait_or_expired(&binding.config.runtime, message_id, &matched.pending)?;
     Ok(Prepared {
         sender,
         recipient,
@@ -291,10 +287,16 @@ fn verify_antigravity_recipient(recipient: &Member, pending: &Pending) -> Result
     Ok(())
 }
 
-fn check_wait_elapsed(runtime: &Runtime, message_id: &str, created_ms: u64) -> Result<Timing> {
+fn check_wait_or_expired(runtime: &Runtime, message_id: &str, pending: &Pending) -> Result<Timing> {
     let checked_ms = now_ms()?;
     let required_wait_ms = wait_window_ms(runtime)?;
-    let elapsed_ms = checked_ms.saturating_sub(created_ms);
+    if checked_ms >= pending.expires_ms {
+        return Ok(Timing {
+            checked_ms,
+            required_wait_ms,
+        });
+    }
+    let elapsed_ms = checked_ms.saturating_sub(pending.created_ms);
     if elapsed_ms < required_wait_ms {
         let elapsed_s = elapsed_ms / 1000;
         let required_s = required_wait_ms.div_ceil(1000);
@@ -325,9 +327,94 @@ fn verify_idle_target(
 ) -> Result<String> {
     let session = &pending.expected_conversation_id;
     check_binding_guards(binding, recipient, session, transport_impl)?;
-    let state = verify_receiver_idle(binding, recipient, session, transport_impl)?;
+    let state = verify_receiver_admissible(binding, recipient, pending, transport_impl)?;
     recheck_binding_guards(binding, recipient, session)?;
     Ok(state)
+}
+
+fn verify_receiver_admissible(
+    binding: &Binding,
+    recipient: &Member,
+    pending: &Pending,
+    transport_impl: &impl Transport,
+) -> Result<String> {
+    use crate::decisions::message_protocol::ReconcileVerdict;
+    let now = now_ms()?;
+    let required_wait_ms = wait_window_ms(&binding.config.runtime)?;
+    if now >= pending.expires_ms {
+        return check_expired_admissibility(now, pending, required_wait_ms);
+    }
+    let snapshot = verify_terminal_identity(binding, recipient, transport_impl)?;
+    let state = require_not_working(
+        &binding.config,
+        recipient,
+        &pending.expected_conversation_id,
+        &snapshot,
+    )?;
+    let verdict = eval_live_reconcile_verdict(binding, recipient, pending, now, required_wait_ms)?;
+    match verdict {
+        ReconcileVerdict::AllowCoreIdle
+        | ReconcileVerdict::AllowTuiIdle
+        | ReconcileVerdict::AllowExpired => Ok(state),
+        _ => Err(
+            "Antigravity session has an in-flight PreInvocation; refusing reconciliation".into(),
+        ),
+    }
+}
+
+fn check_expired_admissibility(
+    now: u64,
+    pending: &Pending,
+    required_wait_ms: u64,
+) -> Result<String> {
+    let facts = crate::decisions::message_protocol::ReconcileFacts {
+        now_ms: now,
+        created_ms: pending.created_ms,
+        expires_ms: pending.expires_ms,
+        required_wait_ms,
+        is_core_runtime: true,
+        core_reports_idle_or_done: false,
+        tui_reports_idle: false,
+        has_active_invocation: true,
+        invocation_received_ms: now,
+        latest_stop_non_idle: false,
+    };
+    let verdict = crate::authority::runtime::decide_reconcile_admissibility(facts)?;
+    if verdict == crate::decisions::message_protocol::ReconcileVerdict::AllowExpired {
+        return Ok("expired".into());
+    }
+    Err("expired ticket reconciliation denied".into())
+}
+
+fn eval_live_reconcile_verdict(
+    binding: &Binding,
+    recipient: &Member,
+    pending: &Pending,
+    now: u64,
+    required_wait_ms: u64,
+) -> Result<crate::decisions::message_protocol::ReconcileVerdict> {
+    let registry = &binding.config.feedback_registry;
+    let instance = &recipient.context.instance;
+    let session = &pending.expected_conversation_id;
+    check_latest_stop_idle(registry, instance, session)?;
+    let stop_ms = journal::latest_idle_stop(registry, instance, session)?.unwrap_or(0);
+    let active_ms = active_invocation_ms(registry, instance, session, stop_ms)?;
+    let is_core = binding.config.runtime == Runtime::Core;
+    let facts = crate::decisions::message_protocol::ReconcileFacts {
+        now_ms: now,
+        created_ms: pending.created_ms,
+        expires_ms: pending.expires_ms,
+        required_wait_ms,
+        is_core_runtime: is_core,
+        core_reports_idle_or_done: is_core,
+        tui_reports_idle: !is_core,
+        has_active_invocation: active_ms.is_some(),
+        invocation_received_ms: active_ms.unwrap_or(0),
+        latest_stop_non_idle: false,
+    };
+    Ok(crate::authority::runtime::decide_reconcile_admissibility(
+        facts,
+    )?)
 }
 
 fn check_binding_guards(
@@ -339,18 +426,6 @@ fn check_binding_guards(
     binding.guard()?;
     core::instance(&binding.config, transport_impl)?;
     verify_session_intact(&binding.config.feedback_registry, recipient, session)
-}
-
-fn verify_receiver_idle(
-    binding: &Binding,
-    recipient: &Member,
-    session: &str,
-    transport_impl: &impl Transport,
-) -> Result<String> {
-    let snapshot = verify_terminal_identity(binding, recipient, transport_impl)?;
-    let state = require_not_working(&binding.config, recipient, session, &snapshot)?;
-    require_no_active_invocation(&binding.config.feedback_registry, recipient, session)?;
-    Ok(state)
 }
 
 fn recheck_binding_guards(binding: &Binding, recipient: &Member, session: &str) -> Result<()> {
@@ -463,18 +538,6 @@ fn require_idle_stop_event(event: &journal::Event) -> Result<()> {
         return Err(
             "latest Antigravity native Stop does not report fullyIdle=true; refusing reconciliation"
                 .into(),
-        );
-    }
-    Ok(())
-}
-
-fn require_no_active_invocation(registry: &Path, recipient: &Member, session: &str) -> Result<()> {
-    let instance = &recipient.context.instance;
-    check_latest_stop_idle(registry, instance, session)?;
-    let stop_ms = journal::latest_idle_stop(registry, instance, session)?.unwrap_or(0);
-    if has_active_invocation(registry, instance, session, stop_ms)? {
-        return Err(
-            "Antigravity session has an in-flight PreInvocation; refusing reconciliation".into(),
         );
     }
     Ok(())

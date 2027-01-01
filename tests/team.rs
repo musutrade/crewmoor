@@ -1753,12 +1753,13 @@ fn team_start_keeps_launched_dispatcher_record_and_safe_stop_on_runtime_worker_f
     assert!(dir.join("roles/lead/launch/record.json").exists());
     assert!(dir.join("roles/worker/context.json").exists());
     let stopped = setup.stop().unwrap();
-    assert_eq!(stopped["roles"][0]["role"], "lead");
+    // Workers stop first, dispatcher stops last (#140).
+    assert_eq!(stopped["roles"][0]["role"], "worker");
+    assert_eq!(stopped["roles"][1]["role"], "lead");
     assert_eq!(
-        stopped["roles"][0]["result"],
+        stopped["roles"][1]["result"],
         "target-stopped-host-retained"
     );
-    assert_eq!(stopped["roles"][1]["role"], "worker");
     assert!(setup.socket.exists());
 }
 

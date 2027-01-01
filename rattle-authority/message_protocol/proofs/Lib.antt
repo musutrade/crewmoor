@@ -1,0 +1,129 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.message_protocol.specs use
+    BusinessCompletion, CliDisplayKind, FeedbackForwardAction, QueryReplyMode, ReceiptCategory,
+    ReceiptStatus, ReconcileFacts, ReconcileVerdict, SendOutcome, TerminateReason, TicketBatchPlan,
+    TimelineState, allow-stale-ticket-batch, cli-display-to-receipt-category,
+    decide-feedback-session-event, decide-pre-invocation-ticket-batch, decide-query-reply-mode,
+    decide-reconcile-admissibility, map-send-outcome, pre-invocation-must-refuse-before-forward,
+    should-remember-terminated-batch, timeline-init, timeline-step
+from RattleGenerated.Prelude use Bool, None, Option, Some, false, refl, true, ℕ, ◌+◌, ◌<◌, ◌>◌, ◌↔◌, ◌≡◌, ◌≢◌, ◌≤◌
+
+pub ruleset default_tactic = (auto)
+
+-- Theorem 1: Single-source SendOutcome -> (ReceiptCategory, CliDisplayKind) consistency.
+pub thm_send_outcome_cli_receipt_consistent :
+    (o : SendOutcome) →
+    cli-display-to-receipt-category (map-send-outcome o).cli_display ≡ (map-send-outcome o).receipt_category
+thm_send_outcome_cli_receipt_consistent o = grind_qf
+
+-- Theorem 2: Exact bijection between receipt failure category and CLI display category.
+pub thm_rejected_iff_cli_rejected :
+    (o : SendOutcome) →
+    ((map-send-outcome o).receipt_category ≡ ReceiptCategory.RejectedBeforeSubmit)
+    ↔ ((map-send-outcome o).cli_display ≡ CliDisplayKind.RejectedBeforeSubmit)
+thm_rejected_iff_cli_rejected o = (λ h. grind_qf only (h), λ h. grind_qf only (h))
+
+pub thm_unconfirmed_iff_cli_unconfirmed :
+    (o : SendOutcome) →
+    ((map-send-outcome o).receipt_category ≡ ReceiptCategory.Unconfirmed)
+    ↔ ((map-send-outcome o).cli_display ≡ CliDisplayKind.Unconfirmed)
+thm_unconfirmed_iff_cli_unconfirmed o = (λ h. grind_qf only (h), λ h. grind_qf only (h))
+
+-- Theorem 3: Monotonicity of had_accepted and had_unconfirmed across receipt timeline steps.
+pub thm_timeline_had_accepted_monotonic :
+    (st : TimelineState) (next : ReceiptStatus) →
+    st.had_accepted ≡ true →
+    (timeline-step st next).had_accepted ≡ true
+thm_timeline_had_accepted_monotonic st next h = grind_qf only (h)
+
+pub thm_timeline_had_unconfirmed_monotonic :
+    (st : TimelineState) (next : ReceiptStatus) →
+    st.had_unconfirmed ≡ true →
+    (timeline-step st next).had_unconfirmed ≡ true
+thm_timeline_had_unconfirmed_monotonic st next h = grind_qf only (h)
+
+-- Theorem 4: business_completion is ALWAYS Unknown on init and after every timeline step.
+pub thm_timeline_business_completion_unknown :
+    (st : TimelineState) (next : ReceiptStatus) →
+    (timeline-init.business_completion ≡ BusinessCompletion.Unknown)
+    × ((timeline-step st next).business_completion ≡ BusinessCompletion.Unknown)
+thm_timeline_business_completion_unknown _ _ = (refl, refl)
+
+-- Theorem 5: Matching reverse replies are NEVER dropped when origin delivery receipt is missing.
+pub thm_orphan_replies_preserved :
+    (orphan-replies orphan-dirs : ℕ) →
+    orphan-replies > 0 →
+    decide-query-reply-mode 0 0 orphan-replies orphan-dirs ≢ QueryReplyMode.NoReplies
+thm_orphan_replies_preserved orphan-replies orphan-dirs h = grind only (h)
+
+-- Theorem 6: Session mismatch forces RefuseAllAndTerminateFirst (and refuse-before-forward).
+pub thm_session_changed_refuses_before_forward :
+    (sub diff : Bool) (live mat mis : ℕ) →
+    live > 0 →
+    decide-pre-invocation-ticket-batch sub live mat mis true diff ≡ TicketBatchPlan.RefuseAllAndTerminateFirst
+thm_session_changed_refuses_before_forward sub diff live mat mis h = grind only (h)
+
+pub thm_session_differs_refuses_before_forward :
+    (sub ch : Bool) (live mat mis : ℕ) →
+    live > 0 →
+    decide-pre-invocation-ticket-batch sub live mat mis ch true ≡ TicketBatchPlan.RefuseAllAndTerminateFirst
+thm_session_differs_refuses_before_forward sub ch live mat mis h = grind only (h)
+
+pub thm_refuse_plan_requires_refuse_before_forward :
+    (pre-invocation-must-refuse-before-forward TicketBatchPlan.RefuseAllAndTerminateFirst ≡ true)
+    × (pre-invocation-must-refuse-before-forward TicketBatchPlan.IsolateRefuseMismatchedAndClaimValid ≡ true)
+thm_refuse_plan_requires_refuse_before_forward = (refl, refl)
+
+-- Theorem 7: Refused tickets & changed sessions NEVER pass stale-batch allowance (universally over all inv_num).
+pub thm_refused_never_remembered :
+    (sub : Bool) → should-remember-terminated-batch sub TerminateReason.Refused ≡ false
+thm_refused_never_remembered sub = grind_qf
+
+pub thm_refused_never_passes_stale_universal :
+    (sub : Bool) (inv : Option ℕ) (mt sc : Bool) →
+    allow-stale-ticket-batch sub inv mt true sc ≡ false
+thm_refused_never_passes_stale_universal sub inv mt sc = grind_qf
+
+pub thm_session_changed_never_passes_stale_universal :
+    (sub : Bool) (inv : Option ℕ) (mt ref : Bool) →
+    allow-stale-ticket-batch sub inv mt ref true ≡ false
+thm_session_changed_never_passes_stale_universal sub inv mt ref = grind_qf
+
+-- Theorem 8: Subagent is uniformly rejected across stale-batch and live-batch entrypoints.
+pub thm_subagent_rejected_stale :
+    (inv : Option ℕ) (mt ref sc : Bool) → allow-stale-ticket-batch true inv mt ref sc ≡ false
+thm_subagent_rejected_stale _ _ _ _ = refl
+
+pub thm_subagent_rejected_live :
+    (live mat mis : ℕ) (ch diff : Bool) →
+    live > 0 →
+    decide-pre-invocation-ticket-batch true live mat mis ch diff ≡ TicketBatchPlan.RefuseAllAndTerminateFirst
+thm_subagent_rejected_live live mat mis ch diff h = grind only (h)
+
+-- Theorem 9: Expired orphan tickets (now >= expires_ms) are ALWAYS reconcilable even with stale invocation.
+pub thm_expired_ticket_always_reconcilable :
+    (f : ReconcileFacts) →
+    f.expires_ms ≤ f.now_ms →
+    decide-reconcile-admissibility f ≡ ReconcileVerdict.AllowExpired
+thm_expired_ticket_always_reconcilable f h = grind only (h)
+
+-- Theorem 10: Core native idle/done + elapsed safety window breaks stale agy-invocation.json deadlock.
+pub thm_core_idle_stale_invocation_reconcilable :
+    (f : ReconcileFacts) →
+    f.now_ms < f.expires_ms →
+    f.created_ms + f.required_wait_ms ≤ f.now_ms →
+    f.is_core_runtime ≡ true →
+    f.core_reports_idle_or_done ≡ true →
+    f.latest_stop_non_idle ≡ false →
+    f.invocation_received_ms + f.required_wait_ms ≤ f.now_ms →
+    decide-reconcile-admissibility f ≡ ReconcileVerdict.AllowCoreIdle
+thm_core_idle_stale_invocation_reconcilable f h1 h2 h3 h4 h5 h6 = grind only (h1, h2, h3, h4, h5, h6)
+
+-- Theorem 11: Feedback session-rejected.flag suppresses repeat halt forwards while keeping local rejection.
+pub thm_feedback_halt_storm_suppressed :
+    (enroll is-end : Bool) →
+    decide-feedback-session-event true false enroll true is-end ≡ FeedbackForwardAction.RejectLocalOnlySuppressed
+thm_feedback_halt_storm_suppressed _ _ = refl

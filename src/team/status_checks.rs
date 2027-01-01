@@ -175,9 +175,41 @@ fn check_present_binding(
     binding: &Binding,
     binding_ref: &BindingRef,
 ) -> BindingSummary {
-    match verify_binding_consistency(expected, binding, binding_ref) {
-        Ok(()) => BindingSummary::consistent(),
-        Err(detail) => BindingSummary::conflict(detail),
+    let detail = verify_binding_consistency(expected, binding, binding_ref).err();
+    let facts = present_binding_facts(expected, binding, detail.is_none());
+    match crate::authority::runtime::decide_binding_status(facts) {
+        Ok(crate::decisions::lifecycle::BindingVerdict::Consistent) => BindingSummary::consistent(),
+        Ok(_) => BindingSummary::conflict(
+            detail.unwrap_or_else(|| "binding disagrees with launch or context facts".into()),
+        ),
+        Err(err) => BindingSummary::conflict(err.to_string()),
+    }
+}
+
+fn present_binding_facts(
+    expected: &BindingExpectation<'_>,
+    binding: &Binding,
+    checks_ok: bool,
+) -> crate::decisions::lifecycle::BindingFacts {
+    use crate::decisions::lifecycle::{BindingFacts, FilePresence};
+    BindingFacts {
+        is_dispatcher: false,
+        binding_file: FilePresence::Present,
+        binding_ref: FilePresence::Present,
+        ref_target_matches: checks_ok,
+        team_matches: checks_ok,
+        config_peers_match: checks_ok,
+        dispatcher_context_ok: checks_ok,
+        dispatcher_has_handle: expected.dispatcher.handle.is_some(),
+        dispatcher_handle_matches: expected.dispatcher.handle
+            == Some(binding.dispatcher.handle.as_str()),
+        dispatcher_session_ok: checks_ok,
+        dispatcher_opencode_ok: checks_ok,
+        worker_context_ok: checks_ok,
+        worker_has_handle: expected.worker.handle.is_some(),
+        worker_handle_matches: expected.worker.handle == Some(binding.worker.handle.as_str()),
+        worker_session_ok: checks_ok,
+        worker_opencode_ok: checks_ok,
     }
 }
 
@@ -282,9 +314,12 @@ fn verify_bound_handle(
     bound: &str,
     launched: Option<&str>,
 ) -> std::result::Result<(), String> {
-    if let Some(handle) = launched
-        && bound != handle
-    {
+    let Some(handle) = launched else {
+        return Err(format!(
+            "{label} launch handle unavailable to verify binding"
+        ));
+    };
+    if bound != handle {
         return Err(format!(
             "binding {label} handle disagrees with launch record"
         ));

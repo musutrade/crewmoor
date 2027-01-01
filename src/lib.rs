@@ -1,7 +1,9 @@
 pub mod app;
 pub mod app_target;
+pub mod authority;
 pub mod config;
 pub mod core;
+pub mod decisions;
 pub mod engine;
 pub mod failure;
 pub mod feedback;

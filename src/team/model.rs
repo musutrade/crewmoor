@@ -115,16 +115,45 @@ impl Team {
         crate::config::name(&self.team)?;
         model::identifier(&self.task)?;
         crate::config::absolute(&self.feedback_registry)?;
+        self.validate_team_authority()?;
         self.validate_target()?;
         self.validate_role_schemas()?;
         self.validate_tabs()?;
+        self.role(&self.dispatcher).map(|_| ())
+    }
+    fn validate_team_authority(&self) -> Result<()> {
+        let reserved = crate::authority::runtime::is_reserved_core_team_name(self.team.as_bytes())?;
         let mut names: Vec<_> = self.roles.iter().map(|r| r.role.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        if names.len() != self.roles.len() || names.len() < 2 {
-            return Err("team needs at least two distinct roles".into());
+        let facts = crate::decisions::lifecycle::TeamFacts {
+            runtime: self.runtime.as_decision(),
+            has_host: self.host.is_some(),
+            has_app_target: self.app_target.is_some(),
+            total_role_count: self.roles.len() as u64,
+            distinct_role_count: names.len() as u64,
+            dispatcher_in_roles: self.roles.iter().any(|r| r.role == self.dispatcher),
+            any_role_has_tab_id: self.roles.iter().any(|r| r.tab_id.is_some()),
+            has_workspace_label: self.workspace_label.is_some(),
+            team_name_reserved_for_core: reserved,
+        };
+        let verdict = crate::authority::runtime::validate_team_cross_fields(facts)?;
+        self.team_cross_field_result(verdict)
+    }
+    fn team_cross_field_result(
+        &self,
+        err: crate::decisions::lifecycle::TeamCrossFieldError,
+    ) -> Result<()> {
+        use crate::decisions::lifecycle::TeamCrossFieldError;
+        if err == TeamCrossFieldError::Ok {
+            return Ok(());
         }
-        self.role(&self.dispatcher).map(|_| ())
+        if err == TeamCrossFieldError::RoleTabIdRequiresCore
+            && let Some(role) = self.roles.iter().find(|r| r.tab_id.is_some())
+        {
+            return Err(format!("role {} tab_id needs runtime=core", role.role).into());
+        }
+        Err(TEAM_CROSS_FIELD_MESSAGES[err as usize].into())
     }
     fn validate_tool_policies(&self) -> Result<()> {
         for role in &self.roles {
@@ -242,6 +271,17 @@ impl Team {
         list.sort_by_key(|r| r.role != self.dispatcher);
         list
     }
+    /// Workers first, dispatcher last — verified stop order so workers drain before dispatcher exits.
+    pub(super) fn stop_ordered(&self) -> Result<Vec<&Role>> {
+        let mut keyed: Vec<(u8, &Role)> = Vec::with_capacity(self.roles.len());
+        for role in &self.roles {
+            let prio =
+                crate::authority::runtime::stop_order_priority(role.role == self.dispatcher)?;
+            keyed.push((prio, role));
+        }
+        keyed.sort_by_key(|(prio, _)| *prio);
+        Ok(keyed.into_iter().map(|(_, role)| role).collect())
+    }
     pub(super) fn host(&self) -> Result<&Host> {
         self.host.as_ref().ok_or_else(|| "team host missing".into())
     }
@@ -330,6 +370,17 @@ impl Team {
         }
     }
 }
+
+const TEAM_CROSS_FIELD_MESSAGES: &[&str] = &[
+    "",
+    "runtime=tui team needs host and no app_target",
+    "runtime=core team needs app_target and no host",
+    "team needs at least two distinct roles",
+    "dispatcher role is not in this team",
+    "role tab_id needs runtime=core",
+    "workspace_label needs runtime=tui",
+    "core team name collides with reserved role artifact filename",
+];
 
 fn validate_role_schema(role: &Role) -> Result<()> {
     crate::config::name(&role.role)

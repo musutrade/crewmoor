@@ -174,7 +174,8 @@ fn transport_label(transport: &str) -> &'static str {
 }
 
 /// Concise human-readable sender receipt for a rejected or unconfirmed send,
-/// preserving explicit pre-write native refusals (`agent_blocked` / `blocked`).
+/// mapped from the exact same `SendOutcome -> (ReceiptCategory, CliDisplayKind)`
+/// single-source authority as receipt persistence.
 pub(crate) fn format_send_error_ref(
     message: &Message,
     error: &(dyn std::error::Error + 'static),
@@ -188,13 +189,22 @@ pub(crate) fn format_send_error_ref(
             message.from, message.to, message.id
         );
     }
-    format_send_error(message, &error.to_string())
+    let (outcome, _) = super::receipt::classify_send_error(error);
+    let display = crate::authority::runtime::map_send_outcome(outcome).map_or_else(
+        |_| crate::decisions::message_protocol::map_send_outcome(outcome).cli_display,
+        |m| m.cli_display,
+    );
+    let text = error.to_string();
+    let detail = summarize_error(&text);
+    format_by_cli_display(message, display, detail)
 }
 
-/// Concise human-readable sender receipt for a rejected or unconfirmed send.
-pub fn format_send_error(message: &Message, error: &str) -> String {
-    let detail = summarize_error(error);
-    if error.starts_with(SUBMISSION_UNCONFIRMED) {
+fn format_by_cli_display(
+    message: &Message,
+    display: crate::decisions::message_protocol::CliDisplayKind,
+    detail: &str,
+) -> String {
+    if display == crate::decisions::message_protocol::CliDisplayKind::Unconfirmed {
         format!(
             "{} → {}  {}  结果未确认 · {detail}（切勿自动重发）",
             message.from, message.to, message.id
@@ -205,6 +215,19 @@ pub fn format_send_error(message: &Message, error: &str) -> String {
             message.from, message.to, message.id
         )
     }
+}
+
+/// Concise human-readable sender receipt for a rejected or unconfirmed send.
+pub fn format_send_error(message: &Message, error: &str) -> String {
+    let detail = summarize_error(error);
+    let display = if error.starts_with(SUBMISSION_UNCONFIRMED)
+        || error.contains("do not automatically resend")
+    {
+        crate::decisions::message_protocol::CliDisplayKind::Unconfirmed
+    } else {
+        crate::decisions::message_protocol::CliDisplayKind::RejectedBeforeSubmit
+    };
+    format_by_cli_display(message, display, detail)
 }
 
 fn summarize_error(error: &str) -> &str {
