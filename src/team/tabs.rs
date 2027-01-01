@@ -160,7 +160,7 @@ fn read_and_patch(
         .as_u64()
         .ok_or("App layout document version missing")?;
     let mut value = doc.get("value").cloned().unwrap_or(Value::Null);
-    let (changed, results) = update_layout(&mut value, targets, owned);
+    let (changed, results) = update_layout(&mut value, targets, owned)?;
     Ok((version, value, changed, results))
 }
 
@@ -187,22 +187,31 @@ fn update_layout(
     value: &mut Value,
     targets: &[TabTarget],
     owned: &BTreeSet<String>,
-) -> (bool, Vec<Value>) {
+) -> Result<(bool, Vec<Value>)> {
     let Some(spaces) = value.get_mut("spaces").and_then(Value::as_array_mut) else {
         let skipped = targets
             .iter()
             .map(|t| role_result(t, "not-adopted"))
             .collect();
-        return (false, skipped);
+        return Ok((false, skipped));
     };
     let mut changed = false;
     let mut results = Vec::with_capacity(targets.len());
     for target in targets {
-        let status = rename_one_tab(spaces, target, owned);
+        let shared_role = is_shared_role_tab(targets, target);
+        let status = rename_one_tab(spaces, target, owned, shared_role)?;
         changed |= status == "renamed";
         results.push(role_result(target, status));
     }
-    (changed, results)
+    Ok((changed, results))
+}
+
+fn is_shared_role_tab(targets: &[TabTarget], current: &TabTarget) -> bool {
+    targets
+        .iter()
+        .filter(|other| other.space_id == current.space_id && other.tab_id == current.tab_id)
+        .count()
+        > 1
 }
 
 fn role_result(target: &TabTarget, status: &str) -> Value {
@@ -219,18 +228,43 @@ fn rename_one_tab(
     spaces: &mut [Value],
     target: &TabTarget,
     owned: &BTreeSet<String>,
-) -> &'static str {
+    shared_by_multiple_roles: bool,
+) -> Result<&'static str> {
+    use crate::decisions::lifecycle::TabRenameDecision;
     let Some(tab) = find_tab(spaces, &target.space_id, &target.tab_id) else {
-        return "not-adopted";
+        return Ok(decision_label(
+            crate::authority::runtime::decide_tab_rename(
+                false,
+                false,
+                shared_by_multiple_roles,
+                false,
+            )?,
+        ));
     };
-    if !tab_owned_by_team(tab, &target.handle, owned) {
-        return "shared-tab-skipped";
+    let tab_owned = tab_owned_by_team(tab, &target.handle, owned)?;
+    let name_matches = tab.get("name").and_then(Value::as_str) == Some(target.label.as_str());
+    let decision = crate::authority::runtime::decide_tab_rename(
+        true,
+        tab_owned,
+        shared_by_multiple_roles,
+        name_matches,
+    )?;
+    if decision == TabRenameDecision::Rename {
+        tab["name"] = Value::String(target.label.clone());
     }
-    if tab.get("name").and_then(Value::as_str) == Some(target.label.as_str()) {
-        return "unchanged";
-    }
-    tab["name"] = Value::String(target.label.clone());
-    "renamed"
+    Ok(decision_label(decision))
+}
+
+const TAB_RENAME_LABELS: &[&str] = &[
+    "not-adopted",
+    "shared-tab-skipped",
+    "shared-role-conflict",
+    "unchanged",
+    "renamed",
+];
+
+fn decision_label(decision: crate::decisions::lifecycle::TabRenameDecision) -> &'static str {
+    TAB_RENAME_LABELS[decision as usize]
 }
 
 fn find_tab<'a>(spaces: &'a mut [Value], space_id: &str, tab_id: &str) -> Option<&'a mut Value> {
@@ -244,23 +278,62 @@ fn find_tab<'a>(spaces: &'a mut [Value], space_id: &str, tab_id: &str) -> Option
         .find(|t| t.get("id").and_then(Value::as_str) == Some(tab_id))
 }
 
-fn tab_owned_by_team(tab: &Value, handle: &str, owned: &BTreeSet<String>) -> bool {
+fn tab_owned_by_team(tab: &Value, handle: &str, owned: &BTreeSet<String>) -> Result<bool> {
+    let Some(root) = tab.get("root") else {
+        return Ok(crate::authority::runtime::tab_owned_by_team(
+            false, false, 0, 0, 0,
+        )?);
+    };
     let mut terminals = Vec::new();
-    if let Some(root) = tab.get("root") {
-        collect_terminals(root, &mut terminals);
-    }
-    terminals.iter().any(|t| t == handle) && terminals.iter().all(|t| owned.contains(t))
+    let mut non_terminal = 0u64;
+    inspect_nodes(root, &mut terminals, &mut non_terminal);
+    let has_target = terminals.iter().any(|t| t == handle);
+    let owned_count = terminals.iter().filter(|t| owned.contains(*t)).count() as u64;
+    Ok(crate::authority::runtime::tab_owned_by_team(
+        true,
+        has_target,
+        terminals.len() as u64,
+        owned_count,
+        non_terminal,
+    )?)
 }
 
-fn collect_terminals(node: &Value, out: &mut Vec<String>) {
-    if let Some(terminal) = node.pointer("/content/terminal").and_then(Value::as_str) {
-        out.push(terminal.into());
+fn inspect_nodes(node: &Value, terminals: &mut Vec<String>, non_terminal: &mut u64) {
+    if let Some(children) = node.get("children") {
+        inspect_children(children, terminals, non_terminal);
+        return;
     }
-    if let Some(children) = node.get("children").and_then(Value::as_array) {
-        for child in children {
-            collect_terminals(child, out);
-        }
+    inspect_leaf(node, terminals, non_terminal);
+}
+
+fn inspect_children(children: &Value, terminals: &mut Vec<String>, non_terminal: &mut u64) {
+    let Some(items) = children.as_array() else {
+        *non_terminal += 1;
+        return;
+    };
+    if items.is_empty() {
+        *non_terminal += 1;
+        return;
     }
+    for child in items {
+        inspect_nodes(child, terminals, non_terminal);
+    }
+}
+
+fn inspect_leaf(node: &Value, terminals: &mut Vec<String>, non_terminal: &mut u64) {
+    if let Some(terminal) = pure_terminal_leaf(node) {
+        terminals.push(terminal.to_owned());
+    } else {
+        *non_terminal += 1;
+    }
+}
+
+fn pure_terminal_leaf(node: &Value) -> Option<&str> {
+    let content = node.get("content")?.as_object()?;
+    if content.len() != 1 {
+        return None;
+    }
+    content.get("terminal")?.as_str()
 }
 
 #[cfg(test)]

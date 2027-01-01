@@ -128,7 +128,7 @@ fn antigravity_hook(
         input.parent_conversation_id.as_deref(),
         input.root_conversation_id.as_deref(),
         &input.conversation_id,
-    );
+    )?;
     let identity = Identity {
         session_id: input.conversation_id,
         cwd: input.cwd,
@@ -140,10 +140,13 @@ pub(crate) fn is_antigravity_subagent(
     parent: Option<&str>,
     root: Option<&str>,
     conversation: &str,
-) -> bool {
+) -> Result<bool> {
     let has_parent = parent.is_some_and(|id| !id.is_empty());
-    let differs_from_root = root.is_some_and(|id| !id.is_empty() && id != conversation);
-    has_parent || differs_from_root
+    let has_root = root.is_some_and(|id| !id.is_empty());
+    let root_eq = root == Some(conversation);
+    Ok(crate::authority::runtime::is_antigravity_subagent_facts(
+        has_parent, has_root, root_eq,
+    )?)
 }
 fn record_hook(
     registry: &Path,

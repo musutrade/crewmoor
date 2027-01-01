@@ -363,11 +363,7 @@ fn submit_compact(target: &Target, transport: &impl Transport) -> Result<Option<
         &target.member.context,
         &target.session,
     )?;
-    let args = compact_args(
-        &target.config.runtime,
-        &target.member.handle,
-        &target.snapshot,
-    );
+    let args = compact_args(target)?;
     let result = transport.call(&target.config, &args);
     confirm_submission(target, result, transport)
 }
@@ -376,13 +372,75 @@ fn core_reports_idle(snapshot: &Value) -> bool {
     snapshot["reported"] == true && snapshot["status"]["state"].as_str() == Some("idle")
 }
 
-fn compact_args(runtime: &Runtime, handle: &str, snapshot: &Value) -> Vec<String> {
-    match runtime {
-        Runtime::Tui => strings(&["agent", "prompt", handle, COMPACT_COMMAND]),
-        Runtime::Core if core_reports_idle(snapshot) => {
-            strings(&["send", handle, COMPACT_COMMAND, "--if", "idle"])
+fn core_reports_done(snapshot: &Value) -> bool {
+    snapshot["reported"] == true && snapshot["status"]["state"].as_str() == Some("done")
+}
+
+fn compact_args(target: &Target) -> Result<Vec<String>> {
+    use crate::decisions::lifecycle::CompactAdmissionFacts;
+    let facts = CompactAdmissionFacts {
+        runtime: target.config.runtime.as_decision(),
+        agent: target.agent.as_decision(),
+        container_busy: is_container_busy(&target.config.runtime, &target.snapshot),
+        hook_reports_idle: true,
+        core_reported: target.snapshot["reported"] == true,
+        core_reports_idle: core_reports_idle(&target.snapshot),
+        core_reports_done: core_reports_done(&target.snapshot),
+    };
+    let admission = crate::authority::runtime::decide_compact_admission(facts)?;
+    compact_args_for_admission(admission, &target.member.handle)
+}
+
+fn compact_args_for_admission(
+    admission: crate::decisions::lifecycle::CompactAdmission,
+    handle: &str,
+) -> Result<Vec<String>> {
+    use crate::decisions::lifecycle::CompactAdmission;
+    match admission {
+        CompactAdmission::AllowTuiPrompt => {
+            Ok(strings(&["agent", "prompt", handle, COMPACT_COMMAND]))
         }
-        Runtime::Core => strings(&["send", handle, COMPACT_COMMAND]),
+        CompactAdmission::AllowCoreSendIfIdle => {
+            Ok(strings(&["send", handle, COMPACT_COMMAND, "--if", "idle"]))
+        }
+        CompactAdmission::AllowCoreSendHookVerified => {
+            Ok(strings(&["send", handle, COMPACT_COMMAND]))
+        }
+        _ => Err("native container does not report idle or done; refusing /compact".into()),
+    }
+}
+
+fn classify_compact_error_kind(
+    error: &(dyn std::error::Error + 'static),
+) -> crate::decisions::lifecycle::CompactErrorKind {
+    use crate::decisions::lifecycle::CompactErrorKind;
+    if error.is::<NotStarted>() {
+        return CompactErrorKind::NotStarted;
+    }
+    if error.is::<crate::transport::SpawnError>() {
+        return CompactErrorKind::SpawnError;
+    }
+    if error.is::<crate::message::CoreTimeoutConfigError>() {
+        return CompactErrorKind::CoreTimeoutConfigError;
+    }
+    classify_compact_native_or_post(error)
+}
+
+fn classify_compact_native_or_post(
+    error: &(dyn std::error::Error + 'static),
+) -> crate::decisions::lifecycle::CompactErrorKind {
+    use crate::decisions::lifecycle::CompactErrorKind;
+    if error.is::<crate::app::PostWriteError>() {
+        return CompactErrorKind::PostWriteError;
+    }
+    let Some(native) = error.downcast_ref::<crate::failure::NativeFailure>() else {
+        return CompactErrorKind::OtherTransportError;
+    };
+    match native.code.as_str() {
+        "status_mismatch" | "state_mismatch" => CompactErrorKind::StateMismatch,
+        "blocked" | "agent_blocked" => CompactErrorKind::Blocked,
+        "terminal_not_found" => CompactErrorKind::TerminalNotFound,
+        _ => CompactErrorKind::OtherTransportError,
     }
 }
 
@@ -391,18 +449,27 @@ fn confirm_submission(
     result: Result<Value>,
     transport: &impl Transport,
 ) -> Result<Option<u64>> {
-    let result = match result {
-        Err(error) if error.is::<NotStarted>() => return Err(error),
-        result => result,
+    use crate::decisions::lifecycle::CompactFailureClass;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            let kind = classify_compact_error_kind(error.as_ref());
+            if crate::authority::runtime::classify_compact_failure(kind)?
+                == CompactFailureClass::PreWriteRefused
+            {
+                return Err(error);
+            }
+            return Err(format_compact_unconfirmed(error));
+        }
     };
-    result
-        .and_then(|value| verify_submission(target, &value, transport))
-        .map_err(|error| {
-            format!(
-                "{SUBMISSION_UNCONFIRMED}: {error}; outcome may be unknown; do not automatically resend"
-            )
-            .into()
-        })
+    verify_submission(target, &value, transport).map_err(format_compact_unconfirmed)
+}
+
+fn format_compact_unconfirmed(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    format!(
+        "{SUBMISSION_UNCONFIRMED}: {error}; outcome may be unknown; do not automatically resend"
+    )
+    .into()
 }
 
 fn verify_submission(

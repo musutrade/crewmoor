@@ -67,12 +67,10 @@ fn open_target(r: &mut Record, runner: &impl Runner) -> Result<()> {
     let external = r.config.host.as_ref().and_then(|h| h.workspace_id.clone());
     if let Some(id) = external {
         existing_workspace(r, runner, &id)?;
-        r.workspace_owned = Some(false);
-        return create_tab(r, runner, &id);
+        return create_tab(r, runner, &id, true);
     }
-    r.workspace_owned = Some(true);
     match r.config.team_workspace.clone() {
-        Some(id) => create_tab(r, runner, &id),
+        Some(id) => create_tab(r, runner, &id, false),
         None => create_labeled_workspace(r, runner),
     }
 }
@@ -187,16 +185,30 @@ fn create_workspace(r: &mut Record, runner: &impl Runner) -> Result<()> {
     r.terminal_id = Some(text(&value, "/root_pane/terminal_id")?);
     r.workspace_id = Some(text(&value, "/workspace/workspace_id")?);
     r.tab_id = Some(text(&value, "/tab/tab_id")?);
+    r.workspace_owned = Some(crate::authority::runtime::decide_tui_workspace_owned(
+        false, false, true,
+    )?);
     r.phase = crate::record::Phase::WorkspaceCreated;
     r.save()
 }
-fn create_tab(r: &mut Record, runner: &impl Runner, workspace: &str) -> Result<()> {
+fn create_tab(
+    r: &mut Record,
+    runner: &impl Runner,
+    workspace: &str,
+    external_host_workspace: bool,
+) -> Result<()> {
     let value = runner.call(r, &tab_args(r, workspace))?;
     let actual_workspace = text(&value, "/root_pane/workspace_id")?;
+    let owned = crate::authority::runtime::decide_tui_workspace_owned(
+        external_host_workspace,
+        !external_host_workspace,
+        actual_workspace == workspace,
+    )?;
     r.handle = Some(text(&value, "/root_pane/pane_id")?);
     r.terminal_id = Some(text(&value, "/root_pane/terminal_id")?);
     r.tab_id = Some(text(&value, "/tab/tab_id")?);
     r.workspace_id = Some(actual_workspace.clone());
+    r.workspace_owned = Some(owned);
     r.phase = crate::record::Phase::TabCreated;
     r.save()?;
     if actual_workspace != workspace {

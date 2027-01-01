@@ -1,0 +1,589 @@
+-- Formal specifications for CrewMoor lifecycle, resource ownership,
+-- team stop planning, cross-field config/team validation, binding consistency,
+-- and compact admission/error classification kernel (AnTT).
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+
+pub data Phase : Type 0 where
+  Prepared : Phase
+  ServerRequestIntent : Phase
+  HostConnectIntent : Phase
+  ServerStarted : Phase
+  HostConnected : Phase
+  WorkspaceCreated : Phase
+  TabCreated : Phase
+  AgentRequestIntent : Phase
+  Observed : Phase
+  StopIntent : Phase
+  TargetRemoved : Phase
+  TargetStoppedHostRetained : Phase
+  PartialStop : Phase
+  Stopped : Phase
+  UnknownOutcome : Phase
+
+pub data RuntimeKind : Type 0 where
+  Tui : RuntimeKind
+  Core : RuntimeKind
+
+pub data AgentKind : Type 0 where
+  Codex : AgentKind
+  Claude : AgentKind
+  OpenCode : AgentKind
+  Antigravity : AgentKind
+
+pub data StopPath : Type 0 where
+  AlreadyStopped : StopPath
+  StopUnstarted : StopPath
+  GuardAndStop : StopPath
+
+pub data OperateCommand : Type 0 where
+  Inspect : OperateCommand
+  Stop : OperateCommand
+  Invalid : OperateCommand
+
+pub data OperateAction : Type 0 where
+  RejectWithoutMutation : OperateAction
+  NoopAlreadyStopped : OperateAction
+  ExecuteInspect : OperateAction
+  ExecuteStop : OperateAction
+
+pub data StopFinishAction : Type 0 where
+  TargetStoppedAndRelease : StopFinishAction
+  PartialStopRetainBinding : StopFinishAction
+  ConfirmExitAndStop : StopFinishAction
+
+pub data TabRenameDecision : Type 0 where
+  NotAdopted : TabRenameDecision
+  SharedTabSkipped : TabRenameDecision
+  SharedRoleConflict : TabRenameDecision
+  Unchanged : TabRenameDecision
+  Rename : TabRenameDecision
+
+pub data PostStopCleanupAction : Type 0 where
+  NoCleanup : PostStopCleanupAction
+  RevokeAntigravity : PostStopCleanupAction
+  EndCodexStore : PostStopCleanupAction
+  EndOpenCodeSession : PostStopCleanupAction
+
+pub data ConfigCrossFieldError : Type 0 where
+  Ok : ConfigCrossFieldError
+  AppAndAppTargetConflict : ConfigCrossFieldError
+  HostRequiresTui : ConfigCrossFieldError
+  AppRequiresCore : ConfigCrossFieldError
+  HostAndAppConflict : ConfigCrossFieldError
+  TuiPlacementRequiresTui : ConfigCrossFieldError
+  TeamWorkspaceNeedsHostWithoutWorkspace : ConfigCrossFieldError
+  TeamProjectNeedsCoreProjectPlacement : ConfigCrossFieldError
+  OpenCodeOptionsRequireOpenCode : ConfigCrossFieldError
+  CoreFeedbackNeedsApp : ConfigCrossFieldError
+  TrustCwdUnsupportedAgent : ConfigCrossFieldError
+  TrustCwdConflictsWithSettings : ConfigCrossFieldError
+  AutoCompactRequiresAntigravity : ConfigCrossFieldError
+  ReservedCoreTeamName : ConfigCrossFieldError
+
+pub record ConfigFacts : Type 0 where
+  pub runtime : RuntimeKind
+  pub agent : AgentKind
+  pub has_app : Bool
+  pub has_app_target : Bool
+  pub has_host : Bool
+  pub host_has_workspace_id : Bool
+  pub has_workspace_label : Bool
+  pub has_team_workspace : Bool
+  pub has_team_project : Bool
+  pub app_has_space_id : Bool
+  pub has_opencode_options : Bool
+  pub has_feedback_instance : Bool
+  pub trust_cwd : Bool
+  pub has_explicit_settings_arg : Bool
+  pub has_auto_compact_override : Bool
+  pub team_name_reserved_for_core : Bool
+
+pub data TeamCrossFieldError : Type 0 where
+  Ok : TeamCrossFieldError
+  TuiNeedsHostOnly : TeamCrossFieldError
+  CoreNeedsAppTargetOnly : TeamCrossFieldError
+  NeedTwoDistinctRoles : TeamCrossFieldError
+  DispatcherNotInRoles : TeamCrossFieldError
+  RoleTabIdRequiresCore : TeamCrossFieldError
+  WorkspaceLabelRequiresTui : TeamCrossFieldError
+  ReservedCoreTeamName : TeamCrossFieldError
+
+pub record TeamFacts : Type 0 where
+  pub runtime : RuntimeKind
+  pub has_host : Bool
+  pub has_app_target : Bool
+  pub total_role_count : ℕ
+  pub distinct_role_count : ℕ
+  pub dispatcher_in_roles : Bool
+  pub any_role_has_tab_id : Bool
+  pub has_workspace_label : Bool
+  pub team_name_reserved_for_core : Bool
+
+pub data FilePresence : Type 0 where
+  Missing : FilePresence
+  Present : FilePresence
+  Unreadable : FilePresence
+
+pub data BindingVerdict : Type 0 where
+  NotApplicable : BindingVerdict
+  Unreadable : BindingVerdict
+  Unbound : BindingVerdict
+  Partial : BindingVerdict
+  Conflict : BindingVerdict
+  Consistent : BindingVerdict
+
+pub record BindingFacts : Type 0 where
+  pub is_dispatcher : Bool
+  pub binding_file : FilePresence
+  pub binding_ref : FilePresence
+  pub ref_target_matches : Bool
+  pub team_matches : Bool
+  pub config_peers_match : Bool
+  pub dispatcher_context_ok : Bool
+  pub dispatcher_has_handle : Bool
+  pub dispatcher_handle_matches : Bool
+  pub dispatcher_session_ok : Bool
+  pub dispatcher_opencode_ok : Bool
+  pub worker_context_ok : Bool
+  pub worker_has_handle : Bool
+  pub worker_handle_matches : Bool
+  pub worker_session_ok : Bool
+  pub worker_opencode_ok : Bool
+
+pub data CompactAdmission : Type 0 where
+  DenyUnsupportedAgent : CompactAdmission
+  DenyContainerBusy : CompactAdmission
+  DenyHookNotIdle : CompactAdmission
+  DenyCoreNotIdle : CompactAdmission
+  AllowTuiPrompt : CompactAdmission
+  AllowCoreSendIfIdle : CompactAdmission
+  AllowCoreSendHookVerified : CompactAdmission
+
+pub record CompactAdmissionFacts : Type 0 where
+  pub runtime : RuntimeKind
+  pub agent : AgentKind
+  pub container_busy : Bool
+  pub hook_reports_idle : Bool
+  pub core_reported : Bool
+  pub core_reports_idle : Bool
+  pub core_reports_done : Bool
+
+pub data CompactErrorKind : Type 0 where
+  NotStarted : CompactErrorKind
+  StateMismatch : CompactErrorKind
+  Blocked : CompactErrorKind
+  TerminalNotFound : CompactErrorKind
+  SpawnError : CompactErrorKind
+  CoreTimeoutConfigError : CompactErrorKind
+  PostWriteError : CompactErrorKind
+  OtherTransportError : CompactErrorKind
+
+pub data CompactFailureClass : Type 0 where
+  PreWriteRefused : CompactFailureClass
+  Unconfirmed : CompactFailureClass
+
+abbrev pub not-b : Bool → Bool
+not-b true = false
+not-b false = true
+
+abbrev pub and-b : Bool → Bool → Bool
+and-b true b = b
+and-b false _ = false
+
+abbrev pub or-b : Bool → Bool → Bool
+or-b true _ = true
+or-b false b = b
+
+abbrev pub eq-byte-at : List ℕ → ℕ → ℕ → Bool
+eq-byte-at xs i b =
+  elim (get_elem? xs i) [
+    None ↦ false
+  | Some v ↦ eqb v b
+  ]
+
+abbrev pub is-phase-prepared : Phase → Bool
+is-phase-prepared = elim [
+    Phase.Prepared ↦ true
+  | Phase.ServerRequestIntent ↦ false
+  | Phase.HostConnectIntent ↦ false
+  | Phase.ServerStarted ↦ false
+  | Phase.HostConnected ↦ false
+  | Phase.WorkspaceCreated ↦ false
+  | Phase.TabCreated ↦ false
+  | Phase.AgentRequestIntent ↦ false
+  | Phase.Observed ↦ false
+  | Phase.StopIntent ↦ false
+  | Phase.TargetRemoved ↦ false
+  | Phase.TargetStoppedHostRetained ↦ false
+  | Phase.PartialStop ↦ false
+  | Phase.Stopped ↦ false
+  | Phase.UnknownOutcome ↦ false
+]
+
+abbrev pub phase-is-stopped : Phase → Bool
+phase-is-stopped = elim [
+    Phase.Prepared ↦ false
+  | Phase.ServerRequestIntent ↦ false
+  | Phase.HostConnectIntent ↦ false
+  | Phase.ServerStarted ↦ false
+  | Phase.HostConnected ↦ false
+  | Phase.WorkspaceCreated ↦ false
+  | Phase.TabCreated ↦ false
+  | Phase.AgentRequestIntent ↦ false
+  | Phase.Observed ↦ false
+  | Phase.StopIntent ↦ false
+  | Phase.TargetRemoved ↦ false
+  | Phase.TargetStoppedHostRetained ↦ true
+  | Phase.PartialStop ↦ false
+  | Phase.Stopped ↦ true
+  | Phase.UnknownOutcome ↦ false
+]
+
+abbrev pub phase-is-uncertain : Phase → Bool
+phase-is-uncertain = elim [
+    Phase.Prepared ↦ false
+  | Phase.ServerRequestIntent ↦ false
+  | Phase.HostConnectIntent ↦ false
+  | Phase.ServerStarted ↦ false
+  | Phase.HostConnected ↦ false
+  | Phase.WorkspaceCreated ↦ false
+  | Phase.TabCreated ↦ false
+  | Phase.AgentRequestIntent ↦ false
+  | Phase.Observed ↦ false
+  | Phase.StopIntent ↦ true
+  | Phase.TargetRemoved ↦ true
+  | Phase.TargetStoppedHostRetained ↦ false
+  | Phase.PartialStop ↦ true
+  | Phase.Stopped ↦ false
+  | Phase.UnknownOutcome ↦ true
+]
+
+abbrev pub can-stop-unstarted : Phase → Bool → Bool → Bool → Bool
+can-stop-unstarted phase req-issued has-server has-handle =
+  and-b (is-phase-prepared phase)
+    (and-b (not-b req-issued) (and-b (not-b has-server) (not-b has-handle)))
+
+abbrev pub decide-stop-path : Phase → Bool → Bool → Bool → StopPath
+decide-stop-path phase req-issued has-server has-handle =
+  cond (phase-is-stopped phase)
+    StopPath.AlreadyStopped
+    (cond (can-stop-unstarted phase req-issued has-server has-handle)
+      StopPath.StopUnstarted
+      StopPath.GuardAndStop)
+
+abbrev pub decide-operate-action : OperateCommand → Phase → OperateAction
+decide-operate-action cmd phase =
+  elim cmd [
+    OperateCommand.Invalid ↦ OperateAction.RejectWithoutMutation
+  | OperateCommand.Inspect ↦
+      cond (phase-is-stopped phase)
+        OperateAction.RejectWithoutMutation
+        OperateAction.ExecuteInspect
+  | OperateCommand.Stop ↦
+      cond (phase-is-stopped phase)
+        OperateAction.NoopAlreadyStopped
+        OperateAction.ExecuteStop
+  ]
+
+abbrev pub should-preserve-unknown-outcome : OperateCommand → Phase → Bool → Bool
+should-preserve-unknown-outcome cmd phase-before mutated =
+  elim cmd [
+    OperateCommand.Invalid ↦ false
+  | OperateCommand.Inspect ↦ and-b (not-b (phase-is-stopped phase-before)) mutated
+  | OperateCommand.Stop ↦ and-b (not-b (phase-is-stopped phase-before)) mutated
+  ]
+
+abbrev pub finish-stop-action : Bool → Bool → StopFinishAction
+finish-stop-action server-owned empty =
+  cond server-owned
+    (cond empty StopFinishAction.ConfirmExitAndStop StopFinishAction.PartialStopRetainBinding)
+    StopFinishAction.TargetStoppedAndRelease
+
+abbrev pub decide-tui-workspace-owned : Bool → Bool → Bool → Bool
+decide-tui-workspace-owned has-ext-ws has-team-ws actual-matches =
+  cond has-ext-ws
+    false
+    (cond has-team-ws actual-matches true)
+
+abbrev pub tab-owned-by-team : Bool → Bool → ℕ → ℕ → ℕ → Bool
+tab-owned-by-team has-root has-target total-terms owned-terms non-term-nodes =
+  and-b has-root
+    (and-b has-target
+      (and-b (ltb 0 total-terms)
+        (and-b (eqb owned-terms total-terms) (eqb non-term-nodes 0))))
+
+abbrev pub decide-tab-rename : Bool → Bool → Bool → Bool → TabRenameDecision
+decide-tab-rename tab-found tab-owned shared-roles name-matches =
+  cond tab-found
+    (cond tab-owned
+      (cond shared-roles
+        TabRenameDecision.SharedRoleConflict
+        (cond name-matches TabRenameDecision.Unchanged TabRenameDecision.Rename))
+      TabRenameDecision.SharedTabSkipped)
+    TabRenameDecision.NotAdopted
+
+abbrev pub stop-order-priority : Bool → ℕ
+stop-order-priority is-dispatcher = cond is-dispatcher 1 0
+
+abbrev pub agent-cleanup-action : AgentKind → PostStopCleanupAction
+agent-cleanup-action = elim [
+    AgentKind.Codex ↦ PostStopCleanupAction.EndCodexStore
+  | AgentKind.Claude ↦ PostStopCleanupAction.NoCleanup
+  | AgentKind.OpenCode ↦ PostStopCleanupAction.EndOpenCodeSession
+  | AgentKind.Antigravity ↦ PostStopCleanupAction.RevokeAntigravity
+]
+
+abbrev pub plan-role-stop-cleanup : Bool → Bool → Phase → Bool → AgentKind → PostStopCleanupAction
+plan-role-stop-cleanup stop-ok has-rec phase-after has-ctx agent =
+  cond (and-b stop-ok (and-b has-ctx (or-b (not-b has-rec) (phase-is-stopped phase-after))))
+    (agent-cleanup-action agent)
+    PostStopCleanupAction.NoCleanup
+
+abbrev pub is-word-context : List ℕ → Bool
+is-word-context xs =
+  and-b (eqb (length xs) 7)
+    (and-b (eq-byte-at xs 0 99)
+      (and-b (eq-byte-at xs 1 111)
+        (and-b (eq-byte-at xs 2 110)
+          (and-b (eq-byte-at xs 3 116)
+            (and-b (eq-byte-at xs 4 101)
+              (and-b (eq-byte-at xs 5 120)
+                (eq-byte-at xs 6 116)))))))
+
+abbrev pub is-word-binding : List ℕ → Bool
+is-word-binding xs =
+  and-b (eqb (length xs) 7)
+    (and-b (eq-byte-at xs 0 98)
+      (and-b (eq-byte-at xs 1 105)
+        (and-b (eq-byte-at xs 2 110)
+          (and-b (eq-byte-at xs 3 100)
+            (and-b (eq-byte-at xs 4 105)
+              (and-b (eq-byte-at xs 5 110)
+                (eq-byte-at xs 6 103)))))))
+
+abbrev pub is-word-tool-policy : List ℕ → Bool
+is-word-tool-policy xs =
+  and-b (eqb (length xs) 11)
+    (and-b (eq-byte-at xs 0 116)
+      (and-b (eq-byte-at xs 1 111)
+        (and-b (eq-byte-at xs 2 111)
+          (and-b (eq-byte-at xs 3 108)
+            (and-b (eq-byte-at xs 4 45)
+              (and-b (eq-byte-at xs 5 112)
+                (and-b (eq-byte-at xs 6 111)
+                  (and-b (eq-byte-at xs 7 108)
+                    (and-b (eq-byte-at xs 8 105)
+                      (and-b (eq-byte-at xs 9 99)
+                        (eq-byte-at xs 10 121)))))))))))
+
+abbrev pub is-word-launch : List ℕ → Bool
+is-word-launch xs =
+  and-b (eqb (length xs) 6)
+    (and-b (eq-byte-at xs 0 108)
+      (and-b (eq-byte-at xs 1 97)
+        (and-b (eq-byte-at xs 2 117)
+          (and-b (eq-byte-at xs 3 110)
+            (and-b (eq-byte-at xs 4 99)
+              (eq-byte-at xs 5 104))))))
+
+abbrev pub is-word-rotations : List ℕ → Bool
+is-word-rotations xs =
+  and-b (eqb (length xs) 9)
+    (and-b (eq-byte-at xs 0 114)
+      (and-b (eq-byte-at xs 1 111)
+        (and-b (eq-byte-at xs 2 116)
+          (and-b (eq-byte-at xs 3 97)
+            (and-b (eq-byte-at xs 4 116)
+              (and-b (eq-byte-at xs 5 105)
+                (and-b (eq-byte-at xs 6 111)
+                  (and-b (eq-byte-at xs 7 110)
+                    (eq-byte-at xs 8 115)))))))))
+
+abbrev pub is-word-record : List ℕ → Bool
+is-word-record xs =
+  and-b (eqb (length xs) 6)
+    (and-b (eq-byte-at xs 0 114)
+      (and-b (eq-byte-at xs 1 101)
+        (and-b (eq-byte-at xs 2 99)
+          (and-b (eq-byte-at xs 3 111)
+            (and-b (eq-byte-at xs 4 114)
+              (eq-byte-at xs 5 100))))))
+
+abbrev pub is-word-team : List ℕ → Bool
+is-word-team xs =
+  and-b (eqb (length xs) 4)
+    (and-b (eq-byte-at xs 0 116)
+      (and-b (eq-byte-at xs 1 101)
+        (and-b (eq-byte-at xs 2 97)
+          (eq-byte-at xs 3 109))))
+
+abbrev pub is-reserved-core-team-name : List ℕ → Bool
+is-reserved-core-team-name xs =
+  or-b (is-word-context xs)
+    (or-b (is-word-binding xs)
+      (or-b (is-word-tool-policy xs)
+        (or-b (is-word-launch xs)
+          (or-b (is-word-rotations xs)
+            (or-b (is-word-record xs) (is-word-team xs))))))
+
+abbrev pub is-runtime-tui : RuntimeKind → Bool
+is-runtime-tui = elim [ RuntimeKind.Tui ↦ true | RuntimeKind.Core ↦ false ]
+
+abbrev pub is-runtime-core : RuntimeKind → Bool
+is-runtime-core = elim [ RuntimeKind.Tui ↦ false | RuntimeKind.Core ↦ true ]
+
+abbrev pub is-agent-opencode : AgentKind → Bool
+is-agent-opencode = elim [
+    AgentKind.Codex ↦ false
+  | AgentKind.Claude ↦ false
+  | AgentKind.OpenCode ↦ true
+  | AgentKind.Antigravity ↦ false
+]
+
+abbrev pub is-agent-antigravity : AgentKind → Bool
+is-agent-antigravity = elim [
+    AgentKind.Codex ↦ false
+  | AgentKind.Claude ↦ false
+  | AgentKind.OpenCode ↦ false
+  | AgentKind.Antigravity ↦ true
+]
+
+abbrev pub is-agent-trust-supported : AgentKind → Bool
+is-agent-trust-supported = elim [
+    AgentKind.Codex ↦ true
+  | AgentKind.Claude ↦ false
+  | AgentKind.OpenCode ↦ false
+  | AgentKind.Antigravity ↦ true
+]
+
+abbrev pub validate-config-cross-fields : ConfigFacts → ConfigCrossFieldError
+validate-config-cross-fields f =
+  cond (and-b (is-runtime-core f.runtime) f.team_name_reserved_for_core)
+    ConfigCrossFieldError.ReservedCoreTeamName
+    (cond (and-b f.has_app f.has_app_target)
+      ConfigCrossFieldError.AppAndAppTargetConflict
+      (cond (and-b f.has_host f.has_app)
+        ConfigCrossFieldError.HostAndAppConflict
+        (cond (and-b f.has_host (not-b (is-runtime-tui f.runtime)))
+          ConfigCrossFieldError.HostRequiresTui
+          (cond (and-b f.has_app (not-b (is-runtime-core f.runtime)))
+            ConfigCrossFieldError.AppRequiresCore
+            (cond (and-b (or-b f.has_workspace_label f.has_team_workspace) (not-b (is-runtime-tui f.runtime)))
+              ConfigCrossFieldError.TuiPlacementRequiresTui
+              (cond (and-b f.has_team_workspace (or-b (not-b f.has_host) f.host_has_workspace_id))
+                ConfigCrossFieldError.TeamWorkspaceNeedsHostWithoutWorkspace
+                (cond (and-b f.has_team_project
+                        (or-b (not-b (is-runtime-core f.runtime))
+                          (or-b (and-b (not-b f.has_app) (not-b f.has_app_target))
+                            f.app_has_space_id)))
+                  ConfigCrossFieldError.TeamProjectNeedsCoreProjectPlacement
+                  (cond (and-b f.has_opencode_options (not-b (is-agent-opencode f.agent)))
+                    ConfigCrossFieldError.OpenCodeOptionsRequireOpenCode
+                    (cond (and-b f.has_feedback_instance
+                            (and-b (is-runtime-core f.runtime)
+                              (and-b (not-b f.has_app) (not-b (is-agent-opencode f.agent)))))
+                      ConfigCrossFieldError.CoreFeedbackNeedsApp
+                      (cond (and-b f.trust_cwd (not-b (is-agent-trust-supported f.agent)))
+                        ConfigCrossFieldError.TrustCwdUnsupportedAgent
+                        (cond (and-b f.trust_cwd (and-b (is-agent-antigravity f.agent) f.has_explicit_settings_arg))
+                          ConfigCrossFieldError.TrustCwdConflictsWithSettings
+                          (cond (and-b f.has_auto_compact_override (not-b (is-agent-antigravity f.agent)))
+                            ConfigCrossFieldError.AutoCompactRequiresAntigravity
+                            ConfigCrossFieldError.Ok))))))))))))
+
+abbrev pub validate-team-cross-fields : TeamFacts → TeamCrossFieldError
+validate-team-cross-fields f =
+  cond (and-b (is-runtime-core f.runtime) f.team_name_reserved_for_core)
+    TeamCrossFieldError.ReservedCoreTeamName
+    (cond (and-b (is-runtime-tui f.runtime) (or-b (not-b f.has_host) f.has_app_target))
+      TeamCrossFieldError.TuiNeedsHostOnly
+      (cond (and-b (is-runtime-core f.runtime) (or-b f.has_host (not-b f.has_app_target)))
+        TeamCrossFieldError.CoreNeedsAppTargetOnly
+        (cond (or-b (not-b (eqb f.distinct_role_count f.total_role_count)) (ltb f.distinct_role_count 2))
+          TeamCrossFieldError.NeedTwoDistinctRoles
+          (cond (not-b f.dispatcher_in_roles)
+            TeamCrossFieldError.DispatcherNotInRoles
+            (cond (and-b (not-b (is-runtime-core f.runtime)) f.any_role_has_tab_id)
+              TeamCrossFieldError.RoleTabIdRequiresCore
+              (cond (and-b (not-b (is-runtime-tui f.runtime)) f.has_workspace_label)
+                TeamCrossFieldError.WorkspaceLabelRequiresTui
+                TeamCrossFieldError.Ok))))))
+
+abbrev pub is-file-unreadable : FilePresence → Bool
+is-file-unreadable = elim [
+    FilePresence.Missing ↦ false
+  | FilePresence.Present ↦ false
+  | FilePresence.Unreadable ↦ true
+]
+
+abbrev pub is-file-present : FilePresence → Bool
+is-file-present = elim [
+    FilePresence.Missing ↦ false
+  | FilePresence.Present ↦ true
+  | FilePresence.Unreadable ↦ false
+]
+
+abbrev pub binding-members-consistent : BindingFacts → Bool
+binding-members-consistent f =
+  and-b f.ref_target_matches
+    (and-b f.team_matches
+      (and-b f.config_peers_match
+        (and-b f.dispatcher_context_ok
+          (and-b f.dispatcher_has_handle
+            (and-b f.dispatcher_handle_matches
+              (and-b f.dispatcher_session_ok
+                (and-b f.dispatcher_opencode_ok
+                  (and-b f.worker_context_ok
+                    (and-b f.worker_has_handle
+                      (and-b f.worker_handle_matches
+                        (and-b f.worker_session_ok f.worker_opencode_ok)))))))))))
+
+abbrev pub decide-binding-status : BindingFacts → BindingVerdict
+decide-binding-status f =
+  cond f.is_dispatcher
+    BindingVerdict.NotApplicable
+    (cond (or-b (is-file-unreadable f.binding_file) (is-file-unreadable f.binding_ref))
+      BindingVerdict.Unreadable
+      (cond (and-b (not-b (is-file-present f.binding_file)) (not-b (is-file-present f.binding_ref)))
+        BindingVerdict.Unbound
+        (cond (and-b (is-file-present f.binding_file) (is-file-present f.binding_ref))
+          (cond (binding-members-consistent f)
+            BindingVerdict.Consistent
+            BindingVerdict.Conflict)
+          BindingVerdict.Partial)))
+
+abbrev pub decide-compact-admission : CompactAdmissionFacts → CompactAdmission
+decide-compact-admission f =
+  cond (is-agent-opencode f.agent)
+    CompactAdmission.DenyUnsupportedAgent
+    (cond f.container_busy
+      CompactAdmission.DenyContainerBusy
+      (cond (not-b f.hook_reports_idle)
+        CompactAdmission.DenyHookNotIdle
+        (elim f.runtime [
+          RuntimeKind.Tui ↦ CompactAdmission.AllowTuiPrompt
+        | RuntimeKind.Core ↦
+            cond f.core_reports_idle
+              CompactAdmission.AllowCoreSendIfIdle
+              (cond (and-b f.core_reported (not-b f.core_reports_done))
+                CompactAdmission.DenyCoreNotIdle
+                CompactAdmission.AllowCoreSendHookVerified)
+        ])))
+
+abbrev pub classify-compact-failure : CompactErrorKind → CompactFailureClass
+classify-compact-failure = elim [
+    CompactErrorKind.NotStarted ↦ CompactFailureClass.PreWriteRefused
+  | CompactErrorKind.StateMismatch ↦ CompactFailureClass.PreWriteRefused
+  | CompactErrorKind.Blocked ↦ CompactFailureClass.PreWriteRefused
+  | CompactErrorKind.TerminalNotFound ↦ CompactFailureClass.PreWriteRefused
+  | CompactErrorKind.SpawnError ↦ CompactFailureClass.PreWriteRefused
+  | CompactErrorKind.CoreTimeoutConfigError ↦ CompactFailureClass.PreWriteRefused
+  | CompactErrorKind.PostWriteError ↦ CompactFailureClass.Unconfirmed
+  | CompactErrorKind.OtherTransportError ↦ CompactFailureClass.Unconfirmed
+]

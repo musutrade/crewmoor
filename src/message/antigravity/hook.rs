@@ -31,7 +31,7 @@ struct PreInvocation {
     invocation_num: Option<u64>,
 }
 impl PreInvocation {
-    fn is_subagent(&self) -> bool {
+    fn is_subagent(&self) -> Result<bool> {
         feedback::event::is_antigravity_subagent(
             self.parent_conversation_id.as_deref(),
             self.root_conversation_id.as_deref(),
@@ -68,65 +68,173 @@ fn handle_hook(
     output: &mut impl Write,
     transport: &impl Transport,
 ) -> Result<()> {
+    let is_subagent = input.is_subagent()?;
     let Some(tokens) = input.last_user_input.as_deref().and_then(ticket_batch) else {
-        observe_ordinary(registry, context, &input, transport);
+        observe_ordinary(registry, context, &input, is_subagent, transport);
         return reply(output, &json!({}));
     };
     // A pure ticket batch never reaches the model as text.
-    handle_ticket_batch(registry, context, &input, &tokens, output, transport)
+    handle_ticket_batch(
+        registry,
+        context,
+        &input,
+        is_subagent,
+        &tokens,
+        output,
+        transport,
+    )
 }
 
 fn handle_ticket_batch(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
     output: &mut impl Write,
     transport: &impl Transport,
 ) -> Result<()> {
     let tickets = open_batch(registry, tokens);
-    if tickets.is_empty() {
-        return handle_unavailable(registry, context, input, tokens, output, transport);
-    }
-    observe_root_session(registry, context, input, transport);
-    if batch_refused(registry, context, input, &tickets) {
-        return refuse_batch(registry, context, input, tokens, &tickets, output);
-    }
-    claim_and_inject(registry, context, input, tokens, tickets, output)
+    let (matching, mismatched) = partition_tickets(tickets, context, input);
+    let live_count = (matching.len() + mismatched.len()) as u64;
+    let session_changed = feedback::require_unchanged(registry, context).is_err();
+    let session_differs =
+        feedback::session_differs_readonly(registry, context, &input.conversation_id);
+    let plan = crate::authority::runtime::decide_pre_invocation_ticket_batch(
+        is_subagent,
+        live_count,
+        matching.len() as u64,
+        mismatched.len() as u64,
+        session_changed,
+        session_differs,
+    )?;
+    let ctx = HookRun {
+        registry,
+        context,
+        input,
+        is_subagent,
+        tokens,
+    };
+    execute_ticket_plan(plan, &ctx, matching, mismatched, output, transport)
 }
 
-fn batch_refused(
-    registry: &Path,
-    context: &feedback::Context,
-    input: &PreInvocation,
-    tickets: &[(Ticket, Pending)],
-) -> bool {
-    tickets
-        .iter()
-        .any(|(_, pending)| !pending.matches(&context.instance, &input.conversation_id))
-        || feedback::require_unchanged(registry, context).is_err()
+struct HookRun<'a> {
+    registry: &'a Path,
+    context: &'a feedback::Context,
+    input: &'a PreInvocation,
+    is_subagent: bool,
+    tokens: &'a [String],
 }
 
-fn refuse_batch(
-    registry: &Path,
-    context: &feedback::Context,
-    input: &PreInvocation,
-    tokens: &[String],
+fn execute_ticket_plan(
+    plan: crate::decisions::message_protocol::TicketBatchPlan,
+    ctx: &HookRun<'_>,
+    mut matching: Vec<(Ticket, Pending)>,
+    mismatched: Vec<(Ticket, Pending)>,
+    output: &mut impl Write,
+    transport: &impl Transport,
+) -> Result<()> {
+    use crate::decisions::message_protocol::TicketBatchPlan;
+    match plan {
+        TicketBatchPlan::HandleUnavailable => handle_unavailable(
+            ctx.registry,
+            ctx.context,
+            ctx.input,
+            ctx.is_subagent,
+            ctx.tokens,
+            output,
+            transport,
+        ),
+        TicketBatchPlan::RefuseAllAndTerminateFirst => {
+            matching.extend(mismatched);
+            refuse_all_and_terminate_first(ctx, &matching, output, transport)
+        }
+        TicketBatchPlan::IsolateRefuseMismatchedAndClaimValid => {
+            settle_all(&mismatched, REFUSED);
+            claim_and_inject(
+                ctx.registry,
+                ctx.context,
+                ctx.input,
+                ctx.is_subagent,
+                ctx.tokens,
+                matching,
+                output,
+            )
+        }
+        TicketBatchPlan::ClaimAllAndInject => {
+            observe_root_session(
+                ctx.registry,
+                ctx.context,
+                ctx.input,
+                ctx.is_subagent,
+                transport,
+            );
+            claim_and_inject(
+                ctx.registry,
+                ctx.context,
+                ctx.input,
+                ctx.is_subagent,
+                ctx.tokens,
+                matching,
+                output,
+            )
+        }
+    }
+}
+
+fn refuse_all_and_terminate_first(
+    ctx: &HookRun<'_>,
     tickets: &[(Ticket, Pending)],
     output: &mut impl Write,
+    transport: &impl Transport,
 ) -> Result<()> {
+    // 1. Refuse every live ticket (.refused + wake) BEFORE any blocking observation/forward.
     settle_all(tickets, REFUSED);
-    remember_terminated(registry, context, input, tokens);
-    reject(
+    // 2. Emit and flush the termination response BEFORE any blocking halt forward.
+    let reply_result = reject(
         output,
         "CrewMoor task refused because the Antigravity conversation changed.",
-    )
+    );
+    // 3. Record root session mismatch / halt only after wait-waking and terminating.
+    observe_root_session(
+        ctx.registry,
+        ctx.context,
+        ctx.input,
+        ctx.is_subagent,
+        transport,
+    );
+    if crate::authority::runtime::should_remember_terminated_batch(
+        ctx.is_subagent,
+        crate::decisions::message_protocol::TerminateReason::Refused,
+    )? {
+        remember_terminated(
+            ctx.registry,
+            ctx.context,
+            ctx.input,
+            ctx.is_subagent,
+            ctx.tokens,
+        );
+    }
+    reply_result
+}
+
+type TicketList = Vec<(Ticket, Pending)>;
+
+fn partition_tickets(
+    tickets: TicketList,
+    context: &feedback::Context,
+    input: &PreInvocation,
+) -> (TicketList, TicketList) {
+    tickets
+        .into_iter()
+        .partition(|(_, pending)| pending.matches(&context.instance, &input.conversation_id))
 }
 
 fn claim_and_inject(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
     tickets: Vec<(Ticket, Pending)>,
     output: &mut impl Write,
@@ -136,7 +244,7 @@ fn claim_and_inject(
         .filter(|(ticket, _)| ticket.finish(CLAIMED))
         .collect();
     if claimed.is_empty() {
-        remember_terminated(registry, context, input, tokens);
+        remember_unavailable_if_allowed(registry, context, input, is_subagent, tokens)?;
         return reject(
             output,
             "CrewMoor task unavailable. The delivery can no longer be claimed.",
@@ -149,30 +257,53 @@ fn handle_unavailable(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
     output: &mut impl Write,
     transport: &impl Transport,
 ) -> Result<()> {
-    if allow_stale_batch(registry, context, input, tokens) {
-        return pass_stale_batch(registry, context, input, output, transport);
+    if allow_stale_batch(registry, context, input, is_subagent, tokens)? {
+        return pass_stale_batch(registry, context, input, is_subagent, output, transport);
     }
-    observe_root_session(registry, context, input, transport);
-    remember_terminated(registry, context, input, tokens);
-    reject(
+    let reply_result = reject(
         output,
         "CrewMoor task unavailable. The delivery can no longer be claimed.",
-    )
+    );
+    observe_root_session(registry, context, input, is_subagent, transport);
+    remember_unavailable_if_allowed(registry, context, input, is_subagent, tokens)?;
+    reply_result
+}
+
+fn remember_unavailable_if_allowed(
+    registry: &Path,
+    context: &feedback::Context,
+    input: &PreInvocation,
+    is_subagent: bool,
+    tokens: &[String],
+) -> Result<()> {
+    let refused = any_token_refused(registry, tokens);
+    let session_changed = feedback::require_unchanged(registry, context).is_err();
+    let reason = if refused || session_changed {
+        crate::decisions::message_protocol::TerminateReason::Refused
+    } else {
+        crate::decisions::message_protocol::TerminateReason::Unavailable
+    };
+    if crate::authority::runtime::should_remember_terminated_batch(is_subagent, reason)? {
+        remember_terminated(registry, context, input, is_subagent, tokens);
+    }
+    Ok(())
 }
 
 fn pass_stale_batch(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     output: &mut impl Write,
     transport: &impl Transport,
 ) -> Result<()> {
     if feedback::require_unchanged(registry, context).is_ok() {
-        observe_root_session(registry, context, input, transport);
+        observe_root_session(registry, context, input, is_subagent, transport);
     }
     if feedback::require_unchanged(registry, context).is_ok() {
         turn_starts(registry, context, &input.conversation_id);
@@ -184,22 +315,37 @@ fn allow_stale_batch(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
-) -> bool {
-    if input.is_subagent() {
-        return false;
-    }
-    input.invocation_num.is_some_and(|n| n > 0)
-        || same_terminated_batch(registry, &context.instance, &input.conversation_id, tokens)
+) -> Result<bool> {
+    let same_term =
+        same_terminated_batch(registry, &context.instance, &input.conversation_id, tokens);
+    let any_refused = any_token_refused(registry, tokens);
+    let session_changed = feedback::require_unchanged(registry, context).is_err();
+    Ok(crate::authority::runtime::allow_stale_ticket_batch(
+        is_subagent,
+        input.invocation_num,
+        same_term,
+        any_refused,
+        session_changed,
+    )?)
+}
+
+fn any_token_refused(registry: &Path, tokens: &[String]) -> bool {
+    let directory = registry.join(TICKET_DIRECTORY);
+    tokens
+        .iter()
+        .any(|token| directory.join(format!("{token}.{REFUSED}")).exists())
 }
 
 fn remember_terminated(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     tokens: &[String],
 ) {
-    if !input.is_subagent() {
+    if !is_subagent {
         note_terminated_batch(registry, &context.instance, &input.conversation_id, tokens);
     }
 }
@@ -208,13 +354,14 @@ fn observe_ordinary(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     transport: &impl Transport,
 ) {
-    if input.is_subagent() {
+    if is_subagent {
         return;
     }
     clear_terminated_batch(registry, &context.instance);
-    observe_root_session(registry, context, input, transport);
+    observe_root_session(registry, context, input, is_subagent, transport);
     turn_starts(registry, context, &input.conversation_id);
 }
 
@@ -222,9 +369,10 @@ fn observe_root_session(
     registry: &Path,
     context: &feedback::Context,
     input: &PreInvocation,
+    is_subagent: bool,
     transport: &impl Transport,
 ) {
-    if input.is_subagent() {
+    if is_subagent {
         return;
     }
     if let Err(error) =

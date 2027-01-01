@@ -1,0 +1,1142 @@
+//! CrewMoor verified lifecycle, resource ownership, team stop planning,
+//! config/team cross-field validation, binding consistency, and compact
+//! admission/error-classification decision kernel (`//lifecycle`).
+//!
+//! All production functions are `#![total]` with machine-checked AnTT contracts.
+
+#![total]
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum Phase {
+    Prepared = 0,
+    ServerRequestIntent = 1,
+    HostConnectIntent = 2,
+    ServerStarted = 3,
+    HostConnected = 4,
+    WorkspaceCreated = 5,
+    TabCreated = 6,
+    AgentRequestIntent = 7,
+    Observed = 8,
+    StopIntent = 9,
+    TargetRemoved = 10,
+    TargetStoppedHostRetained = 11,
+    PartialStop = 12,
+    Stopped = 13,
+    UnknownOutcome = 14,
+}
+
+impl Model for Phase {
+    ghost Value = { specs.Phase };
+    ghost Prepared = { specs.Phase.Prepared };
+    ghost ServerRequestIntent = { specs.Phase.ServerRequestIntent };
+    ghost HostConnectIntent = { specs.Phase.HostConnectIntent };
+    ghost ServerStarted = { specs.Phase.ServerStarted };
+    ghost HostConnected = { specs.Phase.HostConnected };
+    ghost WorkspaceCreated = { specs.Phase.WorkspaceCreated };
+    ghost TabCreated = { specs.Phase.TabCreated };
+    ghost AgentRequestIntent = { specs.Phase.AgentRequestIntent };
+    ghost Observed = { specs.Phase.Observed };
+    ghost StopIntent = { specs.Phase.StopIntent };
+    ghost TargetRemoved = { specs.Phase.TargetRemoved };
+    ghost TargetStoppedHostRetained = { specs.Phase.TargetStoppedHostRetained };
+    ghost PartialStop = { specs.Phase.PartialStop };
+    ghost Stopped = { specs.Phase.Stopped };
+    ghost UnknownOutcome = { specs.Phase.UnknownOutcome };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum RuntimeKind {
+    Tui = 0,
+    Core = 1,
+}
+
+impl Model for RuntimeKind {
+    ghost Value = { specs.RuntimeKind };
+    ghost Tui = { specs.RuntimeKind.Tui };
+    ghost Core = { specs.RuntimeKind.Core };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum AgentKind {
+    Codex = 0,
+    Claude = 1,
+    OpenCode = 2,
+    Antigravity = 3,
+}
+
+impl Model for AgentKind {
+    ghost Value = { specs.AgentKind };
+    ghost Codex = { specs.AgentKind.Codex };
+    ghost Claude = { specs.AgentKind.Claude };
+    ghost OpenCode = { specs.AgentKind.OpenCode };
+    ghost Antigravity = { specs.AgentKind.Antigravity };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum StopPath {
+    AlreadyStopped = 0,
+    StopUnstarted = 1,
+    GuardAndStop = 2,
+}
+
+impl Model for StopPath {
+    ghost Value = { specs.StopPath };
+    ghost AlreadyStopped = { specs.StopPath.AlreadyStopped };
+    ghost StopUnstarted = { specs.StopPath.StopUnstarted };
+    ghost GuardAndStop = { specs.StopPath.GuardAndStop };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum OperateCommand {
+    Inspect = 0,
+    Stop = 1,
+    Invalid = 2,
+}
+
+impl Model for OperateCommand {
+    ghost Value = { specs.OperateCommand };
+    ghost Inspect = { specs.OperateCommand.Inspect };
+    ghost Stop = { specs.OperateCommand.Stop };
+    ghost Invalid = { specs.OperateCommand.Invalid };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum OperateAction {
+    RejectWithoutMutation = 0,
+    NoopAlreadyStopped = 1,
+    ExecuteInspect = 2,
+    ExecuteStop = 3,
+}
+
+impl Model for OperateAction {
+    ghost Value = { specs.OperateAction };
+    ghost RejectWithoutMutation = { specs.OperateAction.RejectWithoutMutation };
+    ghost NoopAlreadyStopped = { specs.OperateAction.NoopAlreadyStopped };
+    ghost ExecuteInspect = { specs.OperateAction.ExecuteInspect };
+    ghost ExecuteStop = { specs.OperateAction.ExecuteStop };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum StopFinishAction {
+    TargetStoppedAndRelease = 0,
+    PartialStopRetainBinding = 1,
+    ConfirmExitAndStop = 2,
+}
+
+impl Model for StopFinishAction {
+    ghost Value = { specs.StopFinishAction };
+    ghost TargetStoppedAndRelease = { specs.StopFinishAction.TargetStoppedAndRelease };
+    ghost PartialStopRetainBinding = { specs.StopFinishAction.PartialStopRetainBinding };
+    ghost ConfirmExitAndStop = { specs.StopFinishAction.ConfirmExitAndStop };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum TabRenameDecision {
+    NotAdopted = 0,
+    SharedTabSkipped = 1,
+    SharedRoleConflict = 2,
+    Unchanged = 3,
+    Rename = 4,
+}
+
+impl Model for TabRenameDecision {
+    ghost Value = { specs.TabRenameDecision };
+    ghost NotAdopted = { specs.TabRenameDecision.NotAdopted };
+    ghost SharedTabSkipped = { specs.TabRenameDecision.SharedTabSkipped };
+    ghost SharedRoleConflict = { specs.TabRenameDecision.SharedRoleConflict };
+    ghost Unchanged = { specs.TabRenameDecision.Unchanged };
+    ghost Rename = { specs.TabRenameDecision.Rename };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum PostStopCleanupAction {
+    NoCleanup = 0,
+    RevokeAntigravity = 1,
+    EndCodexStore = 2,
+    EndOpenCodeSession = 3,
+}
+
+impl Model for PostStopCleanupAction {
+    ghost Value = { specs.PostStopCleanupAction };
+    ghost NoCleanup = { specs.PostStopCleanupAction.NoCleanup };
+    ghost RevokeAntigravity = { specs.PostStopCleanupAction.RevokeAntigravity };
+    ghost EndCodexStore = { specs.PostStopCleanupAction.EndCodexStore };
+    ghost EndOpenCodeSession = { specs.PostStopCleanupAction.EndOpenCodeSession };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum ConfigCrossFieldError {
+    Ok = 0,
+    AppAndAppTargetConflict = 1,
+    HostRequiresTui = 2,
+    AppRequiresCore = 3,
+    HostAndAppConflict = 4,
+    TuiPlacementRequiresTui = 5,
+    TeamWorkspaceNeedsHostWithoutWorkspace = 6,
+    TeamProjectNeedsCoreProjectPlacement = 7,
+    OpenCodeOptionsRequireOpenCode = 8,
+    CoreFeedbackNeedsApp = 9,
+    TrustCwdUnsupportedAgent = 10,
+    TrustCwdConflictsWithSettings = 11,
+    AutoCompactRequiresAntigravity = 12,
+    ReservedCoreTeamName = 13,
+}
+
+impl Model for ConfigCrossFieldError {
+    ghost Value = { specs.ConfigCrossFieldError };
+    ghost Ok = { specs.ConfigCrossFieldError.Ok };
+    ghost AppAndAppTargetConflict = { specs.ConfigCrossFieldError.AppAndAppTargetConflict };
+    ghost HostRequiresTui = { specs.ConfigCrossFieldError.HostRequiresTui };
+    ghost AppRequiresCore = { specs.ConfigCrossFieldError.AppRequiresCore };
+    ghost HostAndAppConflict = { specs.ConfigCrossFieldError.HostAndAppConflict };
+    ghost TuiPlacementRequiresTui = { specs.ConfigCrossFieldError.TuiPlacementRequiresTui };
+    ghost TeamWorkspaceNeedsHostWithoutWorkspace = { specs.ConfigCrossFieldError.TeamWorkspaceNeedsHostWithoutWorkspace };
+    ghost TeamProjectNeedsCoreProjectPlacement = { specs.ConfigCrossFieldError.TeamProjectNeedsCoreProjectPlacement };
+    ghost OpenCodeOptionsRequireOpenCode = { specs.ConfigCrossFieldError.OpenCodeOptionsRequireOpenCode };
+    ghost CoreFeedbackNeedsApp = { specs.ConfigCrossFieldError.CoreFeedbackNeedsApp };
+    ghost TrustCwdUnsupportedAgent = { specs.ConfigCrossFieldError.TrustCwdUnsupportedAgent };
+    ghost TrustCwdConflictsWithSettings = { specs.ConfigCrossFieldError.TrustCwdConflictsWithSettings };
+    ghost AutoCompactRequiresAntigravity = { specs.ConfigCrossFieldError.AutoCompactRequiresAntigravity };
+    ghost ReservedCoreTeamName = { specs.ConfigCrossFieldError.ReservedCoreTeamName };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct ConfigFacts {
+    pub runtime: RuntimeKind,
+    pub agent: AgentKind,
+    pub has_app: bool,
+    pub has_app_target: bool,
+    pub has_host: bool,
+    pub host_has_workspace_id: bool,
+    pub has_workspace_label: bool,
+    pub has_team_workspace: bool,
+    pub has_team_project: bool,
+    pub app_has_space_id: bool,
+    pub has_opencode_options: bool,
+    pub has_feedback_instance: bool,
+    pub trust_cwd: bool,
+    pub has_explicit_settings_arg: bool,
+    pub has_auto_compact_override: bool,
+    pub team_name_reserved_for_core: bool,
+}
+
+impl Model for ConfigFacts {
+    ghost Value = { specs.ConfigFacts };
+    ghost ConfigFacts = {
+        λ runtime agent has_app has_app_target has_host host_has_workspace_id has_workspace_label has_team_workspace has_team_project app_has_space_id has_opencode_options has_feedback_instance trust_cwd has_explicit_settings_arg has_auto_compact_override team_name_reserved_for_core.
+        record {
+            runtime = runtime;
+            agent = agent;
+            has_app = has_app;
+            has_app_target = has_app_target;
+            has_host = has_host;
+            host_has_workspace_id = host_has_workspace_id;
+            has_workspace_label = has_workspace_label;
+            has_team_workspace = has_team_workspace;
+            has_team_project = has_team_project;
+            app_has_space_id = app_has_space_id;
+            has_opencode_options = has_opencode_options;
+            has_feedback_instance = has_feedback_instance;
+            trust_cwd = trust_cwd;
+            has_explicit_settings_arg = has_explicit_settings_arg;
+            has_auto_compact_override = has_auto_compact_override;
+            team_name_reserved_for_core = team_name_reserved_for_core;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum TeamCrossFieldError {
+    Ok = 0,
+    TuiNeedsHostOnly = 1,
+    CoreNeedsAppTargetOnly = 2,
+    NeedTwoDistinctRoles = 3,
+    DispatcherNotInRoles = 4,
+    RoleTabIdRequiresCore = 5,
+    WorkspaceLabelRequiresTui = 6,
+    ReservedCoreTeamName = 7,
+}
+
+impl Model for TeamCrossFieldError {
+    ghost Value = { specs.TeamCrossFieldError };
+    ghost Ok = { specs.TeamCrossFieldError.Ok };
+    ghost TuiNeedsHostOnly = { specs.TeamCrossFieldError.TuiNeedsHostOnly };
+    ghost CoreNeedsAppTargetOnly = { specs.TeamCrossFieldError.CoreNeedsAppTargetOnly };
+    ghost NeedTwoDistinctRoles = { specs.TeamCrossFieldError.NeedTwoDistinctRoles };
+    ghost DispatcherNotInRoles = { specs.TeamCrossFieldError.DispatcherNotInRoles };
+    ghost RoleTabIdRequiresCore = { specs.TeamCrossFieldError.RoleTabIdRequiresCore };
+    ghost WorkspaceLabelRequiresTui = { specs.TeamCrossFieldError.WorkspaceLabelRequiresTui };
+    ghost ReservedCoreTeamName = { specs.TeamCrossFieldError.ReservedCoreTeamName };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct TeamFacts {
+    pub runtime: RuntimeKind,
+    pub has_host: bool,
+    pub has_app_target: bool,
+    pub total_role_count: u64,
+    pub distinct_role_count: u64,
+    pub dispatcher_in_roles: bool,
+    pub any_role_has_tab_id: bool,
+    pub has_workspace_label: bool,
+    pub team_name_reserved_for_core: bool,
+}
+
+impl Model for TeamFacts {
+    ghost Value = { specs.TeamFacts };
+    ghost TeamFacts = {
+        λ runtime has_host has_app_target total_role_count distinct_role_count dispatcher_in_roles any_role_has_tab_id has_workspace_label team_name_reserved_for_core.
+        record {
+            runtime = runtime;
+            has_host = has_host;
+            has_app_target = has_app_target;
+            total_role_count = total_role_count;
+            distinct_role_count = distinct_role_count;
+            dispatcher_in_roles = dispatcher_in_roles;
+            any_role_has_tab_id = any_role_has_tab_id;
+            has_workspace_label = has_workspace_label;
+            team_name_reserved_for_core = team_name_reserved_for_core;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum FilePresence {
+    Missing = 0,
+    Present = 1,
+    Unreadable = 2,
+}
+
+impl Model for FilePresence {
+    ghost Value = { specs.FilePresence };
+    ghost Missing = { specs.FilePresence.Missing };
+    ghost Present = { specs.FilePresence.Present };
+    ghost Unreadable = { specs.FilePresence.Unreadable };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum BindingVerdict {
+    NotApplicable = 0,
+    Unreadable = 1,
+    Unbound = 2,
+    Partial = 3,
+    Conflict = 4,
+    Consistent = 5,
+}
+
+impl Model for BindingVerdict {
+    ghost Value = { specs.BindingVerdict };
+    ghost NotApplicable = { specs.BindingVerdict.NotApplicable };
+    ghost Unreadable = { specs.BindingVerdict.Unreadable };
+    ghost Unbound = { specs.BindingVerdict.Unbound };
+    ghost Partial = { specs.BindingVerdict.Partial };
+    ghost Conflict = { specs.BindingVerdict.Conflict };
+    ghost Consistent = { specs.BindingVerdict.Consistent };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct BindingFacts {
+    pub is_dispatcher: bool,
+    pub binding_file: FilePresence,
+    pub binding_ref: FilePresence,
+    pub ref_target_matches: bool,
+    pub team_matches: bool,
+    pub config_peers_match: bool,
+    pub dispatcher_context_ok: bool,
+    pub dispatcher_has_handle: bool,
+    pub dispatcher_handle_matches: bool,
+    pub dispatcher_session_ok: bool,
+    pub dispatcher_opencode_ok: bool,
+    pub worker_context_ok: bool,
+    pub worker_has_handle: bool,
+    pub worker_handle_matches: bool,
+    pub worker_session_ok: bool,
+    pub worker_opencode_ok: bool,
+}
+
+impl Model for BindingFacts {
+    ghost Value = { specs.BindingFacts };
+    ghost BindingFacts = {
+        λ is_dispatcher binding_file binding_ref ref_target_matches team_matches config_peers_match dispatcher_context_ok dispatcher_has_handle dispatcher_handle_matches dispatcher_session_ok dispatcher_opencode_ok worker_context_ok worker_has_handle worker_handle_matches worker_session_ok worker_opencode_ok.
+        record {
+            is_dispatcher = is_dispatcher;
+            binding_file = binding_file;
+            binding_ref = binding_ref;
+            ref_target_matches = ref_target_matches;
+            team_matches = team_matches;
+            config_peers_match = config_peers_match;
+            dispatcher_context_ok = dispatcher_context_ok;
+            dispatcher_has_handle = dispatcher_has_handle;
+            dispatcher_handle_matches = dispatcher_handle_matches;
+            dispatcher_session_ok = dispatcher_session_ok;
+            dispatcher_opencode_ok = dispatcher_opencode_ok;
+            worker_context_ok = worker_context_ok;
+            worker_has_handle = worker_has_handle;
+            worker_handle_matches = worker_handle_matches;
+            worker_session_ok = worker_session_ok;
+            worker_opencode_ok = worker_opencode_ok;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum CompactAdmission {
+    DenyUnsupportedAgent = 0,
+    DenyContainerBusy = 1,
+    DenyHookNotIdle = 2,
+    DenyCoreNotIdle = 3,
+    AllowTuiPrompt = 4,
+    AllowCoreSendIfIdle = 5,
+    AllowCoreSendHookVerified = 6,
+}
+
+impl Model for CompactAdmission {
+    ghost Value = { specs.CompactAdmission };
+    ghost DenyUnsupportedAgent = { specs.CompactAdmission.DenyUnsupportedAgent };
+    ghost DenyContainerBusy = { specs.CompactAdmission.DenyContainerBusy };
+    ghost DenyHookNotIdle = { specs.CompactAdmission.DenyHookNotIdle };
+    ghost DenyCoreNotIdle = { specs.CompactAdmission.DenyCoreNotIdle };
+    ghost AllowTuiPrompt = { specs.CompactAdmission.AllowTuiPrompt };
+    ghost AllowCoreSendIfIdle = { specs.CompactAdmission.AllowCoreSendIfIdle };
+    ghost AllowCoreSendHookVerified = { specs.CompactAdmission.AllowCoreSendHookVerified };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct CompactAdmissionFacts {
+    pub runtime: RuntimeKind,
+    pub agent: AgentKind,
+    pub container_busy: bool,
+    pub hook_reports_idle: bool,
+    pub core_reported: bool,
+    pub core_reports_idle: bool,
+    pub core_reports_done: bool,
+}
+
+impl Model for CompactAdmissionFacts {
+    ghost Value = { specs.CompactAdmissionFacts };
+    ghost CompactAdmissionFacts = {
+        λ runtime agent container_busy hook_reports_idle core_reported core_reports_idle core_reports_done.
+        record {
+            runtime = runtime;
+            agent = agent;
+            container_busy = container_busy;
+            hook_reports_idle = hook_reports_idle;
+            core_reported = core_reported;
+            core_reports_idle = core_reports_idle;
+            core_reports_done = core_reports_done;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum CompactErrorKind {
+    NotStarted = 0,
+    StateMismatch = 1,
+    Blocked = 2,
+    TerminalNotFound = 3,
+    SpawnError = 4,
+    CoreTimeoutConfigError = 5,
+    PostWriteError = 6,
+    OtherTransportError = 7,
+}
+
+impl Model for CompactErrorKind {
+    ghost Value = { specs.CompactErrorKind };
+    ghost NotStarted = { specs.CompactErrorKind.NotStarted };
+    ghost StateMismatch = { specs.CompactErrorKind.StateMismatch };
+    ghost Blocked = { specs.CompactErrorKind.Blocked };
+    ghost TerminalNotFound = { specs.CompactErrorKind.TerminalNotFound };
+    ghost SpawnError = { specs.CompactErrorKind.SpawnError };
+    ghost CoreTimeoutConfigError = { specs.CompactErrorKind.CoreTimeoutConfigError };
+    ghost PostWriteError = { specs.CompactErrorKind.PostWriteError };
+    ghost OtherTransportError = { specs.CompactErrorKind.OtherTransportError };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum CompactFailureClass {
+    PreWriteRefused = 0,
+    Unconfirmed = 1,
+}
+
+impl Model for CompactFailureClass {
+    ghost Value = { specs.CompactFailureClass };
+    ghost PreWriteRefused = { specs.CompactFailureClass.PreWriteRefused };
+    ghost Unconfirmed = { specs.CompactFailureClass.Unconfirmed };
+}
+
+pub fn decode_phase(tag: u8) -> Option<Phase> {
+    match tag {
+        0 => Some(Phase::Prepared),
+        1 => Some(Phase::ServerRequestIntent),
+        2 => Some(Phase::HostConnectIntent),
+        3 => Some(Phase::ServerStarted),
+        4 => Some(Phase::HostConnected),
+        5 => Some(Phase::WorkspaceCreated),
+        6 => Some(Phase::TabCreated),
+        7 => Some(Phase::AgentRequestIntent),
+        8 => Some(Phase::Observed),
+        9 => Some(Phase::StopIntent),
+        10 => Some(Phase::TargetRemoved),
+        11 => Some(Phase::TargetStoppedHostRetained),
+        12 => Some(Phase::PartialStop),
+        13 => Some(Phase::Stopped),
+        14 => Some(Phase::UnknownOutcome),
+        _ => None,
+    }
+}
+
+pub fn decode_runtime_kind(tag: u8) -> Option<RuntimeKind> {
+    match tag {
+        0 => Some(RuntimeKind::Tui),
+        1 => Some(RuntimeKind::Core),
+        _ => None,
+    }
+}
+
+pub fn decode_agent_kind(tag: u8) -> Option<AgentKind> {
+    match tag {
+        0 => Some(AgentKind::Codex),
+        1 => Some(AgentKind::Claude),
+        2 => Some(AgentKind::OpenCode),
+        3 => Some(AgentKind::Antigravity),
+        _ => None,
+    }
+}
+
+pub fn decode_operate_command(tag: u8) -> Option<OperateCommand> {
+    match tag {
+        0 => Some(OperateCommand::Inspect),
+        1 => Some(OperateCommand::Stop),
+        2 => Some(OperateCommand::Invalid),
+        _ => None,
+    }
+}
+
+pub fn decode_file_presence(tag: u8) -> Option<FilePresence> {
+    match tag {
+        0 => Some(FilePresence::Missing),
+        1 => Some(FilePresence::Present),
+        2 => Some(FilePresence::Unreadable),
+        _ => None,
+    }
+}
+
+pub fn decode_compact_error_kind(tag: u8) -> Option<CompactErrorKind> {
+    match tag {
+        0 => Some(CompactErrorKind::NotStarted),
+        1 => Some(CompactErrorKind::StateMismatch),
+        2 => Some(CompactErrorKind::Blocked),
+        3 => Some(CompactErrorKind::TerminalNotFound),
+        4 => Some(CompactErrorKind::SpawnError),
+        5 => Some(CompactErrorKind::CoreTimeoutConfigError),
+        6 => Some(CompactErrorKind::PostWriteError),
+        7 => Some(CompactErrorKind::OtherTransportError),
+        _ => None,
+    }
+}
+
+pub fn phase_is_stopped(phase: Phase) -> bool
+    ensures { result ≡ specs.phase-is-stopped phase }
+{
+    match phase {
+        Phase::Stopped | Phase::TargetStoppedHostRetained => true,
+        _ => false,
+    }
+}
+
+pub fn phase_is_uncertain(phase: Phase) -> bool
+    ensures { result ≡ specs.phase-is-uncertain phase }
+{
+    match phase {
+        Phase::UnknownOutcome | Phase::PartialStop | Phase::StopIntent | Phase::TargetRemoved => true,
+        _ => false,
+    }
+}
+
+pub fn can_stop_unstarted(
+    phase: Phase,
+    request_issued: bool,
+    has_server: bool,
+    has_handle: bool,
+) -> bool
+    ensures { result ≡ specs.can-stop-unstarted phase request_issued has_server has_handle }
+{
+    let is_prepared = match phase {
+        Phase::Prepared => true,
+        _ => false,
+    };
+    is_prepared && !request_issued && !has_server && !has_handle
+}
+
+pub fn decide_stop_path(
+    phase: Phase,
+    request_issued: bool,
+    has_server: bool,
+    has_handle: bool,
+) -> StopPath
+    ensures { result ≡ specs.decide-stop-path phase request_issued has_server has_handle }
+{
+    if phase_is_stopped(phase) {
+        StopPath::AlreadyStopped
+    } else if can_stop_unstarted(phase, request_issued, has_server, has_handle) {
+        StopPath::StopUnstarted
+    } else {
+        StopPath::GuardAndStop
+    }
+}
+
+pub fn decide_operate_action(cmd: OperateCommand, phase: Phase) -> OperateAction
+    ensures { result ≡ specs.decide-operate-action cmd phase }
+{
+    match cmd {
+        OperateCommand::Invalid => OperateAction::RejectWithoutMutation,
+        OperateCommand::Inspect => {
+            if phase_is_stopped(phase) {
+                OperateAction::RejectWithoutMutation
+            } else {
+                OperateAction::ExecuteInspect
+            }
+        }
+        OperateCommand::Stop => {
+            if phase_is_stopped(phase) {
+                OperateAction::NoopAlreadyStopped
+            } else {
+                OperateAction::ExecuteStop
+            }
+        }
+    }
+}
+
+pub fn should_preserve_unknown_outcome(
+    cmd: OperateCommand,
+    phase_before: Phase,
+    mutated: bool,
+) -> bool
+    ensures { result ≡ specs.should-preserve-unknown-outcome cmd phase_before mutated }
+{
+    match cmd {
+        OperateCommand::Invalid => false,
+        OperateCommand::Inspect | OperateCommand::Stop => !phase_is_stopped(phase_before) && mutated,
+    }
+}
+
+pub fn finish_stop_action(server_owned: bool, empty: bool) -> StopFinishAction
+    ensures { result ≡ specs.finish-stop-action server_owned empty }
+{
+    if !server_owned {
+        StopFinishAction::TargetStoppedAndRelease
+    } else if empty {
+        StopFinishAction::ConfirmExitAndStop
+    } else {
+        StopFinishAction::PartialStopRetainBinding
+    }
+}
+
+pub fn decide_tui_workspace_owned(
+    has_external_host_workspace: bool,
+    has_team_workspace: bool,
+    actual_matches_team_workspace: bool,
+) -> bool
+    ensures {
+        result ≡ specs.decide-tui-workspace-owned has_external_host_workspace has_team_workspace actual_matches_team_workspace
+    }
+{
+    if has_external_host_workspace {
+        false
+    } else if has_team_workspace {
+        actual_matches_team_workspace
+    } else {
+        true
+    }
+}
+
+pub fn tab_owned_by_team(
+    has_root: bool,
+    has_target_terminal: bool,
+    total_terminals: u64,
+    owned_terminals: u64,
+    non_terminal_or_unknown_nodes: u64,
+) -> bool
+    ensures {
+        result ≡ specs.tab-owned-by-team has_root has_target_terminal total_terminals owned_terminals non_terminal_or_unknown_nodes
+    }
+{
+    has_root
+        && has_target_terminal
+        && total_terminals > 0
+        && owned_terminals == total_terminals
+        && non_terminal_or_unknown_nodes == 0
+}
+
+pub fn decide_tab_rename(
+    tab_found: bool,
+    tab_owned: bool,
+    shared_by_multiple_roles: bool,
+    name_matches_target: bool,
+) -> TabRenameDecision
+    ensures {
+        result ≡ specs.decide-tab-rename tab_found tab_owned shared_by_multiple_roles name_matches_target
+    }
+{
+    if !tab_found {
+        TabRenameDecision::NotAdopted
+    } else if !tab_owned {
+        TabRenameDecision::SharedTabSkipped
+    } else if shared_by_multiple_roles {
+        TabRenameDecision::SharedRoleConflict
+    } else if name_matches_target {
+        TabRenameDecision::Unchanged
+    } else {
+        TabRenameDecision::Rename
+    }
+}
+
+pub fn stop_order_priority(is_dispatcher: bool) -> u8
+    ensures { result ≡ specs.stop-order-priority is_dispatcher }
+{
+    if is_dispatcher { 1 } else { 0 }
+}
+
+pub fn plan_role_stop_cleanup(
+    stop_succeeded: bool,
+    has_record: bool,
+    phase_after_stop: Phase,
+    has_context: bool,
+    agent: AgentKind,
+) -> PostStopCleanupAction
+    ensures {
+        result ≡ specs.plan-role-stop-cleanup stop_succeeded has_record phase_after_stop has_context agent
+    }
+{
+    if !stop_succeeded || !has_context || (has_record && !phase_is_stopped(phase_after_stop)) {
+        return PostStopCleanupAction::NoCleanup;
+    }
+    match agent {
+        AgentKind::Codex => PostStopCleanupAction::EndCodexStore,
+        AgentKind::Claude => PostStopCleanupAction::NoCleanup,
+        AgentKind::OpenCode => PostStopCleanupAction::EndOpenCodeSession,
+        AgentKind::Antigravity => PostStopCleanupAction::RevokeAntigravity,
+    }
+}
+
+fn is_word_context(xs: &[u8]) -> bool
+    ensures { result ≡ specs.is-word-context xs.now }
+{
+    xs.len() == 7
+        && xs[0] == 99
+        && xs[1] == 111
+        && xs[2] == 110
+        && xs[3] == 116
+        && xs[4] == 101
+        && xs[5] == 120
+        && xs[6] == 116
+}
+
+fn is_word_binding(xs: &[u8]) -> bool
+    ensures { result ≡ specs.is-word-binding xs.now }
+{
+    xs.len() == 7
+        && xs[0] == 98
+        && xs[1] == 105
+        && xs[2] == 110
+        && xs[3] == 100
+        && xs[4] == 105
+        && xs[5] == 110
+        && xs[6] == 103
+}
+
+fn is_word_tool_policy(xs: &[u8]) -> bool
+    ensures { result ≡ specs.is-word-tool-policy xs.now }
+{
+    xs.len() == 11
+        && xs[0] == 116
+        && xs[1] == 111
+        && xs[2] == 111
+        && xs[3] == 108
+        && xs[4] == 45
+        && xs[5] == 112
+        && xs[6] == 111
+        && xs[7] == 108
+        && xs[8] == 105
+        && xs[9] == 99
+        && xs[10] == 121
+}
+
+fn is_word_launch(xs: &[u8]) -> bool
+    ensures { result ≡ specs.is-word-launch xs.now }
+{
+    xs.len() == 6
+        && xs[0] == 108
+        && xs[1] == 97
+        && xs[2] == 117
+        && xs[3] == 110
+        && xs[4] == 99
+        && xs[5] == 104
+}
+
+fn is_word_rotations(xs: &[u8]) -> bool
+    ensures { result ≡ specs.is-word-rotations xs.now }
+{
+    xs.len() == 9
+        && xs[0] == 114
+        && xs[1] == 111
+        && xs[2] == 116
+        && xs[3] == 97
+        && xs[4] == 116
+        && xs[5] == 105
+        && xs[6] == 111
+        && xs[7] == 110
+        && xs[8] == 115
+}
+
+fn is_word_record(xs: &[u8]) -> bool
+    ensures { result ≡ specs.is-word-record xs.now }
+{
+    xs.len() == 6
+        && xs[0] == 114
+        && xs[1] == 101
+        && xs[2] == 99
+        && xs[3] == 111
+        && xs[4] == 114
+        && xs[5] == 100
+}
+
+fn is_word_team(xs: &[u8]) -> bool
+    ensures { result ≡ specs.is-word-team xs.now }
+{
+    xs.len() == 4
+        && xs[0] == 116
+        && xs[1] == 101
+        && xs[2] == 97
+        && xs[3] == 109
+}
+
+pub fn is_reserved_core_team_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.is-reserved-core-team-name name.now }
+{
+    is_word_context(name)
+        || is_word_binding(name)
+        || is_word_tool_policy(name)
+        || is_word_launch(name)
+        || is_word_rotations(name)
+        || is_word_record(name)
+        || is_word_team(name)
+}
+
+fn is_runtime_tui(r: RuntimeKind) -> bool
+    ensures { result ≡ specs.is-runtime-tui r }
+{
+    match r {
+        RuntimeKind::Tui => true,
+        RuntimeKind::Core => false,
+    }
+}
+
+fn is_runtime_core(r: RuntimeKind) -> bool
+    ensures { result ≡ specs.is-runtime-core r }
+{
+    match r {
+        RuntimeKind::Tui => false,
+        RuntimeKind::Core => true,
+    }
+}
+
+fn is_agent_opencode(a: AgentKind) -> bool
+    ensures { result ≡ specs.is-agent-opencode a }
+{
+    match a {
+        AgentKind::OpenCode => true,
+        _ => false,
+    }
+}
+
+fn is_agent_antigravity(a: AgentKind) -> bool
+    ensures { result ≡ specs.is-agent-antigravity a }
+{
+    match a {
+        AgentKind::Antigravity => true,
+        _ => false,
+    }
+}
+
+fn is_agent_trust_supported(a: AgentKind) -> bool
+    ensures { result ≡ specs.is-agent-trust-supported a }
+{
+    match a {
+        AgentKind::Codex | AgentKind::Antigravity => true,
+        AgentKind::Claude | AgentKind::OpenCode => false,
+    }
+}
+
+pub fn validate_config_cross_fields(f: ConfigFacts) -> ConfigCrossFieldError
+    ensures { result ≡ specs.validate-config-cross-fields f }
+{
+    if is_runtime_core(f.runtime) && f.team_name_reserved_for_core {
+        return ConfigCrossFieldError::ReservedCoreTeamName;
+    }
+    if f.has_app && f.has_app_target {
+        return ConfigCrossFieldError::AppAndAppTargetConflict;
+    }
+    if f.has_host && f.has_app {
+        return ConfigCrossFieldError::HostAndAppConflict;
+    }
+    if f.has_host && !is_runtime_tui(f.runtime) {
+        return ConfigCrossFieldError::HostRequiresTui;
+    }
+    if f.has_app && !is_runtime_core(f.runtime) {
+        return ConfigCrossFieldError::AppRequiresCore;
+    }
+    if (f.has_workspace_label || f.has_team_workspace) && !is_runtime_tui(f.runtime) {
+        return ConfigCrossFieldError::TuiPlacementRequiresTui;
+    }
+    if f.has_team_workspace && (!f.has_host || f.host_has_workspace_id) {
+        return ConfigCrossFieldError::TeamWorkspaceNeedsHostWithoutWorkspace;
+    }
+    if f.has_team_project
+        && (!is_runtime_core(f.runtime) || (!f.has_app && !f.has_app_target) || f.app_has_space_id)
+    {
+        return ConfigCrossFieldError::TeamProjectNeedsCoreProjectPlacement;
+    }
+    if f.has_opencode_options && !is_agent_opencode(f.agent) {
+        return ConfigCrossFieldError::OpenCodeOptionsRequireOpenCode;
+    }
+    if f.has_feedback_instance && is_runtime_core(f.runtime) && !f.has_app && !is_agent_opencode(f.agent) {
+        return ConfigCrossFieldError::CoreFeedbackNeedsApp;
+    }
+    if f.trust_cwd && !is_agent_trust_supported(f.agent) {
+        return ConfigCrossFieldError::TrustCwdUnsupportedAgent;
+    }
+    if f.trust_cwd && is_agent_antigravity(f.agent) && f.has_explicit_settings_arg {
+        return ConfigCrossFieldError::TrustCwdConflictsWithSettings;
+    }
+    if f.has_auto_compact_override && !is_agent_antigravity(f.agent) {
+        return ConfigCrossFieldError::AutoCompactRequiresAntigravity;
+    }
+    ConfigCrossFieldError::Ok
+}
+
+pub fn validate_team_cross_fields(f: TeamFacts) -> TeamCrossFieldError
+    ensures { result ≡ specs.validate-team-cross-fields f }
+{
+    if is_runtime_core(f.runtime) && f.team_name_reserved_for_core {
+        return TeamCrossFieldError::ReservedCoreTeamName;
+    }
+    if is_runtime_tui(f.runtime) && (!f.has_host || f.has_app_target) {
+        return TeamCrossFieldError::TuiNeedsHostOnly;
+    }
+    if is_runtime_core(f.runtime) && (f.has_host || !f.has_app_target) {
+        return TeamCrossFieldError::CoreNeedsAppTargetOnly;
+    }
+    if f.distinct_role_count != f.total_role_count || f.distinct_role_count < 2 {
+        return TeamCrossFieldError::NeedTwoDistinctRoles;
+    }
+    if !f.dispatcher_in_roles {
+        return TeamCrossFieldError::DispatcherNotInRoles;
+    }
+    if !is_runtime_core(f.runtime) && f.any_role_has_tab_id {
+        return TeamCrossFieldError::RoleTabIdRequiresCore;
+    }
+    if !is_runtime_tui(f.runtime) && f.has_workspace_label {
+        return TeamCrossFieldError::WorkspaceLabelRequiresTui;
+    }
+    TeamCrossFieldError::Ok
+}
+
+fn is_file_unreadable(p: FilePresence) -> bool
+    ensures { result ≡ specs.is-file-unreadable p }
+{
+    match p {
+        FilePresence::Unreadable => true,
+        FilePresence::Missing | FilePresence::Present => false,
+    }
+}
+
+fn is_file_present(p: FilePresence) -> bool
+    ensures { result ≡ specs.is-file-present p }
+{
+    match p {
+        FilePresence::Present => true,
+        FilePresence::Missing | FilePresence::Unreadable => false,
+    }
+}
+
+pub fn decide_binding_status(f: BindingFacts) -> BindingVerdict
+    ensures { result ≡ specs.decide-binding-status f }
+{
+    if f.is_dispatcher {
+        return BindingVerdict::NotApplicable;
+    }
+    if is_file_unreadable(f.binding_file) || is_file_unreadable(f.binding_ref) {
+        return BindingVerdict::Unreadable;
+    }
+    let has_file = is_file_present(f.binding_file);
+    let has_ref = is_file_present(f.binding_ref);
+    if !has_file && !has_ref {
+        return BindingVerdict::Unbound;
+    }
+    if !has_file || !has_ref {
+        return BindingVerdict::Partial;
+    }
+    let ok = f.ref_target_matches
+        && f.team_matches
+        && f.config_peers_match
+        && f.dispatcher_context_ok
+        && f.dispatcher_has_handle
+        && f.dispatcher_handle_matches
+        && f.dispatcher_session_ok
+        && f.dispatcher_opencode_ok
+        && f.worker_context_ok
+        && f.worker_has_handle
+        && f.worker_handle_matches
+        && f.worker_session_ok
+        && f.worker_opencode_ok;
+    if ok {
+        BindingVerdict::Consistent
+    } else {
+        BindingVerdict::Conflict
+    }
+}
+
+pub fn decide_compact_admission(f: CompactAdmissionFacts) -> CompactAdmission
+    ensures { result ≡ specs.decide-compact-admission f }
+{
+    if is_agent_opencode(f.agent) {
+        return CompactAdmission::DenyUnsupportedAgent;
+    }
+    if f.container_busy {
+        return CompactAdmission::DenyContainerBusy;
+    }
+    if !f.hook_reports_idle {
+        return CompactAdmission::DenyHookNotIdle;
+    }
+    match f.runtime {
+        RuntimeKind::Tui => CompactAdmission::AllowTuiPrompt,
+        RuntimeKind::Core => {
+            if f.core_reports_idle {
+                CompactAdmission::AllowCoreSendIfIdle
+            } else if f.core_reported && !f.core_reports_done {
+                CompactAdmission::DenyCoreNotIdle
+            } else {
+                CompactAdmission::AllowCoreSendHookVerified
+            }
+        }
+    }
+}
+
+pub fn classify_compact_failure(kind: CompactErrorKind) -> CompactFailureClass
+    ensures { result ≡ specs.classify-compact-failure kind }
+{
+    match kind {
+        CompactErrorKind::NotStarted
+        | CompactErrorKind::StateMismatch
+        | CompactErrorKind::Blocked
+        | CompactErrorKind::TerminalNotFound
+        | CompactErrorKind::SpawnError
+        | CompactErrorKind::CoreTimeoutConfigError => CompactFailureClass::PreWriteRefused,
+        CompactErrorKind::PostWriteError | CompactErrorKind::OtherTransportError => {
+            CompactFailureClass::Unconfirmed
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[partial]
+    fn lifecycle_kernel_decisions() {
+        assert!(can_stop_unstarted(Phase::Prepared, false, false, false));
+        assert!(!can_stop_unstarted(Phase::UnknownOutcome, false, false, false));
+        assert!(!can_stop_unstarted(Phase::ServerRequestIntent, false, false, false));
+        assert!(match decide_stop_path(Phase::UnknownOutcome, false, false, false) {
+            StopPath::GuardAndStop => true,
+            _ => false,
+        });
+        assert!(!should_preserve_unknown_outcome(OperateCommand::Invalid, Phase::Observed, true));
+        assert!(!should_preserve_unknown_outcome(OperateCommand::Inspect, Phase::Stopped, true));
+        assert!(!should_preserve_unknown_outcome(OperateCommand::Stop, Phase::Observed, false));
+        assert!(should_preserve_unknown_outcome(OperateCommand::Stop, Phase::Observed, true));
+
+        assert!(!decide_tui_workspace_owned(false, true, false));
+        assert!(decide_tui_workspace_owned(false, true, true));
+        assert!(!decide_tui_workspace_owned(true, false, true));
+
+        assert!(tab_owned_by_team(true, true, 1, 1, 0));
+        assert!(!tab_owned_by_team(true, true, 1, 1, 1));
+        assert!(match decide_tab_rename(true, true, true, false) {
+            TabRenameDecision::SharedRoleConflict => true,
+            _ => false,
+        });
+
+        assert!(stop_order_priority(false) < stop_order_priority(true));
+        assert!(match plan_role_stop_cleanup(false, true, Phase::Stopped, true, AgentKind::Codex) {
+            PostStopCleanupAction::NoCleanup => true,
+            _ => false,
+        });
+        assert!(match plan_role_stop_cleanup(true, true, Phase::Observed, true, AgentKind::Antigravity) {
+            PostStopCleanupAction::NoCleanup => true,
+            _ => false,
+        });
+        assert!(match plan_role_stop_cleanup(true, true, Phase::Stopped, true, AgentKind::Codex) {
+            PostStopCleanupAction::EndCodexStore => true,
+            _ => false,
+        });
+
+        assert!(is_reserved_core_team_name(b"context"));
+        assert!(is_reserved_core_team_name(b"binding"));
+        assert!(is_reserved_core_team_name(b"tool-policy"));
+        assert!(!is_reserved_core_team_name(b"alpha-team"));
+
+        let missing_handle = BindingFacts {
+            is_dispatcher: false,
+            binding_file: FilePresence::Present,
+            binding_ref: FilePresence::Present,
+            ref_target_matches: true,
+            team_matches: true,
+            config_peers_match: true,
+            dispatcher_context_ok: true,
+            dispatcher_has_handle: true,
+            dispatcher_handle_matches: true,
+            dispatcher_session_ok: true,
+            dispatcher_opencode_ok: true,
+            worker_context_ok: true,
+            worker_has_handle: false,
+            worker_handle_matches: true,
+            worker_session_ok: true,
+            worker_opencode_ok: true,
+        };
+        assert!(match decide_binding_status(missing_handle) {
+            BindingVerdict::Conflict => true,
+            _ => false,
+        });
+
+        assert!(match classify_compact_failure(CompactErrorKind::StateMismatch) {
+            CompactFailureClass::PreWriteRefused => true,
+            _ => false,
+        });
+        assert!(match classify_compact_failure(CompactErrorKind::PostWriteError) {
+            CompactFailureClass::Unconfirmed => true,
+            _ => false,
+        });
+    }
+}

@@ -1,0 +1,203 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.lifecycle.specs use
+    AgentKind, BindingFacts, BindingVerdict, CompactAdmission, CompactAdmissionFacts,
+    CompactErrorKind, CompactFailureClass, ConfigCrossFieldError, ConfigFacts, FilePresence,
+    OperateCommand, Phase, PostStopCleanupAction, RuntimeKind, TabRenameDecision,
+    TeamCrossFieldError, TeamFacts, can-stop-unstarted, classify-compact-failure,
+    decide-binding-status, decide-compact-admission, decide-tab-rename,
+    decide-tui-workspace-owned, is-reserved-core-team-name, phase-is-stopped,
+    plan-role-stop-cleanup, should-preserve-unknown-outcome, stop-order-priority,
+    tab-owned-by-team, validate-config-cross-fields, validate-team-cross-fields
+from RattleGenerated.Prelude use Bool, List, [], false, refl, true, ℕ, ◌<◌, ◌>◌, ◌∷◌, ◌≡◌, ◌≢◌
+
+pub ruleset default_tactic = (auto, with_elements)
+
+-- Theorem 1: stop_unstarted is ONLY allowed when phase == Prepared and no request/server/handle exists.
+pub thm_stop_unstarted_requires_prepared :
+    (p : Phase) (req srv hnd : Bool) →
+    can-stop-unstarted p req srv hnd ≡ true →
+    (p ≡ Phase.Prepared) × (req ≡ false) × (srv ≡ false) × (hnd ≡ false)
+thm_stop_unstarted_requires_prepared p req srv hnd h =
+    elim p as (λ q. can-stop-unstarted q req srv hnd ≡ true → (q ≡ Phase.Prepared) × (req ≡ false) × (srv ≡ false) × (hnd ≡ false)) [
+      Phase.Prepared ↦ λ hp. (refl, grind_qf only (hp), grind_qf only (hp), grind_qf only (hp))
+    | Phase.ServerRequestIntent ↦ λ hp. grind_qf only (hp)
+    | Phase.HostConnectIntent ↦ λ hp. grind_qf only (hp)
+    | Phase.ServerStarted ↦ λ hp. grind_qf only (hp)
+    | Phase.HostConnected ↦ λ hp. grind_qf only (hp)
+    | Phase.WorkspaceCreated ↦ λ hp. grind_qf only (hp)
+    | Phase.TabCreated ↦ λ hp. grind_qf only (hp)
+    | Phase.AgentRequestIntent ↦ λ hp. grind_qf only (hp)
+    | Phase.Observed ↦ λ hp. grind_qf only (hp)
+    | Phase.StopIntent ↦ λ hp. grind_qf only (hp)
+    | Phase.TargetRemoved ↦ λ hp. grind_qf only (hp)
+    | Phase.TargetStoppedHostRetained ↦ λ hp. grind_qf only (hp)
+    | Phase.PartialStop ↦ λ hp. grind_qf only (hp)
+    | Phase.Stopped ↦ λ hp. grind_qf only (hp)
+    | Phase.UnknownOutcome ↦ λ hp. grind_qf only (hp)
+    ] h
+
+-- Theorem 2: UnknownOutcome and ServerRequestIntent can NEVER enter stop_unstarted.
+pub thm_unknown_outcome_never_stop_unstarted :
+    (req srv hnd : Bool) → can-stop-unstarted Phase.UnknownOutcome req srv hnd ≡ false
+thm_unknown_outcome_never_stop_unstarted _ _ _ = refl
+
+pub thm_server_request_intent_never_stop_unstarted :
+    (req srv hnd : Bool) → can-stop-unstarted Phase.ServerRequestIntent req srv hnd ≡ false
+thm_server_request_intent_never_stop_unstarted _ _ _ = refl
+
+-- Theorem 3: Invalid commands, already-stopped records, and non-mutating ops NEVER preserve UnknownOutcome.
+pub thm_invalid_cmd_never_preserves_unknown :
+    (p : Phase) (mutated : Bool) → should-preserve-unknown-outcome OperateCommand.Invalid p mutated ≡ false
+thm_invalid_cmd_never_preserves_unknown _ _ = refl
+
+pub thm_stopped_never_preserves_unknown :
+    (cmd : OperateCommand) (p : Phase) (mutated : Bool) →
+    phase-is-stopped p ≡ true →
+    should-preserve-unknown-outcome cmd p mutated ≡ false
+thm_stopped_never_preserves_unknown cmd p mutated h = grind_qf only (h)
+
+pub thm_unmutated_never_preserves_unknown :
+    (cmd : OperateCommand) (p : Phase) →
+    should-preserve-unknown-outcome cmd p false ≡ false
+thm_unmutated_never_preserves_unknown cmd p = grind_qf
+
+-- Theorem 4: Workspace mismatch or external host workspace NEVER marks workspace_owned = true.
+pub thm_workspace_mismatch_never_owned :
+    (has-ext : Bool) → decide-tui-workspace-owned has-ext true false ≡ false
+thm_workspace_mismatch_never_owned has-ext = grind_qf
+
+pub thm_external_workspace_never_owned :
+    (has-team matched : Bool) → decide-tui-workspace-owned true has-team matched ≡ false
+thm_external_workspace_never_owned _ _ = refl
+
+-- Theorem 5: Any non-terminal or unknown node rejects tab_owned_by_team.
+pub thm_non_terminal_node_rejects_tab_ownership :
+    (hr ht : Bool) (tot own non-term : ℕ) →
+    non-term > 0 →
+    tab-owned-by-team hr ht tot own non-term ≡ false
+thm_non_terminal_node_rejects_tab_ownership hr ht tot own non-term h = grind only (h)
+
+-- Theorem 6: Shared-role tab conflict NEVER produces Rename.
+pub thm_shared_role_tab_never_renames :
+    (tf to nm : Bool) → decide-tab-rename tf to true nm ≢ TabRenameDecision.Rename
+thm_shared_role_tab_never_renames tf to nm = grind_qf
+
+-- Theorem 7: Workers always stop strictly before the dispatcher.
+pub thm_workers_stop_before_dispatcher :
+    stop-order-priority false < stop-order-priority true
+thm_workers_stop_before_dispatcher = omega
+
+-- Theorem 8: Irreversible cleanup NEVER runs if stop failed or a launched record is not stopped.
+pub thm_cleanup_never_on_failed_stop :
+    (hr : Bool) (ph : Phase) (hc : Bool) (ag : AgentKind) →
+    plan-role-stop-cleanup false hr ph hc ag ≡ PostStopCleanupAction.NoCleanup
+thm_cleanup_never_on_failed_stop _ _ _ _ = refl
+
+pub thm_cleanup_never_before_record_stopped :
+    (ss : Bool) (ph : Phase) (hc : Bool) (ag : AgentKind) →
+    phase-is-stopped ph ≡ false →
+    plan-role-stop-cleanup ss true ph hc ag ≡ PostStopCleanupAction.NoCleanup
+thm_cleanup_never_before_record_stopped ss ph hc ag h = grind_qf only (h)
+
+-- Theorem 9: Reserved core team names (context, binding, tool-policy) are rejected on Core.
+pub thm_context_is_reserved :
+    is-reserved-core-team-name [ 99, 111, 110, 116, 101, 120, 116 ] ≡ true
+thm_context_is_reserved = refl
+
+pub thm_binding_is_reserved :
+    is-reserved-core-team-name [ 98, 105, 110, 100, 105, 110, 103 ] ≡ true
+thm_binding_is_reserved = refl
+
+pub thm_tool_policy_is_reserved :
+    is-reserved-core-team-name [ 116, 111, 111, 108, 45, 112, 111, 108, 105, 99, 121 ] ≡ true
+thm_tool_policy_is_reserved = refl
+
+pub thm_reserved_core_team_rejected_config :
+    (f : ConfigFacts) →
+    f.runtime ≡ RuntimeKind.Core →
+    f.team_name_reserved_for_core ≡ true →
+    validate-config-cross-fields f ≡ ConfigCrossFieldError.ReservedCoreTeamName
+thm_reserved_core_team_rejected_config f hr hres = grind_qf only (hr, hres)
+
+pub thm_reserved_core_team_rejected_team :
+    (f : TeamFacts) →
+    f.runtime ≡ RuntimeKind.Core →
+    f.team_name_reserved_for_core ≡ true →
+    validate-team-cross-fields f ≡ TeamCrossFieldError.ReservedCoreTeamName
+thm_reserved_core_team_rejected_team f hr hres = grind_qf only (hr, hres)
+
+-- Theorem 10: Missing dispatcher or worker launch.handle NEVER yields BindingVerdict.Consistent.
+pub thm_missing_dispatcher_handle_never_consistent :
+    (f : BindingFacts) →
+    f.dispatcher_has_handle ≡ false →
+    decide-binding-status f ≢ BindingVerdict.Consistent
+thm_missing_dispatcher_handle_never_consistent f h = grind_qf only (h)
+
+pub thm_missing_worker_handle_never_consistent :
+    (f : BindingFacts) →
+    f.worker_has_handle ≡ false →
+    decide-binding-status f ≢ BindingVerdict.Consistent
+thm_missing_worker_handle_never_consistent f h = grind_qf only (h)
+
+-- Theorem 11: Compact pre-write errors map to PreWriteRefused; post-write/other map to Unconfirmed.
+pub thm_compact_pre_write_classification :
+    (classify-compact-failure CompactErrorKind.NotStarted ≡ CompactFailureClass.PreWriteRefused)
+    × (classify-compact-failure CompactErrorKind.StateMismatch ≡ CompactFailureClass.PreWriteRefused)
+    × (classify-compact-failure CompactErrorKind.Blocked ≡ CompactFailureClass.PreWriteRefused)
+    × (classify-compact-failure CompactErrorKind.TerminalNotFound ≡ CompactFailureClass.PreWriteRefused)
+    × (classify-compact-failure CompactErrorKind.SpawnError ≡ CompactFailureClass.PreWriteRefused)
+    × (classify-compact-failure CompactErrorKind.CoreTimeoutConfigError ≡ CompactFailureClass.PreWriteRefused)
+    × (classify-compact-failure CompactErrorKind.PostWriteError ≡ CompactFailureClass.Unconfirmed)
+    × (classify-compact-failure CompactErrorKind.OtherTransportError ≡ CompactFailureClass.Unconfirmed)
+thm_compact_pre_write_classification = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Theorem 12: Core compact admission when core_reports_idle is true vs false.
+pub thm_compact_core_idle_uses_if_idle :
+    (f : CompactAdmissionFacts) →
+    f.runtime ≡ RuntimeKind.Core →
+    f.agent ≢ AgentKind.OpenCode →
+    f.container_busy ≡ false →
+    f.hook_reports_idle ≡ true →
+    f.core_reports_idle ≡ true →
+    decide-compact-admission f ≡ CompactAdmission.AllowCoreSendIfIdle
+thm_compact_core_idle_uses_if_idle f hr ha hb hh hi = grind_qf only (hr, ha, hb, hh, hi)
+
+pub thm_compact_core_not_idle_reported_denies :
+    (f : CompactAdmissionFacts) →
+    f.runtime ≡ RuntimeKind.Core →
+    f.agent ≢ AgentKind.OpenCode →
+    f.container_busy ≡ false →
+    f.hook_reports_idle ≡ true →
+    f.core_reported ≡ true →
+    f.core_reports_idle ≡ false →
+    f.core_reports_done ≡ false →
+    decide-compact-admission f ≡ CompactAdmission.DenyCoreNotIdle
+thm_compact_core_not_idle_reported_denies f hr ha hb hh hrep hi hd =
+    grind_qf only (hr, ha, hb, hh, hrep, hi, hd)
+
+pub thm_compact_core_done_allows_hook_verified :
+    (f : CompactAdmissionFacts) →
+    f.runtime ≡ RuntimeKind.Core →
+    f.agent ≢ AgentKind.OpenCode →
+    f.container_busy ≡ false →
+    f.hook_reports_idle ≡ true →
+    f.core_reports_idle ≡ false →
+    f.core_reports_done ≡ true →
+    decide-compact-admission f ≡ CompactAdmission.AllowCoreSendHookVerified
+thm_compact_core_done_allows_hook_verified f hr ha hb hh hi hd =
+    grind_qf only (hr, ha, hb, hh, hi, hd)
+
+pub thm_compact_core_unreported_allows_hook_verified :
+    (f : CompactAdmissionFacts) →
+    f.runtime ≡ RuntimeKind.Core →
+    f.agent ≢ AgentKind.OpenCode →
+    f.container_busy ≡ false →
+    f.hook_reports_idle ≡ true →
+    f.core_reported ≡ false →
+    f.core_reports_idle ≡ false →
+    decide-compact-admission f ≡ CompactAdmission.AllowCoreSendHookVerified
+thm_compact_core_unreported_allows_hook_verified f hr ha hb hh hrep hi =
+    grind_qf only (hr, ha, hb, hh, hrep, hi)

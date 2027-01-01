@@ -1,0 +1,493 @@
+//! CrewMoor Rattle Authority (`CMRA` v1) pure Linux x86-64 ELF binary.
+//!
+//! Short-lived, one-shot framed binary RPC over `stdin -> stdout` (zero daemon):
+//!   Request:
+//!     Header (8B): b"CMRA" + 1u16 LE + 0u16 LE
+//!     Frame:       frame_len (u32 LE, 2..=65536) + op_count (u16 LE) + ops...
+//!   Response:
+//!     Header (8B): b"CMRK" + 1u16 LE + 0x0003u16 LE (bit0=lifecycle, bit1=message_protocol)
+//!     Frame:       resp_len (u32 LE) + op_count (u16 LE) + resps...
+//!
+//! Exits cleanly with code 0 immediately after flushing the single batch response.
+//! Exit codes:
+//!   0: clean one-shot completion
+//!   1: I/O error
+//!   2: protocol error (bad handshake/version/flags, bad frame length, unknown op,
+//!      bad bool/enum tag, truncated frame, or trailing bytes inside frame)
+
+#![dialect(Rust)]
+
+use lifecycle::{
+    BindingFacts, CompactAdmissionFacts, ConfigFacts, TeamFacts, can_stop_unstarted,
+    classify_compact_failure, decide_binding_status, decide_compact_admission,
+    decide_operate_action, decide_stop_path, decide_tab_rename, decide_tui_workspace_owned,
+    decode_agent_kind, decode_compact_error_kind, decode_file_presence, decode_operate_command,
+    decode_phase, decode_runtime_kind, finish_stop_action, is_reserved_core_team_name,
+    phase_is_stopped, phase_is_uncertain, plan_role_stop_cleanup, should_preserve_unknown_outcome,
+    stop_order_priority, tab_owned_by_team, validate_config_cross_fields,
+    validate_team_cross_fields,
+};
+use message_protocol::{
+    ReconcileFacts, TimelineState, allow_stale_ticket_batch, cli_display_to_receipt_category,
+    decide_feedback_session_event, decide_pre_invocation_ticket_batch, decide_query_reply_mode,
+    decide_reconcile_admissibility, decode_business_completion, decode_cli_display_kind,
+    decode_receipt_status, decode_send_outcome, decode_terminate_reason, decode_ticket_batch_plan,
+    is_antigravity_subagent_facts, map_send_outcome, pre_invocation_must_refuse_before_forward,
+    should_remember_terminated_batch, timeline_init, timeline_step,
+};
+use std::io::{self, Read, Write};
+
+const MAX_FRAME_LEN: u32 = 65536;
+const MAX_NAME_LEN: usize = 256;
+
+fn read_exact_or_exit(stdin: &mut io::Stdin, buf: &mut [u8]) {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match stdin.read(&mut buf[filled..]) {
+            Ok(0) => std::process::exit(2),
+            Ok(n) => filled += n,
+            Err(_) => std::process::exit(1),
+        }
+    }
+}
+
+fn write_and_flush_or_exit(stdout: &mut io::Stdout, data: &[u8]) {
+    if stdout.write_all(data).is_err() {
+        std::process::exit(1);
+    }
+    if stdout.flush().is_err() {
+        std::process::exit(1);
+    }
+}
+
+fn require_bool(b: u8) -> bool {
+    match b {
+        0 => false,
+        1 => true,
+        _ => std::process::exit(2),
+    }
+}
+
+fn bool_to_u8(b: bool) -> u8 {
+    if b { 1 } else { 0 }
+}
+
+fn take_u8(buf: &[u8], pos: &mut usize) -> u8 {
+    if *pos >= buf.len() {
+        std::process::exit(2);
+    }
+    let v = buf[*pos];
+    *pos += 1;
+    v
+}
+
+fn take_bool(buf: &[u8], pos: &mut usize) -> bool {
+    require_bool(take_u8(buf, pos))
+}
+
+fn take_u16_le(buf: &[u8], pos: &mut usize) -> u16 {
+    let b0 = take_u8(buf, pos);
+    let b1 = take_u8(buf, pos);
+    u16::from_le_bytes([b0, b1])
+}
+
+fn take_u64_le(buf: &[u8], pos: &mut usize) -> u64 {
+    let b0 = take_u8(buf, pos);
+    let b1 = take_u8(buf, pos);
+    let b2 = take_u8(buf, pos);
+    let b3 = take_u8(buf, pos);
+    let b4 = take_u8(buf, pos);
+    let b5 = take_u8(buf, pos);
+    let b6 = take_u8(buf, pos);
+    let b7 = take_u8(buf, pos);
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+fn take_opt_u64(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let has = take_bool(buf, pos);
+    let val = take_u64_le(buf, pos);
+    if has { Some(val) } else { None }
+}
+
+fn unwrap_or_proto<T>(opt: Option<T>) -> T {
+    match opt {
+        Some(v) => v,
+        None => std::process::exit(2),
+    }
+}
+
+fn handle_lifecycle(op: u8, req: &[u8], pos: &mut usize, resp: &mut Vec<u8>) {
+    match op {
+        0x10 => {
+            let phase = unwrap_or_proto(decode_phase(take_u8(req, pos)));
+            resp.push(bool_to_u8(phase_is_stopped(phase)));
+        }
+        0x11 => {
+            let phase = unwrap_or_proto(decode_phase(take_u8(req, pos)));
+            resp.push(bool_to_u8(phase_is_uncertain(phase)));
+        }
+        0x12 => {
+            let phase = unwrap_or_proto(decode_phase(take_u8(req, pos)));
+            let req_issued = take_bool(req, pos);
+            let has_server = take_bool(req, pos);
+            let has_handle = take_bool(req, pos);
+            resp.push(bool_to_u8(can_stop_unstarted(
+                phase, req_issued, has_server, has_handle,
+            )));
+        }
+        0x13 => {
+            let phase = unwrap_or_proto(decode_phase(take_u8(req, pos)));
+            let req_issued = take_bool(req, pos);
+            let has_server = take_bool(req, pos);
+            let has_handle = take_bool(req, pos);
+            resp.push(decide_stop_path(phase, req_issued, has_server, has_handle) as u8);
+        }
+        0x14 => {
+            let cmd = unwrap_or_proto(decode_operate_command(take_u8(req, pos)));
+            let phase = unwrap_or_proto(decode_phase(take_u8(req, pos)));
+            resp.push(decide_operate_action(cmd, phase) as u8);
+        }
+        0x15 => {
+            let cmd = unwrap_or_proto(decode_operate_command(take_u8(req, pos)));
+            let phase = unwrap_or_proto(decode_phase(take_u8(req, pos)));
+            let mutated = take_bool(req, pos);
+            resp.push(bool_to_u8(should_preserve_unknown_outcome(
+                cmd, phase, mutated,
+            )));
+        }
+        0x16 => {
+            let server_owned = take_bool(req, pos);
+            let empty = take_bool(req, pos);
+            resp.push(finish_stop_action(server_owned, empty) as u8);
+        }
+        0x17 => {
+            let has_ext = take_bool(req, pos);
+            let has_team = take_bool(req, pos);
+            let actual_matches = take_bool(req, pos);
+            resp.push(bool_to_u8(decide_tui_workspace_owned(
+                has_ext,
+                has_team,
+                actual_matches,
+            )));
+        }
+        0x18 => {
+            let has_root = take_bool(req, pos);
+            let has_target = take_bool(req, pos);
+            let total = take_u64_le(req, pos);
+            let owned = take_u64_le(req, pos);
+            let non_term = take_u64_le(req, pos);
+            resp.push(bool_to_u8(tab_owned_by_team(
+                has_root, has_target, total, owned, non_term,
+            )));
+        }
+        0x19 => {
+            let tab_found = take_bool(req, pos);
+            let tab_owned = take_bool(req, pos);
+            let shared_roles = take_bool(req, pos);
+            let name_matches = take_bool(req, pos);
+            resp.push(decide_tab_rename(tab_found, tab_owned, shared_roles, name_matches) as u8);
+        }
+        0x1A => {
+            let is_dispatcher = take_bool(req, pos);
+            resp.push(stop_order_priority(is_dispatcher));
+        }
+        0x1B => {
+            let stop_ok = take_bool(req, pos);
+            let has_rec = take_bool(req, pos);
+            let phase_after = unwrap_or_proto(decode_phase(take_u8(req, pos)));
+            let has_ctx = take_bool(req, pos);
+            let agent = unwrap_or_proto(decode_agent_kind(take_u8(req, pos)));
+            resp.push(plan_role_stop_cleanup(stop_ok, has_rec, phase_after, has_ctx, agent) as u8);
+        }
+        0x1C => {
+            let len = take_u16_le(req, pos) as usize;
+            if len > MAX_NAME_LEN || *pos + len > req.len() {
+                std::process::exit(2);
+            }
+            let slice = &req[*pos..*pos + len];
+            *pos += len;
+            resp.push(bool_to_u8(is_reserved_core_team_name(slice)));
+        }
+        0x1D => {
+            let facts = ConfigFacts {
+                runtime: unwrap_or_proto(decode_runtime_kind(take_u8(req, pos))),
+                agent: unwrap_or_proto(decode_agent_kind(take_u8(req, pos))),
+                has_app: take_bool(req, pos),
+                has_app_target: take_bool(req, pos),
+                has_host: take_bool(req, pos),
+                host_has_workspace_id: take_bool(req, pos),
+                has_workspace_label: take_bool(req, pos),
+                has_team_workspace: take_bool(req, pos),
+                has_team_project: take_bool(req, pos),
+                app_has_space_id: take_bool(req, pos),
+                has_opencode_options: take_bool(req, pos),
+                has_feedback_instance: take_bool(req, pos),
+                trust_cwd: take_bool(req, pos),
+                has_explicit_settings_arg: take_bool(req, pos),
+                has_auto_compact_override: take_bool(req, pos),
+                team_name_reserved_for_core: take_bool(req, pos),
+            };
+            resp.push(validate_config_cross_fields(facts) as u8);
+        }
+        0x1E => {
+            let facts = TeamFacts {
+                runtime: unwrap_or_proto(decode_runtime_kind(take_u8(req, pos))),
+                has_host: take_bool(req, pos),
+                has_app_target: take_bool(req, pos),
+                total_role_count: take_u64_le(req, pos),
+                distinct_role_count: take_u64_le(req, pos),
+                dispatcher_in_roles: take_bool(req, pos),
+                any_role_has_tab_id: take_bool(req, pos),
+                has_workspace_label: take_bool(req, pos),
+                team_name_reserved_for_core: take_bool(req, pos),
+            };
+            resp.push(validate_team_cross_fields(facts) as u8);
+        }
+        0x1F => {
+            let facts = BindingFacts {
+                is_dispatcher: take_bool(req, pos),
+                binding_file: unwrap_or_proto(decode_file_presence(take_u8(req, pos))),
+                binding_ref: unwrap_or_proto(decode_file_presence(take_u8(req, pos))),
+                ref_target_matches: take_bool(req, pos),
+                team_matches: take_bool(req, pos),
+                config_peers_match: take_bool(req, pos),
+                dispatcher_context_ok: take_bool(req, pos),
+                dispatcher_has_handle: take_bool(req, pos),
+                dispatcher_handle_matches: take_bool(req, pos),
+                dispatcher_session_ok: take_bool(req, pos),
+                dispatcher_opencode_ok: take_bool(req, pos),
+                worker_context_ok: take_bool(req, pos),
+                worker_has_handle: take_bool(req, pos),
+                worker_handle_matches: take_bool(req, pos),
+                worker_session_ok: take_bool(req, pos),
+                worker_opencode_ok: take_bool(req, pos),
+            };
+            resp.push(decide_binding_status(facts) as u8);
+        }
+        0x20 => {
+            let facts = CompactAdmissionFacts {
+                runtime: unwrap_or_proto(decode_runtime_kind(take_u8(req, pos))),
+                agent: unwrap_or_proto(decode_agent_kind(take_u8(req, pos))),
+                container_busy: take_bool(req, pos),
+                hook_reports_idle: take_bool(req, pos),
+                core_reported: take_bool(req, pos),
+                core_reports_idle: take_bool(req, pos),
+                core_reports_done: take_bool(req, pos),
+            };
+            resp.push(decide_compact_admission(facts) as u8);
+        }
+        0x21 => {
+            let kind = unwrap_or_proto(decode_compact_error_kind(take_u8(req, pos)));
+            resp.push(classify_compact_failure(kind) as u8);
+        }
+        _ => std::process::exit(2),
+    }
+}
+
+fn push_timeline_state(resp: &mut Vec<u8>, st: TimelineState) {
+    resp.push(bool_to_u8(st.has_any));
+    resp.push(st.latest_status as u8);
+    resp.push(bool_to_u8(st.had_accepted));
+    resp.push(bool_to_u8(st.had_unconfirmed));
+    resp.push(st.business_completion as u8);
+}
+
+fn handle_message_protocol(op: u8, req: &[u8], pos: &mut usize, resp: &mut Vec<u8>) {
+    match op {
+        0x30 => {
+            let outcome = unwrap_or_proto(decode_send_outcome(take_u8(req, pos)));
+            let mapped = map_send_outcome(outcome);
+            resp.push(mapped.receipt_category as u8);
+            resp.push(mapped.cli_display as u8);
+        }
+        0x31 => {
+            let cli = unwrap_or_proto(decode_cli_display_kind(take_u8(req, pos)));
+            resp.push(cli_display_to_receipt_category(cli) as u8);
+        }
+        0x32 => {
+            push_timeline_state(resp, timeline_init());
+        }
+        0x33 => {
+            let st = TimelineState {
+                has_any: take_bool(req, pos),
+                latest_status: unwrap_or_proto(decode_receipt_status(take_u8(req, pos))),
+                had_accepted: take_bool(req, pos),
+                had_unconfirmed: take_bool(req, pos),
+                business_completion: unwrap_or_proto(decode_business_completion(take_u8(req, pos))),
+            };
+            let next = unwrap_or_proto(decode_receipt_status(take_u8(req, pos)));
+            push_timeline_state(resp, timeline_step(st, next));
+        }
+        0x34 => {
+            let origin_dirs = take_u64_le(req, pos);
+            let bound_origin_dirs = take_u64_le(req, pos);
+            let orphan_replies = take_u64_le(req, pos);
+            let orphan_reply_dirs = take_u64_le(req, pos);
+            resp.push(decide_query_reply_mode(
+                origin_dirs,
+                bound_origin_dirs,
+                orphan_replies,
+                orphan_reply_dirs,
+            ) as u8);
+        }
+        0x35 => {
+            let has_parent = take_bool(req, pos);
+            let has_root = take_bool(req, pos);
+            let root_eq_conv = take_bool(req, pos);
+            resp.push(bool_to_u8(is_antigravity_subagent_facts(
+                has_parent,
+                has_root,
+                root_eq_conv,
+            )));
+        }
+        0x36 => {
+            let is_subagent = take_bool(req, pos);
+            let live = take_u64_le(req, pos);
+            let matching = take_u64_le(req, pos);
+            let mismatched = take_u64_le(req, pos);
+            let session_changed = take_bool(req, pos);
+            let session_differs = take_bool(req, pos);
+            resp.push(decide_pre_invocation_ticket_batch(
+                is_subagent,
+                live,
+                matching,
+                mismatched,
+                session_changed,
+                session_differs,
+            ) as u8);
+        }
+        0x37 => {
+            let is_subagent = take_bool(req, pos);
+            let reason = unwrap_or_proto(decode_terminate_reason(take_u8(req, pos)));
+            resp.push(bool_to_u8(should_remember_terminated_batch(
+                is_subagent,
+                reason,
+            )));
+        }
+        0x38 => {
+            let is_subagent = take_bool(req, pos);
+            let inv_num = take_opt_u64(req, pos);
+            let matches_terminated = take_bool(req, pos);
+            let any_refused = take_bool(req, pos);
+            let session_changed = take_bool(req, pos);
+            resp.push(bool_to_u8(allow_stale_ticket_batch(
+                is_subagent,
+                inv_num,
+                matches_terminated,
+                any_refused,
+                session_changed,
+            )));
+        }
+        0x39 => {
+            let plan = unwrap_or_proto(decode_ticket_batch_plan(take_u8(req, pos)));
+            resp.push(bool_to_u8(pre_invocation_must_refuse_before_forward(plan)));
+        }
+        0x3A => {
+            let facts = ReconcileFacts {
+                now_ms: take_u64_le(req, pos),
+                created_ms: take_u64_le(req, pos),
+                expires_ms: take_u64_le(req, pos),
+                required_wait_ms: take_u64_le(req, pos),
+                is_core_runtime: take_bool(req, pos),
+                core_reports_idle_or_done: take_bool(req, pos),
+                tui_reports_idle: take_bool(req, pos),
+                has_active_invocation: take_bool(req, pos),
+                invocation_received_ms: take_u64_le(req, pos),
+                latest_stop_non_idle: take_bool(req, pos),
+            };
+            resp.push(decide_reconcile_admissibility(facts) as u8);
+        }
+        0x3B => {
+            let has_bound = take_bool(req, pos);
+            let matches_bound = take_bool(req, pos);
+            let enroll = take_bool(req, pos);
+            let rejected_marked = take_bool(req, pos);
+            let is_session_end = take_bool(req, pos);
+            resp.push(decide_feedback_session_event(
+                has_bound,
+                matches_bound,
+                enroll,
+                rejected_marked,
+                is_session_end,
+            ) as u8);
+        }
+        _ => std::process::exit(2),
+    }
+}
+
+fn eq_bytes_8(a: &[u8; 8], b: &[u8; 8]) -> bool {
+    a[0] == b[0]
+        && a[1] == b[1]
+        && a[2] == b[2]
+        && a[3] == b[3]
+        && a[4] == b[4]
+        && a[5] == b[5]
+        && a[6] == b[6]
+        && a[7] == b[7]
+}
+
+fn main() {
+    let mut stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    let mut hs = [0u8; 8];
+    read_exact_or_exit(&mut stdin, &mut hs);
+    let expected_hs: [u8; 8] = [b'C', b'M', b'R', b'A', 1, 0, 0, 0];
+    if !eq_bytes_8(&hs, &expected_hs) {
+        std::process::exit(2);
+    }
+
+    let mut len_buf = [0u8; 4];
+    read_exact_or_exit(&mut stdin, &mut len_buf);
+    let frame_len = u32::from_le_bytes(len_buf);
+    if frame_len < 2 || frame_len > MAX_FRAME_LEN {
+        std::process::exit(2);
+    }
+
+    let mut req_buf = vec![0u8; frame_len as usize];
+    read_exact_or_exit(&mut stdin, &mut req_buf);
+
+    let mut pos = 0usize;
+    let op_count = take_u16_le(&req_buf, &mut pos);
+    let mut resp_payload: Vec<u8> = Vec::new();
+    let count_bytes = op_count.to_le_bytes();
+    resp_payload.push(count_bytes[0]);
+    resp_payload.push(count_bytes[1]);
+
+    let mut idx = 0u16;
+    while idx < op_count {
+        let op = take_u8(&req_buf, &mut pos);
+        if op >= 0x10 && op <= 0x21 {
+            handle_lifecycle(op, &req_buf, &mut pos, &mut resp_payload);
+        } else if op >= 0x30 && op <= 0x3B {
+            handle_message_protocol(op, &req_buf, &mut pos, &mut resp_payload);
+        } else {
+            std::process::exit(2);
+        }
+        idx += 1;
+    }
+
+    if pos != req_buf.len() {
+        std::process::exit(2);
+    }
+
+    let ack: [u8; 8] = [b'C', b'M', b'R', b'K', 1, 0, 0x03, 0x00];
+    let resp_len = (resp_payload.len() as u32).to_le_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(12 + resp_payload.len());
+    let mut i = 0usize;
+    while i < 8 {
+        out.push(ack[i]);
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 4 {
+        out.push(resp_len[j]);
+        j += 1;
+    }
+    let mut k = 0usize;
+    while k < resp_payload.len() {
+        out.push(resp_payload[k]);
+        k += 1;
+    }
+    write_and_flush_or_exit(&mut stdout, &out);
+}

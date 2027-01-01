@@ -1,0 +1,12 @@
+"""CrewMoor verified authority kernels (CMRA v1) and pure Rattle ELF binary."""
+
+module(
+    name = "crewmoor_rattle_authority",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../rattle/rattle",
+)

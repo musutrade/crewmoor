@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "message_protocol",
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "message_protocol_test",
+    crate = ":message_protocol",
+)

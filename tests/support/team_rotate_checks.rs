@@ -712,7 +712,10 @@ fn assert_core_rename_tabs(dir: &Path, lead_handle: &str, worker_handle: &str) {
         _ => Err("unexpected rpc".into()),
     })
     .unwrap();
-    assert_eq!(renamed["version"], 2);
+    // Both roles share `tb-existing`: must report `shared-role-conflict` without overwriting (#140).
+    assert_eq!(renamed["version"], 1);
+    assert_eq!(renamed["roles"][0]["status"], "shared-role-conflict");
+    assert_eq!(renamed["roles"][1]["status"], "shared-role-conflict");
 }
 
 fn assert_core_project_placement_rotation() {

@@ -158,6 +158,11 @@ pub fn record(registry: &Path, context: &Context, event: &Event, enroll: bool) -
     })
 }
 
+pub(crate) fn has_rejected_marker(registry: &Path, context: &Context) -> bool {
+    model::instance_dir(registry, &context.instance)
+        .is_ok_and(|root| root.join(REJECTED_MARKER).exists())
+}
+
 /// Record one event with a caller-supplied write step (for bounded short-write/ENOSPC testing).
 pub fn record_with_writer(
     registry: &Path,

@@ -1,0 +1,3 @@
+# Optional machine-local Bazel overrides (gitignored), e.g.:
+#   common --override_module=rattle=/path/to/rattle/rattle
+try-import %workspace%/.bazelrc.user

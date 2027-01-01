@@ -11,26 +11,31 @@ use std::{
 /// Recorded lifecycle phase of a CrewMoor-managed launch.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
+#[repr(u8)]
 pub enum Phase {
-    Prepared,
-    ServerRequestIntent,
-    HostConnectIntent,
-    ServerStarted,
-    HostConnected,
-    WorkspaceCreated,
-    TabCreated,
-    AgentRequestIntent,
-    Observed,
-    StopIntent,
-    TargetRemoved,
-    TargetStoppedHostRetained,
-    PartialStop,
-    Stopped,
-    UnknownOutcome,
+    Prepared = 0,
+    ServerRequestIntent = 1,
+    HostConnectIntent = 2,
+    ServerStarted = 3,
+    HostConnected = 4,
+    WorkspaceCreated = 5,
+    TabCreated = 6,
+    AgentRequestIntent = 7,
+    Observed = 8,
+    StopIntent = 9,
+    TargetRemoved = 10,
+    TargetStoppedHostRetained = 11,
+    PartialStop = 12,
+    Stopped = 13,
+    UnknownOutcome = 14,
 }
 impl Phase {
+    pub fn as_decision(self) -> crate::decisions::lifecycle::Phase {
+        crate::decisions::lifecycle::Phase::from_tag(self as u8)
+            .unwrap_or(crate::decisions::lifecycle::Phase::UnknownOutcome)
+    }
     pub fn is_stopped(self) -> bool {
-        matches!(self, Self::Stopped | Self::TargetStoppedHostRetained)
+        crate::decisions::lifecycle::phase_is_stopped(self.as_decision())
     }
 }
 #[derive(Debug, Deserialize, Serialize)]

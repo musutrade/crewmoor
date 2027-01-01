@@ -111,9 +111,20 @@ pub fn inspect(record: &mut Record, runner: &impl Runner) -> Result<()> {
     record.save()
 }
 pub fn stop(record: &mut Record, runner: &impl Runner) -> Result<()> {
-    if !record.request_issued && record.server.is_none() && record.handle.is_none() {
-        return stop_unstarted(record);
+    use crate::decisions::lifecycle::StopPath;
+    let path = crate::authority::runtime::decide_stop_path(
+        record.phase.as_decision(),
+        record.request_issued,
+        record.server.is_some(),
+        record.handle.is_some(),
+    )?;
+    match path {
+        StopPath::AlreadyStopped => Ok(()),
+        StopPath::StopUnstarted => stop_unstarted(record),
+        StopPath::GuardAndStop => stop_started(record, runner),
     }
+}
+fn stop_started(record: &mut Record, runner: &impl Runner) -> Result<()> {
     record.guard()?;
     record.phase = Phase::StopIntent;
     record.save()?;
@@ -134,22 +145,27 @@ fn stop_unstarted(record: &mut Record) -> Result<()> {
     record.release()
 }
 fn finish_stop(record: &mut Record, empty: bool) -> Result<()> {
-    if !record.server_owned {
-        record.process_verified = false;
-        record.phase = Phase::TargetStoppedHostRetained;
-        record.save()?;
-        return record.release();
+    use crate::decisions::lifecycle::StopFinishAction;
+    match crate::authority::runtime::finish_stop_action(record.server_owned, empty)? {
+        StopFinishAction::TargetStoppedAndRelease => {
+            record.process_verified = false;
+            record.phase = Phase::TargetStoppedHostRetained;
+            record.save()?;
+            record.release()
+        }
+        StopFinishAction::PartialStopRetainBinding => {
+            record.phase = Phase::PartialStop;
+            record.process_verified = false;
+            record.save()
+        }
+        StopFinishAction::ConfirmExitAndStop => {
+            confirm_exit(record)?;
+            record.process_verified = false;
+            record.phase = Phase::Stopped;
+            record.save()?;
+            record.release()
+        }
     }
-    if !empty {
-        record.phase = Phase::PartialStop;
-        record.process_verified = false;
-        return record.save();
-    }
-    confirm_exit(record)?;
-    record.process_verified = false;
-    record.phase = Phase::Stopped;
-    record.save()?;
-    record.release()
 }
 fn confirm_exit(record: &Record) -> Result<()> {
     let expected = record.server.as_ref().ok_or("missing server identity")?;
@@ -228,21 +244,53 @@ fn prepare_native_config(config: &mut Config) -> Result<()> {
     crate::native::versions_config(config)
 }
 pub fn operate(command: &str, root: &Path) -> Result<Record> {
+    use crate::decisions::lifecycle::OperateAction;
     if !root.join("record.json").is_file() {
         return Err("launch record missing".into());
     }
     let _lock = crate::record::Lock::take(root)?;
     let mut record = Record::load(root)?;
-    let result = operation(command, &mut record);
-    preserve(&mut record, result)?;
-    Ok(record)
-}
-fn operation(command: &str, record: &mut Record) -> Result<()> {
-    match command {
-        "inspect" => inspect(record, &Native),
-        "stop" => stop(record, &Native),
-        _ => Err("unknown command".into()),
+    let cmd = parse_operate_command(command);
+    let phase_before = record.phase.as_decision();
+    match crate::authority::runtime::decide_operate_action(cmd, phase_before)? {
+        OperateAction::RejectWithoutMutation => Err(reject_operate_error(cmd)),
+        OperateAction::NoopAlreadyStopped => Ok(record),
+        OperateAction::ExecuteInspect => run_operate(cmd, phase_before, &mut record, inspect),
+        OperateAction::ExecuteStop => run_operate(cmd, phase_before, &mut record, stop),
     }
+}
+fn parse_operate_command(command: &str) -> crate::decisions::lifecycle::OperateCommand {
+    use crate::decisions::lifecycle::OperateCommand;
+    match command {
+        "inspect" => OperateCommand::Inspect,
+        "stop" => OperateCommand::Stop,
+        _ => OperateCommand::Invalid,
+    }
+}
+fn reject_operate_error(
+    cmd: crate::decisions::lifecycle::OperateCommand,
+) -> Box<dyn std::error::Error> {
+    if cmd == crate::decisions::lifecycle::OperateCommand::Invalid {
+        "unknown command".into()
+    } else {
+        "cannot inspect a stopped launch record".into()
+    }
+}
+fn run_operate(
+    cmd: crate::decisions::lifecycle::OperateCommand,
+    phase_before: crate::decisions::lifecycle::Phase,
+    record: &mut Record,
+    op: fn(&mut Record, &Native) -> Result<()>,
+) -> Result<Record> {
+    let result = op(record, &Native);
+    if result.is_err()
+        && crate::authority::runtime::should_preserve_unknown_outcome(cmd, phase_before, true)?
+    {
+        preserve(record, result)?;
+    } else {
+        result?;
+    }
+    Record::load(&record.root)
 }
 const TOP_USAGE: &str = "usage: crewmoor <command> [args]\n\ncommands:\n  launch CONFIG STATE    launch one Agent container\n  inspect STATE          observe a recorded launch\n  stop STATE             stop a recorded launch\n  team ...               generate/start/status/bind/rotate/stop/compact/constraint/allow-rule/rename-tabs\n  message ...            bind/send/query/reconcile/source team messages\n  feedback ...           register/hook/show/repair/report/hooks\n  issue ...              assign/next/current/done GitHub issues\n  app-target ...         generate an App/core target file\n  tool-policy ...        verify role tool-rule-hook context\n  --version              print version\n  --help, -h             print this help";
 
