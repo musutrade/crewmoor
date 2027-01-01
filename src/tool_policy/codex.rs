@@ -25,6 +25,9 @@ pub fn inject(args: &[String], command: &str) -> Result<Vec<String>> {
     if !enabled {
         result.extend(["-c".into(), "features.hooks=true".into()]);
     }
+    if !result.iter().any(|arg| arg == "--no-daemon") {
+        result.push("--no-daemon".into());
+    }
     Ok(result)
 }
 fn existing(args: &[String]) -> Result<(Declaration, bool)> {
@@ -86,20 +89,20 @@ fn relevant_override(input: &str) -> Result<Option<(&str, Value)>> {
         .split_once('=')
         .ok_or("Codex config override must be key=value")?;
     let key = key.trim();
-    if !hook_related(key) {
+    if input.contains(['\n', '\r']) {
+        let document: Value = toml::from_str(input)?;
+        return Ok(document_touches_hooks(&document).then_some((key, document)));
+    }
+    let key_probe: Value = toml::from_str(&format!("{key} = true"))
+        .map_err(|_| "invalid Codex config override key")?;
+    if !document_touches_hooks(&key_probe) {
         return Ok(None);
     }
     let document: Value = toml::from_str(input)?;
     Ok(Some((key, document)))
 }
-fn hook_related(key: &str) -> bool {
-    let root = key
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches(['\'', '"']);
-    ["hooks", "features"].contains(&root)
+fn document_touches_hooks(document: &Value) -> bool {
+    document.get("hooks").is_some() || document.get("features").is_some()
 }
 fn features(key: &str, document: &Value, enabled: &mut bool) -> Result<()> {
     if document.get("features").is_some() {
@@ -171,6 +174,9 @@ mod tests {
             "hooks.'PreToolUse'=[]",
             "features.hooks=false",
             "features.\"hooks\"=false",
+            "\"\\u0066eatures\".hooks=false",
+            "\"\\u0068ooks\".PreToolUse=[]",
+            "model=\"ok\"\nfeatures.hooks=false",
             "features={hooks=true}",
             "hooks.PreToolUse=[{}]",
             "hooks.PreToolUse=[",
@@ -194,7 +200,10 @@ mod tests {
         );
         assert!(inject(&["-c".into()], "fixed hook").is_err());
         let ordinary = inject(&[], "fixed hook").unwrap();
-        assert!(!ordinary.contains(&"--no-daemon".into()));
+        assert_eq!(
+            ordinary.iter().filter(|arg| *arg == "--no-daemon").count(),
+            1
+        );
         let explicit = inject(&["--no-daemon".into()], "fixed hook").unwrap();
         assert_eq!(
             explicit.iter().filter(|arg| *arg == "--no-daemon").count(),

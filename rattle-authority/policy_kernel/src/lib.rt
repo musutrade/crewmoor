@@ -1,0 +1,1608 @@
+//! CrewMoor verified policy evaluation kernel (`//policy_kernel`, CMRA v2).
+//!
+//! All production functions are `#![total]` with machine-checked AnTT contracts:
+//! - ANSI-C byte decoder (`decode_ansi_c`) with proved termination and no-NUL invariant
+//! - Lexical path segment & byte normalizers (`normalize_path_segments`, `normalize_lexical_path`)
+//!   with proved termination, no-NUL/absolute invariants, and segment normalization idempotence
+//! - Complete getopt-style managed tool / wrapper / interpreter / Cargo / env / npm classifiers
+//! - Core Policy Verdict kernel (`decide_command_verdict`) proving Cargo allow guard (Theorem 1)
+//!   and Deny-before-Allow fail-closed boundary (Theorem 2)
+//! - Session Store Ownership & Isolation kernel (`decide_session_admission`, Theorem 3)
+
+#![total]
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+// ---------------------------------------------------------------------------
+// 1. ANSI-C Byte Decoder
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum AnsiDecodeError {
+    InvalidSyntax = 0,
+    NulForbidden = 1,
+    NonUtf8 = 2,
+    UnsupportedEscape = 3,
+}
+
+impl Model for AnsiDecodeError {
+    ghost Value = { specs.AnsiDecodeError };
+    ghost InvalidSyntax = { specs.AnsiDecodeError.InvalidSyntax };
+    ghost NulForbidden = { specs.AnsiDecodeError.NulForbidden };
+    ghost NonUtf8 = { specs.AnsiDecodeError.NonUtf8 };
+    ghost UnsupportedEscape = { specs.AnsiDecodeError.UnsupportedEscape };
+}
+
+fn push_non_nul(out: &mut Vec<u8>, byte: u8) -> Result<(), AnsiDecodeError>
+    requires { specs.no-nul out.old }
+    ensures ok { result ≡ Ok tt → specs.no-nul out.new }
+    ensures err { (e : specs.AnsiDecodeError) → result ≡ Err e → specs.no-nul out.new }
+{
+    if byte == 0 {
+        return Err(AnsiDecodeError::NulForbidden);
+    }
+    out.push(byte);
+    Ok(())
+}
+
+fn push_utf8_scalar(out: &mut Vec<u8>, cp: u32) -> Result<(), AnsiDecodeError>
+    requires { specs.no-nul out.old }
+    ensures ok { result ≡ Ok tt → specs.no-nul out.new }
+    ensures err { (e : specs.AnsiDecodeError) → result ≡ Err e → specs.no-nul out.new }
+{
+    if cp == 0 {
+        return Err(AnsiDecodeError::NulForbidden);
+    }
+    if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
+        return Err(AnsiDecodeError::NonUtf8);
+    }
+    if cp <= 0x7F {
+        return push_non_nul(out, cp as u8);
+    }
+    if cp <= 0x7FF {
+        let b0 = (0xC0 | (cp >> 6)) as u8;
+        let b1 = (0x80 | (cp & 0x3F)) as u8;
+        push_non_nul(out, b0)?;
+        return push_non_nul(out, b1);
+    }
+    if cp <= 0xFFFF {
+        let b0 = (0xE0 | (cp >> 12)) as u8;
+        let b1 = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+        let b2 = (0x80 | (cp & 0x3F)) as u8;
+        push_non_nul(out, b0)?;
+        push_non_nul(out, b1)?;
+        return push_non_nul(out, b2);
+    }
+    let b0 = (0xF0 | (cp >> 18)) as u8;
+    let b1 = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+    let b2 = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+    let b3 = (0x80 | (cp & 0x3F)) as u8;
+    push_non_nul(out, b0)?;
+    push_non_nul(out, b1)?;
+    push_non_nul(out, b2)?;
+    push_non_nul(out, b3)
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    if b >= b'0' && b <= b'9' {
+        Some((b - b'0') as u32)
+    } else if b >= b'a' && b <= b'f' {
+        Some((b - b'a' + 10) as u32)
+    } else if b >= b'A' && b <= b'F' {
+        Some((b - b'A' + 10) as u32)
+    } else {
+        None
+    }
+}
+
+fn oct_val(b: u8) -> Option<u32>
+    ensures { (v : ℕ) → result ≡ Some v → v < 8 }
+{
+    if b >= b'0' && b <= b'7' {
+        Some((b - b'0') as u32)
+    } else {
+        None
+    }
+}
+
+fn simple_escape(ch: u8) -> Option<u8> {
+    match ch {
+        b'a' => Some(7),
+        b'b' => Some(8),
+        b'e' | b'E' => Some(27),
+        b'f' => Some(12),
+        b'n' => Some(10),
+        b'r' => Some(13),
+        b't' => Some(9),
+        b'v' => Some(11),
+        b'\\' => Some(b'\\'),
+        b'\'' => Some(b'\''),
+        b'"' => Some(b'"'),
+        b'?' => Some(b'?'),
+        _ => None,
+    }
+}
+
+fn decode_hex_digits(
+    src: &[u8],
+    start: usize,
+    end: usize,
+    max_digits: usize,
+) -> Option<(u32, usize)>
+    requires { start ≤ end × end ≤ length src.now × max_digits ≤ 8 }
+    ensures bound {
+        (v : ℕ) (next : ℕ) → result ≡ Some (v, next) → start < next × next ≤ end
+    }
+{
+    let mut pos = start;
+    let mut count: usize = 0;
+    let mut val: u32 = 0;
+    while pos < end && count < max_digits {
+        match hex_val(src[pos]) {
+            Some(d) => {
+                val = (val << 4) | d;
+                pos += 1;
+                count += 1;
+            }
+            None => break,
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some((val, pos))
+    }
+}
+
+fn decode_oct_digits(src: &[u8], start: usize, end: usize, first: u32) -> (u32, usize)
+    requires { start ≤ end × end ≤ length src.now × first < 8 }
+    ensures bound { start ≤ result.1 × result.1 ≤ end }
+{
+    let mut pos = start;
+    let mut count: usize = 1;
+    let mut val: u32 = first;
+    while pos < end && count < 3 {
+        match oct_val(src[pos]) {
+            Some(d) => {
+                val = (val << 3) | d;
+                pos += 1;
+                count += 1;
+            }
+            None => break,
+        }
+    }
+    (val, pos)
+}
+
+fn is_valid_utf8_bytes(bytes: &[u8]) -> bool {
+    let mut i: usize = 0;
+    let n = bytes.len();
+    while i < n {
+        let b0 = bytes[i];
+        if b0 <= 0x7F {
+            i += 1;
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= n {
+                return false;
+            }
+            let b1 = bytes[i + 1];
+            if (b1 & 0xC0) != 0x80 {
+                return false;
+            }
+            i += 2;
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 2 >= n {
+                return false;
+            }
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+                return false;
+            }
+            if b0 == 0xE0 && b1 < 0xA0 {
+                return false;
+            }
+            if b0 == 0xED && b1 >= 0xA0 {
+                return false;
+            }
+            i += 3;
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if i + 3 >= n {
+                return false;
+            }
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            let b3 = bytes[i + 3];
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                return false;
+            }
+            if b0 == 0xF0 && b1 < 0x90 {
+                return false;
+            }
+            if b0 == 0xF4 && b1 >= 0x90 {
+                return false;
+            }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn decode_escape_step(
+    input: &[u8],
+    i: usize,
+    end: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize, AnsiDecodeError>
+    requires { i < end × end ≤ length input.now × specs.no-nul out.old }
+    ensures ok { (next : ℕ) → result ≡ Ok next → i < next × next ≤ end × specs.no-nul out.new }
+    ensures err { (e : specs.AnsiDecodeError) → result ≡ Err e → specs.no-nul out.new }
+{
+    let esc = input[i];
+    let after = i + 1;
+    if let Some(simple) = simple_escape(esc) {
+        push_non_nul(out, simple)?;
+        return Ok(after);
+    }
+    if esc == b'c' {
+        if after >= end {
+            return Err(AnsiDecodeError::InvalidSyntax);
+        }
+        let ch = input[after];
+        if ch > 0x7F {
+            return Err(AnsiDecodeError::UnsupportedEscape);
+        }
+        let ctrl = if ch == b'?' { 127u8 } else { ch & 31 };
+        push_non_nul(out, ctrl)?;
+        return Ok(after + 1);
+    }
+    if let Some(first_oct) = oct_val(esc) {
+        let (val, next) = decode_oct_digits(input, after, end, first_oct);
+        push_non_nul(out, (val & 0xFF) as u8)?;
+        return Ok(next);
+    }
+    if esc == b'x' {
+        let Some((val, next)) = decode_hex_digits(input, after, end, 2) else {
+            return Err(AnsiDecodeError::InvalidSyntax);
+        };
+        push_non_nul(out, (val & 0xFF) as u8)?;
+        return Ok(next);
+    }
+    if esc == b'u' {
+        let Some((val, next)) = decode_hex_digits(input, after, end, 4) else {
+            return Err(AnsiDecodeError::InvalidSyntax);
+        };
+        push_utf8_scalar(out, val)?;
+        return Ok(next);
+    }
+    if esc == b'U' {
+        let Some((val, next)) = decode_hex_digits(input, after, end, 8) else {
+            return Err(AnsiDecodeError::InvalidSyntax);
+        };
+        push_utf8_scalar(out, val)?;
+        return Ok(next);
+    }
+    Err(AnsiDecodeError::UnsupportedEscape)
+}
+
+/// Total ANSI-C `$'...'` byte decoder.
+/// Proves termination, strict `$'...'` syntax validation, and zero NUL bytes in any `Ok` output.
+pub fn decode_ansi_c(input: &[u8]) -> Result<Vec<u8>, AnsiDecodeError>
+    ensures syntax {
+        specs.has-ansi-delims input.now ≡ false → result ≡ Err specs.AnsiDecodeError.InvalidSyntax
+    }
+    ensures no_nul_out {
+        (v : List ℕ) → result ≡ Ok v → specs.no-nul v
+    }
+{
+    if input.len() < 3 || input[0] != b'$' || input[1] != b'\'' || input[input.len() - 1] != b'\'' {
+        return Err(AnsiDecodeError::InvalidSyntax);
+    }
+    let end = input.len() - 1;
+    let mut i: usize = 2;
+    let mut out: Vec<u8> = Vec::new();
+    while i < end {
+        let b = input[i];
+        if b == b'\\' {
+            if i + 1 >= end {
+                return Err(AnsiDecodeError::InvalidSyntax);
+            }
+            i = decode_escape_step(input, i + 1, end, &mut out)?;
+        } else {
+            push_non_nul(&mut out, b)?;
+            i += 1;
+        }
+    }
+    if !is_valid_utf8_bytes(&out) {
+        return Err(AnsiDecodeError::NonUtf8);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lexical Path Normalizer & Segment Idempotence
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum PathNormError {
+    NotAbsolute = 0,
+    ContainsNul = 1,
+}
+
+impl Model for PathNormError {
+    ghost Value = { specs.PathNormError };
+    ghost NotAbsolute = { specs.PathNormError.NotAbsolute };
+    ghost ContainsNul = { specs.PathNormError.ContainsNul };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub enum PathSeg {
+    Empty,
+    Dot,
+    DotDot,
+    Name(u32),
+}
+
+impl Model for PathSeg {
+    ghost Value = { specs.PathSeg };
+    ghost Empty = { specs.PathSeg.Empty };
+    ghost Dot = { specs.PathSeg.Dot };
+    ghost DotDot = { specs.PathSeg.DotDot };
+    ghost Name = { specs.PathSeg.Name };
+}
+
+/// Total lexical path segment reducer.
+/// Proven in `proofs/Lib.antt` to be idempotent (`thm_norm_segs_idempotent`).
+pub fn normalize_path_segments(segs: &[PathSeg]) -> Vec<u32>
+    ensures { result ≡ specs.norm-segs segs.now }
+{
+    let mut stack: Vec<u32> = Vec::new();
+    for &seg in segs {
+        match seg {
+            PathSeg::Empty | PathSeg::Dot => {}
+            PathSeg::DotDot => {
+                let _ = stack.pop();
+            }
+            PathSeg::Name(id) => {
+                stack.push(id);
+            }
+        }
+    }
+    stack
+}
+
+fn contains_nul_byte(xs: &[u8]) -> bool
+    ensures { result ≡ specs.list-contains-zero xs.now }
+{
+    for &b in xs {
+        if b == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Total byte-level lexical normalizer for absolute POSIX paths.
+pub fn normalize_lexical_path(input: &[u8]) -> Result<Vec<u8>, PathNormError>
+    ensures abs_req {
+        specs.path-has-leading-slash input.now ≡ false → result ≡ Err specs.PathNormError.NotAbsolute
+    }
+    ensures nul_req {
+        specs.path-has-leading-slash input.now ≡ true →
+        specs.list-contains-zero input.now ≡ true →
+        result ≡ Err specs.PathNormError.ContainsNul
+    }
+{
+    if input.len() == 0 || input[0] != b'/' {
+        return Err(PathNormError::NotAbsolute);
+    }
+    if contains_nul_byte(input) {
+        return Err(PathNormError::ContainsNul);
+    }
+    let mut starts: Vec<usize> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    let n = input.len();
+    let mut i: usize = 0;
+    while i < n {
+        if input[i] == b'/' {
+            i += 1;
+            continue;
+        }
+        let seg_start = i;
+        i += 1;
+        while i < n && input[i] != b'/' {
+            i += 1;
+        }
+        let seg_len = i - seg_start;
+        if seg_len == 1 && input[seg_start] == b'.' {
+            // skip `.`
+        } else if seg_len == 2 && input[seg_start] == b'.' && input[seg_start + 1] == b'.' {
+            let _ = starts.pop();
+            let _ = ends.pop();
+        } else {
+            starts.push(seg_start);
+            ends.push(i);
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if starts.len() == 0 {
+        out.push(b'/');
+        return Ok(out);
+    }
+    let mut k: usize = 0;
+    while k < starts.len() && k < ends.len() {
+        out.push(b'/');
+        let s = starts[k];
+        let e = ends[k];
+        let mut p = s;
+        while p < e && p < n {
+            out.push(input[p]);
+            p += 1;
+        }
+        k += 1;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Managed Tool, Wrapper Option, Cargo, Env & Npm Classifiers
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum ManagedTool {
+    Unknown = 0,
+    Env = 1,
+    Command = 2,
+    Exec = 3,
+    Nohup = 4,
+    Timeout = 5,
+    Nice = 6,
+    Stdbuf = 7,
+    Setsid = 8,
+    Shell = 9,
+    Python = 10,
+    Npm = 11,
+    Cargo = 12,
+    Cd = 13,
+    Pushd = 14,
+    Popd = 15,
+    Eval = 16,
+    Builtin = 17,
+    Trap = 18,
+    Source = 19,
+}
+
+impl Model for ManagedTool {
+    ghost Value = { specs.ManagedTool };
+    ghost Unknown = { specs.ManagedTool.Unknown };
+    ghost Env = { specs.ManagedTool.Env };
+    ghost Command = { specs.ManagedTool.Command };
+    ghost Exec = { specs.ManagedTool.Exec };
+    ghost Nohup = { specs.ManagedTool.Nohup };
+    ghost Timeout = { specs.ManagedTool.Timeout };
+    ghost Nice = { specs.ManagedTool.Nice };
+    ghost Stdbuf = { specs.ManagedTool.Stdbuf };
+    ghost Setsid = { specs.ManagedTool.Setsid };
+    ghost Shell = { specs.ManagedTool.Shell };
+    ghost Python = { specs.ManagedTool.Python };
+    ghost Npm = { specs.ManagedTool.Npm };
+    ghost Cargo = { specs.ManagedTool.Cargo };
+    ghost Cd = { specs.ManagedTool.Cd };
+    ghost Pushd = { specs.ManagedTool.Pushd };
+    ghost Popd = { specs.ManagedTool.Popd };
+    ghost Eval = { specs.ManagedTool.Eval };
+    ghost Builtin = { specs.ManagedTool.Builtin };
+    ghost Trap = { specs.ManagedTool.Trap };
+    ghost Source = { specs.ManagedTool.Source };
+}
+
+pub fn decode_managed_tool(tag: u8) -> Option<ManagedTool> {
+    match tag {
+        0 => Some(ManagedTool::Unknown),
+        1 => Some(ManagedTool::Env),
+        2 => Some(ManagedTool::Command),
+        3 => Some(ManagedTool::Exec),
+        4 => Some(ManagedTool::Nohup),
+        5 => Some(ManagedTool::Timeout),
+        6 => Some(ManagedTool::Nice),
+        7 => Some(ManagedTool::Stdbuf),
+        8 => Some(ManagedTool::Setsid),
+        9 => Some(ManagedTool::Shell),
+        10 => Some(ManagedTool::Python),
+        11 => Some(ManagedTool::Npm),
+        12 => Some(ManagedTool::Cargo),
+        13 => Some(ManagedTool::Cd),
+        14 => Some(ManagedTool::Pushd),
+        15 => Some(ManagedTool::Popd),
+        16 => Some(ManagedTool::Eval),
+        17 => Some(ManagedTool::Builtin),
+        18 => Some(ManagedTool::Trap),
+        19 => Some(ManagedTool::Source),
+        _ => None,
+    }
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum WrapperOption {
+    EndOfOptions = 0,
+    Positional = 1,
+    Flag1 = 2,
+    Flag2 = 3,
+    EnvAssign = 4,
+    EnvSplit1 = 5,
+    EnvSplit2 = 6,
+    EnvChdir1 = 7,
+    EnvChdir2 = 8,
+    CommandQuery = 9,
+    ShellCommandFlag = 10,
+    ShellStdinFlag = 11,
+    ShellCommandAndStdinFlag = 12,
+    ShellOptWithOperand = 13,
+    PythonCommandInline = 14,
+    PythonCommandNext = 15,
+    PythonModuleInline = 16,
+    PythonModuleNext = 17,
+    NpmPrefixInline = 18,
+    NpmPrefixNext = 19,
+    UnknownFlag = 20,
+}
+
+impl Model for WrapperOption {
+    ghost Value = { specs.WrapperOption };
+    ghost EndOfOptions = { specs.WrapperOption.EndOfOptions };
+    ghost Positional = { specs.WrapperOption.Positional };
+    ghost Flag1 = { specs.WrapperOption.Flag1 };
+    ghost Flag2 = { specs.WrapperOption.Flag2 };
+    ghost EnvAssign = { specs.WrapperOption.EnvAssign };
+    ghost EnvSplit1 = { specs.WrapperOption.EnvSplit1 };
+    ghost EnvSplit2 = { specs.WrapperOption.EnvSplit2 };
+    ghost EnvChdir1 = { specs.WrapperOption.EnvChdir1 };
+    ghost EnvChdir2 = { specs.WrapperOption.EnvChdir2 };
+    ghost CommandQuery = { specs.WrapperOption.CommandQuery };
+    ghost ShellCommandFlag = { specs.WrapperOption.ShellCommandFlag };
+    ghost ShellStdinFlag = { specs.WrapperOption.ShellStdinFlag };
+    ghost ShellCommandAndStdinFlag = { specs.WrapperOption.ShellCommandAndStdinFlag };
+    ghost ShellOptWithOperand = { specs.WrapperOption.ShellOptWithOperand };
+    ghost PythonCommandInline = { specs.WrapperOption.PythonCommandInline };
+    ghost PythonCommandNext = { specs.WrapperOption.PythonCommandNext };
+    ghost PythonModuleInline = { specs.WrapperOption.PythonModuleInline };
+    ghost PythonModuleNext = { specs.WrapperOption.PythonModuleNext };
+    ghost NpmPrefixInline = { specs.WrapperOption.NpmPrefixInline };
+    ghost NpmPrefixNext = { specs.WrapperOption.NpmPrefixNext };
+    ghost UnknownFlag = { specs.WrapperOption.UnknownFlag };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum CargoArgClass {
+    DisqualifyingFlag1 = 0,
+    DisqualifyingFlag2 = 1,
+    SafeGlobalFlag1 = 2,
+    SafeGlobalFlag2 = 3,
+    AliasTest = 4,
+    AliasBuild = 5,
+    AliasCheck = 6,
+    AliasRun = 7,
+    Positional = 8,
+}
+
+impl Model for CargoArgClass {
+    ghost Value = { specs.CargoArgClass };
+    ghost DisqualifyingFlag1 = { specs.CargoArgClass.DisqualifyingFlag1 };
+    ghost DisqualifyingFlag2 = { specs.CargoArgClass.DisqualifyingFlag2 };
+    ghost SafeGlobalFlag1 = { specs.CargoArgClass.SafeGlobalFlag1 };
+    ghost SafeGlobalFlag2 = { specs.CargoArgClass.SafeGlobalFlag2 };
+    ghost AliasTest = { specs.CargoArgClass.AliasTest };
+    ghost AliasBuild = { specs.CargoArgClass.AliasBuild };
+    ghost AliasCheck = { specs.CargoArgClass.AliasCheck };
+    ghost AliasRun = { specs.CargoArgClass.AliasRun };
+    ghost Positional = { specs.CargoArgClass.Positional };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum EnvAssignClass {
+    NotAssign = 0,
+    NormalAssign = 1,
+    CargoAlias = 2,
+    ShellHookEnv = 3,
+}
+
+impl Model for EnvAssignClass {
+    ghost Value = { specs.EnvAssignClass };
+    ghost NotAssign = { specs.EnvAssignClass.NotAssign };
+    ghost NormalAssign = { specs.EnvAssignClass.NormalAssign };
+    ghost CargoAlias = { specs.EnvAssignClass.CargoAlias };
+    ghost ShellHookEnv = { specs.EnvAssignClass.ShellHookEnv };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum NpmSubcommand {
+    Other = 0,
+    Test = 1,
+    Run = 2,
+}
+
+impl Model for NpmSubcommand {
+    ghost Value = { specs.NpmSubcommand };
+    ghost Other = { specs.NpmSubcommand.Other };
+    ghost Test = { specs.NpmSubcommand.Test };
+    ghost Run = { specs.NpmSubcommand.Run };
+}
+
+fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn starts_with_bytes(a: &[u8], prefix: &[u8]) -> bool {
+    if a.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if a[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn all_digits(xs: &[u8], start: usize) -> bool {
+    if start >= xs.len() {
+        return false;
+    }
+    let mut i = start;
+    while i < xs.len() {
+        if xs[i] < b'0' || xs[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn all_byte(xs: &[u8], start: usize, ch: u8) -> bool {
+    if start >= xs.len() {
+        return false;
+    }
+    let mut i = start;
+    while i < xs.len() {
+        if xs[i] != ch {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn has_byte(xs: &[u8], ch: u8) -> bool {
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if xs[i] == ch {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_python_program(name: &[u8]) -> bool {
+    if eq_bytes(name, b"python") || eq_bytes(name, b"python3") {
+        return true;
+    }
+    starts_with_bytes(name, b"python3.") && all_digits(name, 8)
+}
+
+pub fn classify_managed_tool(name: &[u8]) -> ManagedTool {
+    if eq_bytes(name, b"env") {
+        return ManagedTool::Env;
+    }
+    if eq_bytes(name, b"command") {
+        return ManagedTool::Command;
+    }
+    if eq_bytes(name, b"exec") {
+        return ManagedTool::Exec;
+    }
+    if eq_bytes(name, b"nohup") {
+        return ManagedTool::Nohup;
+    }
+    if eq_bytes(name, b"timeout") {
+        return ManagedTool::Timeout;
+    }
+    if eq_bytes(name, b"nice") {
+        return ManagedTool::Nice;
+    }
+    if eq_bytes(name, b"stdbuf") {
+        return ManagedTool::Stdbuf;
+    }
+    if eq_bytes(name, b"setsid") {
+        return ManagedTool::Setsid;
+    }
+    if eq_bytes(name, b"sh")
+        || eq_bytes(name, b"bash")
+        || eq_bytes(name, b"dash")
+        || eq_bytes(name, b"zsh")
+    {
+        return ManagedTool::Shell;
+    }
+    if is_python_program(name) {
+        return ManagedTool::Python;
+    }
+    if eq_bytes(name, b"npm") {
+        return ManagedTool::Npm;
+    }
+    if eq_bytes(name, b"cargo") {
+        return ManagedTool::Cargo;
+    }
+    if eq_bytes(name, b"cd") {
+        return ManagedTool::Cd;
+    }
+    if eq_bytes(name, b"pushd") {
+        return ManagedTool::Pushd;
+    }
+    if eq_bytes(name, b"popd") {
+        return ManagedTool::Popd;
+    }
+    if eq_bytes(name, b"eval") {
+        return ManagedTool::Eval;
+    }
+    if eq_bytes(name, b"builtin") {
+        return ManagedTool::Builtin;
+    }
+    if eq_bytes(name, b"trap") {
+        return ManagedTool::Trap;
+    }
+    if eq_bytes(name, b"source") || eq_bytes(name, b".") {
+        return ManagedTool::Source;
+    }
+    ManagedTool::Unknown
+}
+
+fn classify_env_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") {
+        return WrapperOption::EndOfOptions;
+    }
+    if eq_bytes(arg, b"-")
+        || eq_bytes(arg, b"-i")
+        || eq_bytes(arg, b"--ignore-environment")
+        || eq_bytes(arg, b"-0")
+        || eq_bytes(arg, b"--null")
+        || eq_bytes(arg, b"-v")
+        || eq_bytes(arg, b"--debug")
+    {
+        return WrapperOption::Flag1;
+    }
+    if eq_bytes(arg, b"-u") || eq_bytes(arg, b"--unset") {
+        return WrapperOption::Flag2;
+    }
+    if starts_with_bytes(arg, b"--unset=") {
+        return WrapperOption::Flag1;
+    }
+    if eq_bytes(arg, b"-C") || eq_bytes(arg, b"--chdir") {
+        return WrapperOption::EnvChdir2;
+    }
+    if starts_with_bytes(arg, b"--chdir=") {
+        return WrapperOption::EnvChdir1;
+    }
+    if eq_bytes(arg, b"-S") || eq_bytes(arg, b"--split-string") {
+        return WrapperOption::EnvSplit2;
+    }
+    if starts_with_bytes(arg, b"--split-string=") {
+        return WrapperOption::EnvSplit1;
+    }
+    if arg.len() >= 2 && arg[0] == b'-' && arg[1] != b'-' {
+        return classify_env_short_cluster(arg);
+    }
+    if arg.len() > 0 && arg[0] == b'-' {
+        return WrapperOption::UnknownFlag;
+    }
+    if has_byte(arg, b'=') {
+        WrapperOption::EnvAssign
+    } else {
+        WrapperOption::Positional
+    }
+}
+
+fn classify_env_short_cluster(arg: &[u8]) -> WrapperOption
+    requires { length arg.now ≥ 2 }
+{
+    let mut i: usize = 1;
+    while i < arg.len() {
+        let ch = arg[i];
+        if ch == b'i' || ch == b'0' || ch == b'v' {
+            i += 1;
+        } else if ch == b'u' {
+            return if i + 1 < arg.len() {
+                WrapperOption::Flag1
+            } else {
+                WrapperOption::Flag2
+            };
+        } else if ch == b'C' {
+            return if i + 1 < arg.len() {
+                WrapperOption::EnvChdir1
+            } else {
+                WrapperOption::EnvChdir2
+            };
+        } else if ch == b'S' {
+            return if i + 1 < arg.len() {
+                WrapperOption::EnvSplit1
+            } else {
+                WrapperOption::EnvSplit2
+            };
+        } else {
+            return WrapperOption::UnknownFlag;
+        }
+    }
+    WrapperOption::Flag1
+}
+
+fn is_shell_short_flag(ch: u8) -> bool {
+    ch == b'c'
+        || ch == b's'
+        || ch == b'l'
+        || ch == b'e'
+        || ch == b'x'
+        || ch == b'u'
+        || ch == b'v'
+        || ch == b'i'
+        || ch == b'r'
+        || ch == b'f'
+        || ch == b'h'
+        || ch == b'm'
+        || ch == b'n'
+        || ch == b'p'
+        || ch == b'a'
+        || ch == b'b'
+        || ch == b'k'
+        || ch == b't'
+        || ch == b'B'
+        || ch == b'C'
+        || ch == b'H'
+        || ch == b'P'
+        || ch == b'T'
+        || ch == b'E'
+}
+
+fn classify_shell_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") || eq_bytes(arg, b"-") {
+        return WrapperOption::EndOfOptions;
+    }
+    if eq_bytes(arg, b"-o") || eq_bytes(arg, b"+o") || eq_bytes(arg, b"-O") || eq_bytes(arg, b"+O")
+    {
+        return WrapperOption::ShellOptWithOperand;
+    }
+    if eq_bytes(arg, b"--rcfile") || eq_bytes(arg, b"--init-file") {
+        return WrapperOption::Flag2;
+    }
+    if eq_bytes(arg, b"--norc")
+        || eq_bytes(arg, b"--noprofile")
+        || eq_bytes(arg, b"--login")
+        || eq_bytes(arg, b"--posix")
+        || eq_bytes(arg, b"--restricted")
+        || eq_bytes(arg, b"--interactive")
+        || eq_bytes(arg, b"--verbose")
+        || eq_bytes(arg, b"--noediting")
+        || eq_bytes(arg, b"--debugger")
+        || eq_bytes(arg, b"--no-rcs")
+    {
+        return WrapperOption::Flag1;
+    }
+    if arg.len() >= 2 && (arg[0] == b'-' || arg[0] == b'+') && arg[1] != b'-' {
+        let is_plus = arg[0] == b'+';
+        let mut has_c = false;
+        let mut has_s = false;
+        let mut i: usize = 1;
+        while i < arg.len() {
+            let ch = arg[i];
+            if !is_shell_short_flag(ch) {
+                return WrapperOption::UnknownFlag;
+            }
+            if !is_plus && ch == b'c' {
+                has_c = true;
+            }
+            if !is_plus && ch == b's' {
+                has_s = true;
+            }
+            i += 1;
+        }
+        if has_c && has_s {
+            return WrapperOption::ShellCommandAndStdinFlag;
+        }
+        if has_c {
+            return WrapperOption::ShellCommandFlag;
+        }
+        if has_s {
+            return WrapperOption::ShellStdinFlag;
+        }
+        return WrapperOption::Flag1;
+    }
+    if arg.len() > 0 && (arg[0] == b'-' || arg[0] == b'+') {
+        return WrapperOption::UnknownFlag;
+    }
+    WrapperOption::Positional
+}
+
+fn is_python_bool_flag(ch: u8) -> bool {
+    ch == b'u'
+        || ch == b'B'
+        || ch == b'I'
+        || ch == b'E'
+        || ch == b's'
+        || ch == b'S'
+        || ch == b'O'
+        || ch == b'q'
+        || ch == b'b'
+        || ch == b'v'
+        || ch == b'd'
+        || ch == b'P'
+        || ch == b'i'
+        || ch == b'x'
+        || ch == b'R'
+}
+
+fn classify_python_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") {
+        return WrapperOption::EndOfOptions;
+    }
+    if eq_bytes(arg, b"-") {
+        return WrapperOption::Positional;
+    }
+    if arg.len() == 0 || arg[0] != b'-' {
+        return WrapperOption::Positional;
+    }
+    if arg.len() >= 2 && arg[1] == b'-' {
+        return WrapperOption::UnknownFlag;
+    }
+    let mut i: usize = 1;
+    while i < arg.len() {
+        let ch = arg[i];
+        if is_python_bool_flag(ch) {
+            i += 1;
+        } else if ch == b'W' || ch == b'X' {
+            return if i + 1 < arg.len() {
+                WrapperOption::Flag1
+            } else {
+                WrapperOption::Flag2
+            };
+        } else if ch == b'c' {
+            return if i + 1 < arg.len() {
+                WrapperOption::PythonCommandInline
+            } else {
+                WrapperOption::PythonCommandNext
+            };
+        } else if ch == b'm' {
+            return if i + 1 < arg.len() {
+                WrapperOption::PythonModuleInline
+            } else {
+                WrapperOption::PythonModuleNext
+            };
+        } else {
+            return WrapperOption::UnknownFlag;
+        }
+    }
+    WrapperOption::Flag1
+}
+
+fn classify_npm_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") {
+        return WrapperOption::EndOfOptions;
+    }
+    if eq_bytes(arg, b"--prefix") || eq_bytes(arg, b"-C") {
+        return WrapperOption::NpmPrefixNext;
+    }
+    if starts_with_bytes(arg, b"--prefix=") || starts_with_bytes(arg, b"-C=") {
+        return WrapperOption::NpmPrefixInline;
+    }
+    if eq_bytes(arg, b"--silent")
+        || eq_bytes(arg, b"-s")
+        || eq_bytes(arg, b"--quiet")
+        || eq_bytes(arg, b"-q")
+        || eq_bytes(arg, b"--verbose")
+        || eq_bytes(arg, b"--no-audit")
+        || eq_bytes(arg, b"--no-fund")
+        || eq_bytes(arg, b"--if-present")
+        || eq_bytes(arg, b"--workspaces")
+        || eq_bytes(arg, b"-ws")
+        || starts_with_bytes(arg, b"--loglevel=")
+        || starts_with_bytes(arg, b"--workspace=")
+        || starts_with_bytes(arg, b"--registry=")
+    {
+        return WrapperOption::Flag1;
+    }
+    if eq_bytes(arg, b"--workspace")
+        || eq_bytes(arg, b"-w")
+        || eq_bytes(arg, b"--loglevel")
+        || eq_bytes(arg, b"--registry")
+    {
+        return WrapperOption::Flag2;
+    }
+    if arg.len() > 0 && arg[0] == b'-' {
+        return WrapperOption::UnknownFlag;
+    }
+    WrapperOption::Positional
+}
+
+fn classify_timeout_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") {
+        return WrapperOption::EndOfOptions;
+    }
+    if eq_bytes(arg, b"--preserve-status")
+        || eq_bytes(arg, b"--foreground")
+        || eq_bytes(arg, b"--verbose")
+        || starts_with_bytes(arg, b"--kill-after=")
+        || starts_with_bytes(arg, b"--signal=")
+    {
+        return WrapperOption::Flag1;
+    }
+    if eq_bytes(arg, b"--kill-after") || eq_bytes(arg, b"--signal") {
+        return WrapperOption::Flag2;
+    }
+    if arg.len() >= 2 && arg[0] == b'-' && arg[1] != b'-' {
+        let mut i: usize = 1;
+        while i < arg.len() {
+            let ch = arg[i];
+            if ch == b'v' {
+                i += 1;
+            } else if ch == b'k' || ch == b's' {
+                return if i + 1 < arg.len() {
+                    WrapperOption::Flag1
+                } else {
+                    WrapperOption::Flag2
+                };
+            } else {
+                return WrapperOption::UnknownFlag;
+            }
+        }
+        return WrapperOption::Flag1;
+    }
+    if arg.len() > 0 && arg[0] == b'-' {
+        return WrapperOption::UnknownFlag;
+    }
+    WrapperOption::Positional
+}
+
+fn classify_nice_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") {
+        return WrapperOption::EndOfOptions;
+    }
+    if eq_bytes(arg, b"-n") || eq_bytes(arg, b"--adjustment") {
+        return WrapperOption::Flag2;
+    }
+    if starts_with_bytes(arg, b"--adjustment=") {
+        return WrapperOption::Flag1;
+    }
+    if arg.len() >= 3 && arg[0] == b'-' && arg[1] == b'n' {
+        return WrapperOption::Flag1;
+    }
+    if arg.len() >= 2 && arg[0] == b'-' && all_digits(arg, 1) {
+        return WrapperOption::Flag1;
+    }
+    if arg.len() > 0 && arg[0] == b'-' {
+        return WrapperOption::UnknownFlag;
+    }
+    WrapperOption::Positional
+}
+
+fn classify_exec_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") {
+        return WrapperOption::EndOfOptions;
+    }
+    if arg.len() >= 2 && arg[0] == b'-' && arg[1] != b'-' {
+        let mut i: usize = 1;
+        while i < arg.len() {
+            let ch = arg[i];
+            if ch == b'c' || ch == b'l' {
+                i += 1;
+            } else if ch == b'a' {
+                return if i + 1 < arg.len() {
+                    WrapperOption::Flag1
+                } else {
+                    WrapperOption::Flag2
+                };
+            } else {
+                return WrapperOption::UnknownFlag;
+            }
+        }
+        return WrapperOption::Flag1;
+    }
+    if arg.len() > 0 && arg[0] == b'-' {
+        return WrapperOption::UnknownFlag;
+    }
+    WrapperOption::Positional
+}
+
+fn classify_setsid_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") {
+        return WrapperOption::EndOfOptions;
+    }
+    if eq_bytes(arg, b"--ctty") || eq_bytes(arg, b"--fork") || eq_bytes(arg, b"--wait") {
+        return WrapperOption::Flag1;
+    }
+    if arg.len() >= 2 && arg[0] == b'-' && arg[1] != b'-' {
+        let mut i: usize = 1;
+        while i < arg.len() {
+            let ch = arg[i];
+            if ch == b'c' || ch == b'f' || ch == b'w' {
+                i += 1;
+            } else {
+                return WrapperOption::UnknownFlag;
+            }
+        }
+        return WrapperOption::Flag1;
+    }
+    if arg.len() > 0 && arg[0] == b'-' {
+        return WrapperOption::UnknownFlag;
+    }
+    WrapperOption::Positional
+}
+
+fn classify_stdbuf_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") {
+        return WrapperOption::EndOfOptions;
+    }
+    if eq_bytes(arg, b"-i")
+        || eq_bytes(arg, b"-o")
+        || eq_bytes(arg, b"-e")
+        || eq_bytes(arg, b"--input")
+        || eq_bytes(arg, b"--output")
+        || eq_bytes(arg, b"--error")
+    {
+        return WrapperOption::Flag2;
+    }
+    if starts_with_bytes(arg, b"--input=")
+        || starts_with_bytes(arg, b"--output=")
+        || starts_with_bytes(arg, b"--error=")
+        || (arg.len() >= 3 && arg[0] == b'-' && (arg[1] == b'i' || arg[1] == b'o' || arg[1] == b'e'))
+    {
+        return WrapperOption::Flag1;
+    }
+    if arg.len() > 0 && arg[0] == b'-' {
+        return WrapperOption::UnknownFlag;
+    }
+    WrapperOption::Positional
+}
+
+fn classify_command_option(arg: &[u8]) -> WrapperOption {
+    if eq_bytes(arg, b"--") {
+        return WrapperOption::EndOfOptions;
+    }
+    if arg.len() >= 2 && arg[0] == b'-' && arg[1] != b'-' {
+        let mut is_query = false;
+        let mut i: usize = 1;
+        while i < arg.len() {
+            let ch = arg[i];
+            if ch == b'p' {
+                i += 1;
+            } else if ch == b'v' || ch == b'V' {
+                is_query = true;
+                i += 1;
+            } else {
+                return WrapperOption::UnknownFlag;
+            }
+        }
+        return if is_query {
+            WrapperOption::CommandQuery
+        } else {
+            WrapperOption::Flag1
+        };
+    }
+    if arg.len() > 0 && arg[0] == b'-' {
+        return WrapperOption::UnknownFlag;
+    }
+    WrapperOption::Positional
+}
+
+pub fn classify_wrapper_option(tool: ManagedTool, arg: &[u8]) -> WrapperOption {
+    match tool {
+        ManagedTool::Env => classify_env_option(arg),
+        ManagedTool::Command => classify_command_option(arg),
+        ManagedTool::Exec => classify_exec_option(arg),
+        ManagedTool::Nohup => {
+            if eq_bytes(arg, b"--") {
+                WrapperOption::EndOfOptions
+            } else if arg.len() > 0 && arg[0] == b'-' {
+                WrapperOption::UnknownFlag
+            } else {
+                WrapperOption::Positional
+            }
+        }
+        ManagedTool::Timeout => classify_timeout_option(arg),
+        ManagedTool::Nice => classify_nice_option(arg),
+        ManagedTool::Stdbuf => classify_stdbuf_option(arg),
+        ManagedTool::Setsid => classify_setsid_option(arg),
+        ManagedTool::Shell => classify_shell_option(arg),
+        ManagedTool::Python => classify_python_option(arg),
+        ManagedTool::Npm => classify_npm_option(arg),
+        _ => WrapperOption::Positional,
+    }
+}
+
+pub fn classify_cargo_arg(arg: &[u8]) -> CargoArgClass {
+    if eq_bytes(arg, b"--config")
+        || eq_bytes(arg, b"--manifest-path")
+        || eq_bytes(arg, b"-C")
+        || eq_bytes(arg, b"-Z")
+    {
+        return CargoArgClass::DisqualifyingFlag2;
+    }
+    if starts_with_bytes(arg, b"--config=")
+        || starts_with_bytes(arg, b"--manifest-path=")
+        || (arg.len() >= 3 && arg[0] == b'-' && (arg[1] == b'C' || arg[1] == b'Z'))
+    {
+        return CargoArgClass::DisqualifyingFlag1;
+    }
+    if eq_bytes(arg, b"--color") || eq_bytes(arg, b"--target-dir") {
+        return CargoArgClass::SafeGlobalFlag2;
+    }
+    if (arg.len() >= 2 && arg[0] == b'+')
+        || eq_bytes(arg, b"--locked")
+        || eq_bytes(arg, b"--offline")
+        || eq_bytes(arg, b"--frozen")
+        || eq_bytes(arg, b"--quiet")
+        || eq_bytes(arg, b"--verbose")
+        || (arg.len() >= 2 && arg[0] == b'-' && all_byte(arg, 1, b'v'))
+        || (arg.len() >= 2 && arg[0] == b'-' && all_byte(arg, 1, b'q'))
+        || starts_with_bytes(arg, b"--color=")
+        || starts_with_bytes(arg, b"--target-dir=")
+    {
+        return CargoArgClass::SafeGlobalFlag1;
+    }
+    if eq_bytes(arg, b"t") {
+        return CargoArgClass::AliasTest;
+    }
+    if eq_bytes(arg, b"b") {
+        return CargoArgClass::AliasBuild;
+    }
+    if eq_bytes(arg, b"c") {
+        return CargoArgClass::AliasCheck;
+    }
+    if eq_bytes(arg, b"r") {
+        return CargoArgClass::AliasRun;
+    }
+    CargoArgClass::Positional
+}
+
+pub fn classify_env_assignment(arg: &[u8]) -> EnvAssignClass {
+    if !has_byte(arg, b'=') {
+        return EnvAssignClass::NotAssign;
+    }
+    if starts_with_bytes(arg, b"CARGO_ALIAS_") {
+        return EnvAssignClass::CargoAlias;
+    }
+    if starts_with_bytes(arg, b"BASH_ENV=") || starts_with_bytes(arg, b"ENV=") {
+        return EnvAssignClass::ShellHookEnv;
+    }
+    EnvAssignClass::NormalAssign
+}
+
+pub fn classify_npm_subcommand(arg: &[u8]) -> NpmSubcommand {
+    if eq_bytes(arg, b"test") || eq_bytes(arg, b"t") || eq_bytes(arg, b"tst") {
+        return NpmSubcommand::Test;
+    }
+    if eq_bytes(arg, b"run")
+        || eq_bytes(arg, b"run-script")
+        || eq_bytes(arg, b"rum")
+        || eq_bytes(arg, b"urn")
+    {
+        return NpmSubcommand::Run;
+    }
+    NpmSubcommand::Other
+}
+
+// ---------------------------------------------------------------------------
+// 4. Command Evaluation Verdict (Core Theorems 1 & 2)
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Drop)]
+pub struct CommandEvalFacts {
+    pub raw_matches_allow: bool,
+    pub raw_matches_skip_source: bool,
+    pub normalized_matches_entry: bool,
+    pub has_cargo_disqualifying_flag: bool,
+    pub has_cargo_alias_env: bool,
+    pub is_managed_tool: bool,
+    pub has_unknown_flag: bool,
+    pub has_dynamic_expansion: bool,
+    pub has_multiple_stdin_redirects: bool,
+    pub has_non_stdin_fd_decoy: bool,
+    pub has_shell_control_bypass: bool,
+    pub strict_unresolved: bool,
+}
+
+impl Model for CommandEvalFacts {
+    ghost Value = { specs.CommandEvalFacts };
+    ghost CommandEvalFacts = {
+        λ raw_matches_allow raw_matches_skip_source normalized_matches_entry
+          has_cargo_disqualifying_flag has_cargo_alias_env is_managed_tool
+          has_unknown_flag has_dynamic_expansion has_multiple_stdin_redirects
+          has_non_stdin_fd_decoy has_shell_control_bypass strict_unresolved.
+        record {
+            raw_matches_allow = raw_matches_allow;
+            raw_matches_skip_source = raw_matches_skip_source;
+            normalized_matches_entry = normalized_matches_entry;
+            has_cargo_disqualifying_flag = has_cargo_disqualifying_flag;
+            has_cargo_alias_env = has_cargo_alias_env;
+            is_managed_tool = is_managed_tool;
+            has_unknown_flag = has_unknown_flag;
+            has_dynamic_expansion = has_dynamic_expansion;
+            has_multiple_stdin_redirects = has_multiple_stdin_redirects;
+            has_non_stdin_fd_decoy = has_non_stdin_fd_decoy;
+            has_shell_control_bypass = has_shell_control_bypass;
+            strict_unresolved = strict_unresolved;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum CommandVerdict {
+    Allow = 0,
+    AllowSkipSource = 1,
+    DenyEntry = 2,
+    DenyUnresolved = 3,
+    Unresolved = 4,
+    NoMatch = 5,
+}
+
+impl Model for CommandVerdict {
+    ghost Value = { specs.CommandVerdict };
+    ghost Allow = { specs.CommandVerdict.Allow };
+    ghost AllowSkipSource = { specs.CommandVerdict.AllowSkipSource };
+    ghost DenyEntry = { specs.CommandVerdict.DenyEntry };
+    ghost DenyUnresolved = { specs.CommandVerdict.DenyUnresolved };
+    ghost Unresolved = { specs.CommandVerdict.Unresolved };
+    ghost NoMatch = { specs.CommandVerdict.NoMatch };
+}
+
+pub fn decide_command_verdict(facts: CommandEvalFacts) -> CommandVerdict
+    ensures { result ≡ specs.decide-command-verdict facts }
+{
+    let allow_blocked = facts.has_cargo_disqualifying_flag || facts.has_cargo_alias_env;
+    let unresolved = facts.has_unknown_flag
+        || facts.has_dynamic_expansion
+        || facts.has_multiple_stdin_redirects
+        || facts.has_non_stdin_fd_decoy
+        || facts.has_shell_control_bypass;
+    let effective_allow = facts.raw_matches_allow && !allow_blocked && !unresolved;
+    if facts.normalized_matches_entry && !effective_allow {
+        return CommandVerdict::DenyEntry;
+    }
+    if effective_allow {
+        if facts.raw_matches_skip_source {
+            return CommandVerdict::AllowSkipSource;
+        }
+        return CommandVerdict::Allow;
+    }
+    if unresolved {
+        if facts.strict_unresolved {
+            return CommandVerdict::DenyUnresolved;
+        }
+        return CommandVerdict::Unresolved;
+    }
+    CommandVerdict::NoMatch
+}
+
+// ---------------------------------------------------------------------------
+// 5. Session Store Ownership & Isolation (Core Theorem 3)
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum SessionHost {
+    Codex = 0,
+    OpenCode = 1,
+}
+
+impl Model for SessionHost {
+    ghost Value = { specs.SessionHost };
+    ghost Codex = { specs.SessionHost.Codex };
+    ghost OpenCode = { specs.SessionHost.OpenCode };
+}
+
+pub fn decode_session_host(tag: u8) -> Option<SessionHost> {
+    match tag {
+        0 => Some(SessionHost::Codex),
+        1 => Some(SessionHost::OpenCode),
+        _ => None,
+    }
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct SessionAdmissionFacts {
+    pub host: SessionHost,
+    pub store_has_codex_bindings: bool,
+    pub binding_found: bool,
+    pub binding_ended: bool,
+    pub directory_matches: bool,
+    pub workspace_matches: bool,
+    pub cross_tree_or_inherited: bool,
+    pub has_agent_id: bool,
+    pub has_rules: bool,
+    pub has_policy: bool,
+    pub has_unsupported_workspace: bool,
+}
+
+impl Model for SessionAdmissionFacts {
+    ghost Value = { specs.SessionAdmissionFacts };
+    ghost SessionAdmissionFacts = {
+        λ host store_has_codex_bindings binding_found binding_ended
+          directory_matches workspace_matches cross_tree_or_inherited
+          has_agent_id has_rules has_policy has_unsupported_workspace.
+        record {
+            host = host;
+            store_has_codex_bindings = store_has_codex_bindings;
+            binding_found = binding_found;
+            binding_ended = binding_ended;
+            directory_matches = directory_matches;
+            workspace_matches = workspace_matches;
+            cross_tree_or_inherited = cross_tree_or_inherited;
+            has_agent_id = has_agent_id;
+            has_rules = has_rules;
+            has_policy = has_policy;
+            has_unsupported_workspace = has_unsupported_workspace;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum SessionAdmission {
+    AllowUnrestricted = 0,
+    EvaluatePolicy = 1,
+    SkipUnselected = 2,
+    DenyEnded = 3,
+    DenyLocationMismatch = 4,
+    DenyCrossTree = 5,
+    DenySubagent = 6,
+    DenyUnbound = 7,
+    DenyCorruptBinding = 8,
+}
+
+impl Model for SessionAdmission {
+    ghost Value = { specs.SessionAdmission };
+    ghost AllowUnrestricted = { specs.SessionAdmission.AllowUnrestricted };
+    ghost EvaluatePolicy = { specs.SessionAdmission.EvaluatePolicy };
+    ghost SkipUnselected = { specs.SessionAdmission.SkipUnselected };
+    ghost DenyEnded = { specs.SessionAdmission.DenyEnded };
+    ghost DenyLocationMismatch = { specs.SessionAdmission.DenyLocationMismatch };
+    ghost DenyCrossTree = { specs.SessionAdmission.DenyCrossTree };
+    ghost DenySubagent = { specs.SessionAdmission.DenySubagent };
+    ghost DenyUnbound = { specs.SessionAdmission.DenyUnbound };
+    ghost DenyCorruptBinding = { specs.SessionAdmission.DenyCorruptBinding };
+}
+
+pub fn decide_session_admission(facts: SessionAdmissionFacts) -> SessionAdmission
+    ensures { result ≡ specs.decide-session-admission facts }
+{
+    if facts.has_agent_id {
+        return SessionAdmission::DenySubagent;
+    }
+    if facts.cross_tree_or_inherited {
+        return SessionAdmission::DenyCrossTree;
+    }
+    if !facts.binding_found {
+        return match facts.host {
+            SessionHost::Codex => SessionAdmission::SkipUnselected,
+            SessionHost::OpenCode => SessionAdmission::DenyUnbound,
+        };
+    }
+    if facts.binding_ended {
+        return SessionAdmission::DenyEnded;
+    }
+    if facts.has_unsupported_workspace || (facts.has_rules != facts.has_policy) {
+        return SessionAdmission::DenyCorruptBinding;
+    }
+    if !facts.directory_matches || !facts.workspace_matches {
+        return SessionAdmission::DenyLocationMismatch;
+    }
+    if facts.has_policy {
+        SessionAdmission::EvaluatePolicy
+    } else {
+        SessionAdmission::AllowUnrestricted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[partial]
+    fn ansi_c_and_path_normalization_work() {
+        let decoded = decode_ansi_c(b"$'\\x63\\141\\u0072go'").unwrap();
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded[0], b'c');
+        assert_eq!(decoded[1], b'a');
+        assert_eq!(decoded[2], b'r');
+        assert_eq!(decoded[3], b'g');
+        assert_eq!(decoded[4], b'o');
+        assert!(decode_ansi_c(b"$'a\\0b'").is_err());
+        assert!(decode_ansi_c(b"plain").is_err());
+
+        let segs = [
+            PathSeg::Empty,
+            PathSeg::Name(1),
+            PathSeg::Dot,
+            PathSeg::Name(2),
+            PathSeg::DotDot,
+            PathSeg::Name(3),
+        ];
+        let norm = normalize_path_segments(&segs);
+        assert_eq!(norm.len(), 2);
+        assert_eq!(norm[0], 1);
+        assert_eq!(norm[1], 3);
+
+        let p = normalize_lexical_path(b"/a//b/.././c/").unwrap();
+        assert_eq!(p.len(), 4);
+        assert_eq!(p[0], b'/');
+        assert_eq!(p[1], b'a');
+        assert_eq!(p[2], b'/');
+        assert_eq!(p[3], b'c');
+        assert!(normalize_lexical_path(b"rel/path").is_err());
+        assert!(normalize_lexical_path(b"/a\0b").is_err());
+    }
+
+    #[test]
+    #[partial]
+    fn wrappers_cargo_and_verdicts_enforce_security_laws() {
+        assert_eq!(classify_managed_tool(b"python3.14") as u8, ManagedTool::Python as u8);
+        assert_eq!(classify_wrapper_option(ManagedTool::Shell, b"--norc") as u8, WrapperOption::Flag1 as u8);
+        assert_eq!(classify_wrapper_option(ManagedTool::Shell, b"+e") as u8, WrapperOption::Flag1 as u8);
+        assert_eq!(classify_wrapper_option(ManagedTool::Python, b"-uBc") as u8, WrapperOption::PythonCommandNext as u8);
+        assert_eq!(classify_wrapper_option(ManagedTool::Timeout, b"-sKILL") as u8, WrapperOption::Flag1 as u8);
+        assert_eq!(classify_cargo_arg(b"-C.") as u8, CargoArgClass::DisqualifyingFlag1 as u8);
+        assert_eq!(classify_cargo_arg(b"--config") as u8, CargoArgClass::DisqualifyingFlag2 as u8);
+        assert_eq!(classify_env_assignment(b"CARGO_ALIAS_X=test") as u8, EnvAssignClass::CargoAlias as u8);
+        assert_eq!(classify_npm_subcommand(b"tst") as u8, NpmSubcommand::Test as u8);
+
+        let bypass = CommandEvalFacts {
+            raw_matches_allow: true,
+            raw_matches_skip_source: false,
+            normalized_matches_entry: true,
+            has_cargo_disqualifying_flag: true,
+            has_cargo_alias_env: false,
+            is_managed_tool: true,
+            has_unknown_flag: false,
+            has_dynamic_expansion: false,
+            has_multiple_stdin_redirects: false,
+            has_non_stdin_fd_decoy: false,
+            has_shell_control_bypass: false,
+            strict_unresolved: true,
+        };
+        assert_eq!(decide_command_verdict(bypass) as u8, CommandVerdict::DenyEntry as u8);
+
+        let subagent = SessionAdmissionFacts {
+            host: SessionHost::Codex,
+            store_has_codex_bindings: true,
+            binding_found: true,
+            binding_ended: false,
+            directory_matches: true,
+            workspace_matches: true,
+            cross_tree_or_inherited: false,
+            has_agent_id: true,
+            has_rules: true,
+            has_policy: true,
+            has_unsupported_workspace: false,
+        };
+        assert_eq!(decide_session_admission(subagent) as u8, SessionAdmission::DenySubagent as u8);
+    }
+}

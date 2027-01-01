@@ -19,6 +19,11 @@ use crate::decisions::message_protocol::{
     ReceiptStatus, ReconcileFacts, ReconcileVerdict, SendOutcome, TerminateReason, TicketBatchPlan,
     TimelineState,
 };
+use crate::decisions::policy_kernel::{
+    self, AnsiDecodeError, CargoArgClass, CommandEvalFacts, CommandVerdict, EnvAssignClass,
+    ManagedTool, NpmSubcommand, PathNormError, PathSeg, SessionAdmission, SessionAdmissionFacts,
+    WrapperOption,
+};
 use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -733,6 +738,129 @@ pub fn decide_feedback_session_event(
             )
         },
         codec::dec_feedback_action,
+    )
+}
+
+// ── //policy_kernel runtime entrypoints (`0x40..=0x49`) ──────────────────────
+
+pub fn decode_ansi_c(
+    input: &[u8],
+) -> Result<Result<Vec<u8>, AnsiDecodeError>, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(3 + input.len());
+    codec::enc_decode_ansi_c(&mut req, input)?;
+    eval_global(
+        "decode_ansi_c",
+        &req,
+        || policy_kernel::decode_ansi_c(input),
+        codec::dec_ansi_result,
+    )
+}
+
+pub fn normalize_path_segments(segs: &[PathSeg]) -> Result<Vec<u32>, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(3 + segs.len() * 5);
+    codec::enc_normalize_path_segments(&mut req, segs)?;
+    eval_global(
+        "normalize_path_segments",
+        &req,
+        || policy_kernel::normalize_path_segments(segs),
+        codec::dec_path_segments,
+    )
+}
+
+pub fn normalize_lexical_path(
+    input: &[u8],
+) -> Result<Result<Vec<u8>, PathNormError>, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(3 + input.len());
+    codec::enc_normalize_lexical_path(&mut req, input)?;
+    eval_global(
+        "normalize_lexical_path",
+        &req,
+        || policy_kernel::normalize_lexical_path(input),
+        codec::dec_lexical_path_result,
+    )
+}
+
+pub fn classify_managed_tool(name: &[u8]) -> Result<ManagedTool, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(3 + name.len());
+    codec::enc_classify_managed_tool(&mut req, name)?;
+    eval_global(
+        "classify_managed_tool",
+        &req,
+        || policy_kernel::classify_managed_tool(name),
+        codec::dec_managed_tool,
+    )
+}
+
+pub fn classify_wrapper_option(
+    tool: ManagedTool,
+    arg: &[u8],
+) -> Result<WrapperOption, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(4 + arg.len());
+    codec::enc_classify_wrapper_option(&mut req, tool, arg)?;
+    eval_global(
+        "classify_wrapper_option",
+        &req,
+        || policy_kernel::classify_wrapper_option(tool, arg),
+        codec::dec_wrapper_option,
+    )
+}
+
+pub fn classify_cargo_arg(arg: &[u8]) -> Result<CargoArgClass, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(3 + arg.len());
+    codec::enc_classify_cargo_arg(&mut req, arg)?;
+    eval_global(
+        "classify_cargo_arg",
+        &req,
+        || policy_kernel::classify_cargo_arg(arg),
+        codec::dec_cargo_arg_class,
+    )
+}
+
+pub fn classify_env_assignment(arg: &[u8]) -> Result<EnvAssignClass, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(3 + arg.len());
+    codec::enc_classify_env_assignment(&mut req, arg)?;
+    eval_global(
+        "classify_env_assignment",
+        &req,
+        || policy_kernel::classify_env_assignment(arg),
+        codec::dec_env_assign_class,
+    )
+}
+
+pub fn decide_command_verdict(
+    facts: CommandEvalFacts,
+) -> Result<CommandVerdict, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(13);
+    codec::enc_decide_command_verdict(&mut req, facts);
+    eval_global(
+        "decide_command_verdict",
+        &req,
+        || policy_kernel::decide_command_verdict(facts),
+        codec::dec_command_verdict,
+    )
+}
+
+pub fn decide_session_admission(
+    facts: SessionAdmissionFacts,
+) -> Result<SessionAdmission, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(12);
+    codec::enc_decide_session_admission(&mut req, facts);
+    eval_global(
+        "decide_session_admission",
+        &req,
+        || policy_kernel::decide_session_admission(facts),
+        codec::dec_session_admission,
+    )
+}
+
+pub fn classify_npm_subcommand(arg: &[u8]) -> Result<NpmSubcommand, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(3 + arg.len());
+    codec::enc_classify_npm_subcommand(&mut req, arg)?;
+    eval_global(
+        "classify_npm_subcommand",
+        &req,
+        || policy_kernel::classify_npm_subcommand(arg),
+        codec::dec_npm_subcommand,
     )
 }
 

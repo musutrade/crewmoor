@@ -1,0 +1,279 @@
+-- Formal specifications for CrewMoor policy_kernel (CMRA v2):
+-- ANSI-C decoding invariants, lexical path normalization & idempotence,
+-- getopt wrapper/interpreter/Cargo/env classification, Cargo allow guard,
+-- Deny-before-Allow fail-closed verdict law, and session_store ownership isolation.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use None, Option, Some, ◌≢◌, ◌≡◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub not-b : Bool → Bool
+not-b b = cond b false true
+
+abbrev pub and-b : Bool → Bool → Bool
+and-b a b = cond a b false
+
+abbrev pub or-b : Bool → Bool → Bool
+or-b a b = cond a true b
+
+-- ---------------------------------------------------------------------------
+-- 1. ANSI-C Byte Decoder Spec & No-NUL Predicate
+-- ---------------------------------------------------------------------------
+
+pub data AnsiDecodeError : Type 0 where
+  InvalidSyntax : AnsiDecodeError
+  NulForbidden : AnsiDecodeError
+  NonUtf8 : AnsiDecodeError
+  UnsupportedEscape : AnsiDecodeError
+
+abbrev pub no-nul : List ℕ → Type 0
+no-nul xs = (i : ℕ) → get_elem? xs i ≢ Some 0
+
+abbrev pub get-byte : List ℕ → ℕ → ℕ
+get-byte xs i =
+  elim (get_elem? xs i) [
+    None ↦ 0
+  | Some b ↦ b
+  ]
+
+abbrev pub has-ansi-delims : List ℕ → Bool
+has-ansi-delims xs =
+  cond (ltb (length xs) 3)
+    false
+    (cond (eqb (get-byte xs 0) 36)
+      (cond (eqb (get-byte xs 1) 39)
+        (eqb (get-byte xs (length xs - 1)) 39)
+        false)
+      false)
+
+-- ---------------------------------------------------------------------------
+-- 2. Lexical Path Normalization & Segment Idempotence Spec
+-- ---------------------------------------------------------------------------
+
+pub data PathNormError : Type 0 where
+  NotAbsolute : PathNormError
+  ContainsNul : PathNormError
+
+pub data PathSeg : Type 0 where
+  Empty : PathSeg
+  Dot : PathSeg
+  DotDot : PathSeg
+  Name : ℕ → PathSeg
+
+abbrev pub pop-last : List ℕ → List ℕ
+pop-last xs = take (length xs - 1) xs
+
+abbrev pub step-seg : List ℕ → PathSeg → List ℕ
+step-seg acc PathSeg.Empty = acc
+step-seg acc PathSeg.Dot = acc
+step-seg acc PathSeg.DotDot = pop-last acc
+step-seg acc (PathSeg.Name id) = acc ++ [ id ]
+
+abbrev pub norm-segs-acc : List ℕ → List PathSeg → List ℕ
+norm-segs-acc acc [] = acc
+norm-segs-acc acc (s ∷ rest) = norm-segs-acc (step-seg acc s) rest
+
+abbrev pub norm-segs : List PathSeg → List ℕ
+norm-segs segs = norm-segs-acc [] segs
+
+abbrev pub wrap-names : List ℕ → List PathSeg
+wrap-names [] = []
+wrap-names (id ∷ rest) = PathSeg.Name id ∷ wrap-names rest
+
+abbrev pub path-has-leading-slash : List ℕ → Bool
+path-has-leading-slash xs =
+  cond (ltb (length xs) 1) false (eqb (get-byte xs 0) 47)
+
+abbrev pub list-contains-zero : List ℕ → Bool
+list-contains-zero [] = false
+list-contains-zero (x ∷ rest) = or-b (eqb x 0) (list-contains-zero rest)
+
+-- ---------------------------------------------------------------------------
+-- 3. Managed Tools, Wrapper Options, Cargo/Env/Npm Classification
+-- ---------------------------------------------------------------------------
+
+pub data ManagedTool : Type 0 where
+  Unknown : ManagedTool
+  Env : ManagedTool
+  Command : ManagedTool
+  Exec : ManagedTool
+  Nohup : ManagedTool
+  Timeout : ManagedTool
+  Nice : ManagedTool
+  Stdbuf : ManagedTool
+  Setsid : ManagedTool
+  Shell : ManagedTool
+  Python : ManagedTool
+  Npm : ManagedTool
+  Cargo : ManagedTool
+  Cd : ManagedTool
+  Pushd : ManagedTool
+  Popd : ManagedTool
+  Eval : ManagedTool
+  Builtin : ManagedTool
+  Trap : ManagedTool
+  Source : ManagedTool
+
+pub data WrapperOption : Type 0 where
+  EndOfOptions : WrapperOption
+  Positional : WrapperOption
+  Flag1 : WrapperOption
+  Flag2 : WrapperOption
+  EnvAssign : WrapperOption
+  EnvSplit1 : WrapperOption
+  EnvSplit2 : WrapperOption
+  EnvChdir1 : WrapperOption
+  EnvChdir2 : WrapperOption
+  CommandQuery : WrapperOption
+  ShellCommandFlag : WrapperOption
+  ShellStdinFlag : WrapperOption
+  ShellCommandAndStdinFlag : WrapperOption
+  ShellOptWithOperand : WrapperOption
+  PythonCommandInline : WrapperOption
+  PythonCommandNext : WrapperOption
+  PythonModuleInline : WrapperOption
+  PythonModuleNext : WrapperOption
+  NpmPrefixInline : WrapperOption
+  NpmPrefixNext : WrapperOption
+  UnknownFlag : WrapperOption
+
+pub data CargoArgClass : Type 0 where
+  DisqualifyingFlag1 : CargoArgClass
+  DisqualifyingFlag2 : CargoArgClass
+  SafeGlobalFlag1 : CargoArgClass
+  SafeGlobalFlag2 : CargoArgClass
+  AliasTest : CargoArgClass
+  AliasBuild : CargoArgClass
+  AliasCheck : CargoArgClass
+  AliasRun : CargoArgClass
+  Positional : CargoArgClass
+
+pub data EnvAssignClass : Type 0 where
+  NotAssign : EnvAssignClass
+  NormalAssign : EnvAssignClass
+  CargoAlias : EnvAssignClass
+  ShellHookEnv : EnvAssignClass
+
+pub data NpmSubcommand : Type 0 where
+  Other : NpmSubcommand
+  Test : NpmSubcommand
+  Run : NpmSubcommand
+
+-- ---------------------------------------------------------------------------
+-- 4. Command Evaluation Verdict (Core Theorems 1 & 2)
+-- ---------------------------------------------------------------------------
+
+pub record CommandEvalFacts : Type 0 where
+  pub raw_matches_allow : Bool
+  pub raw_matches_skip_source : Bool
+  pub normalized_matches_entry : Bool
+  pub has_cargo_disqualifying_flag : Bool
+  pub has_cargo_alias_env : Bool
+  pub is_managed_tool : Bool
+  pub has_unknown_flag : Bool
+  pub has_dynamic_expansion : Bool
+  pub has_multiple_stdin_redirects : Bool
+  pub has_non_stdin_fd_decoy : Bool
+  pub has_shell_control_bypass : Bool
+  pub strict_unresolved : Bool
+
+pub data CommandVerdict : Type 0 where
+  Allow : CommandVerdict
+  AllowSkipSource : CommandVerdict
+  DenyEntry : CommandVerdict
+  DenyUnresolved : CommandVerdict
+  Unresolved : CommandVerdict
+  NoMatch : CommandVerdict
+
+abbrev pub allow-blocked : CommandEvalFacts → Bool
+allow-blocked f =
+  or-b f.has_cargo_disqualifying_flag f.has_cargo_alias_env
+
+abbrev pub unresolved-trigger : CommandEvalFacts → Bool
+unresolved-trigger f =
+  or-b f.has_unknown_flag
+    (or-b f.has_dynamic_expansion
+      (or-b f.has_multiple_stdin_redirects
+        (or-b f.has_non_stdin_fd_decoy f.has_shell_control_bypass)))
+
+abbrev pub effective-allow : CommandEvalFacts → Bool
+effective-allow f =
+  and-b f.raw_matches_allow
+    (and-b (not-b (allow-blocked f)) (not-b (unresolved-trigger f)))
+
+abbrev pub decide-command-verdict : CommandEvalFacts → CommandVerdict
+decide-command-verdict f =
+  cond (and-b f.normalized_matches_entry (not-b (effective-allow f)))
+    CommandVerdict.DenyEntry
+    (cond (effective-allow f)
+      (cond f.raw_matches_skip_source CommandVerdict.AllowSkipSource CommandVerdict.Allow)
+      (cond (unresolved-trigger f)
+        (cond f.strict_unresolved CommandVerdict.DenyUnresolved CommandVerdict.Unresolved)
+        CommandVerdict.NoMatch))
+
+-- ---------------------------------------------------------------------------
+-- 5. Session Ownership & Isolation Invariant (Core Theorem 3)
+-- ---------------------------------------------------------------------------
+
+pub data SessionHost : Type 0 where
+  Codex : SessionHost
+  OpenCode : SessionHost
+
+pub record SessionAdmissionFacts : Type 0 where
+  pub host : SessionHost
+  pub store_has_codex_bindings : Bool
+  pub binding_found : Bool
+  pub binding_ended : Bool
+  pub directory_matches : Bool
+  pub workspace_matches : Bool
+  pub cross_tree_or_inherited : Bool
+  pub has_agent_id : Bool
+  pub has_rules : Bool
+  pub has_policy : Bool
+  pub has_unsupported_workspace : Bool
+
+pub data SessionAdmission : Type 0 where
+  AllowUnrestricted : SessionAdmission
+  EvaluatePolicy : SessionAdmission
+  SkipUnselected : SessionAdmission
+  DenyEnded : SessionAdmission
+  DenyLocationMismatch : SessionAdmission
+  DenyCrossTree : SessionAdmission
+  DenySubagent : SessionAdmission
+  DenyUnbound : SessionAdmission
+  DenyCorruptBinding : SessionAdmission
+
+abbrev pub bool-eq : Bool → Bool → Bool
+bool-eq a b = cond a b (not-b b)
+
+abbrev pub is-codex-host : SessionHost → Bool
+is-codex-host h =
+  elim h [
+    SessionHost.Codex ↦ true
+  | SessionHost.OpenCode ↦ false
+  ]
+
+abbrev pub decide-session-admission : SessionAdmissionFacts → SessionAdmission
+decide-session-admission f =
+  cond f.has_agent_id
+    SessionAdmission.DenySubagent
+    (cond f.cross_tree_or_inherited
+      SessionAdmission.DenyCrossTree
+      (cond (not-b f.binding_found)
+        (cond (is-codex-host f.host)
+          SessionAdmission.SkipUnselected
+          SessionAdmission.DenyUnbound)
+        (cond f.binding_ended
+          SessionAdmission.DenyEnded
+          (cond f.has_unsupported_workspace
+            SessionAdmission.DenyCorruptBinding
+            (cond (not-b (bool-eq f.has_rules f.has_policy))
+              SessionAdmission.DenyCorruptBinding
+              (cond (or-b (not-b f.directory_matches) (not-b f.workspace_matches))
+                SessionAdmission.DenyLocationMismatch
+                (cond f.has_policy
+                  SessionAdmission.EvaluatePolicy
+                  SessionAdmission.AllowUnrestricted)))))))

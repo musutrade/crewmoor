@@ -12,11 +12,17 @@ use crate::decisions::message_protocol::{
     ReceiptCategory, ReceiptStatus, ReconcileFacts, ReconcileVerdict, SendOutcome, TerminateReason,
     TicketBatchPlan, TimelineState,
 };
+use crate::decisions::policy_kernel::{
+    AnsiDecodeError, CargoArgClass, CommandEvalFacts, CommandVerdict, EnvAssignClass, ManagedTool,
+    NpmSubcommand, PathNormError, PathSeg, SessionAdmission, SessionAdmissionFacts, WrapperOption,
+};
 
 pub const REQ_MAGIC: &[u8; 4] = b"CMRA";
 pub const ACK_MAGIC: &[u8; 4] = b"CMRK";
 pub const MAX_FRAME_LEN: usize = 65536;
 pub const MAX_NAME_LEN: usize = 256;
+pub const MAX_POLICY_ARG_LEN: usize = 16384;
+pub const MAX_PATH_SEGS: usize = 1024;
 
 /// Validates and lowercases a 64-hex-character SHA-256 digest string.
 pub fn normalize_sha256(raw: &str) -> Result<String, RattleAuthorityError> {
@@ -146,6 +152,33 @@ impl<'a> Decoder<'a> {
             )));
         }
         Ok(())
+    }
+
+    pub fn take_u16_le(&mut self) -> Result<u16, RattleAuthorityError> {
+        let b0 = self.take_u8()?;
+        let b1 = self.take_u8()?;
+        Ok(u16::from_le_bytes([b0, b1]))
+    }
+
+    pub fn take_u32_le(&mut self) -> Result<u32, RattleAuthorityError> {
+        let b0 = self.take_u8()?;
+        let b1 = self.take_u8()?;
+        let b2 = self.take_u8()?;
+        let b3 = self.take_u8()?;
+        Ok(u32::from_le_bytes([b0, b1, b2, b3]))
+    }
+
+    pub fn take_bytes_u16(&mut self) -> Result<Vec<u8>, RattleAuthorityError> {
+        let len = usize::from(self.take_u16_le()?);
+        let end = self.pos.saturating_add(len);
+        if end > self.buf.len() {
+            return Err(RattleAuthorityError::ProtocolViolation(
+                "truncated byte slice in response payload".into(),
+            ));
+        }
+        let out = self.buf[self.pos..end].to_vec();
+        self.pos = end;
+        Ok(out)
     }
 
     pub fn take_enum<T>(
@@ -638,4 +671,211 @@ pub fn dec_feedback_action(
     d: &mut Decoder<'_>,
 ) -> Result<FeedbackForwardAction, RattleAuthorityError> {
     d.take_enum(FeedbackForwardAction::from_tag, "FeedbackForwardAction")
+}
+
+// ── //policy_kernel encoders & decoders (`0x40..=0x49`) ──────────────────────
+
+fn push_len_bytes(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    max_len: usize,
+    label: &str,
+) -> Result<(), RattleAuthorityError> {
+    if bytes.len() > max_len {
+        return Err(RattleAuthorityError::ProtocolViolation(format!(
+            "{label} exceeds {max_len} bytes ({})",
+            bytes.len()
+        )));
+    }
+    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+pub fn enc_decode_ansi_c(out: &mut Vec<u8>, input: &[u8]) -> Result<(), RattleAuthorityError> {
+    out.push(0x40);
+    push_len_bytes(out, input, MAX_POLICY_ARG_LEN, "ansi_c input")
+}
+
+pub fn enc_normalize_path_segments(
+    out: &mut Vec<u8>,
+    segs: &[PathSeg],
+) -> Result<(), RattleAuthorityError> {
+    if segs.len() > MAX_PATH_SEGS {
+        return Err(RattleAuthorityError::ProtocolViolation(format!(
+            "path segment count exceeds {MAX_PATH_SEGS} ({})",
+            segs.len()
+        )));
+    }
+    out.push(0x41);
+    out.extend_from_slice(&(segs.len() as u16).to_le_bytes());
+    for &seg in segs {
+        enc_path_seg(out, seg);
+    }
+    Ok(())
+}
+
+fn enc_path_seg(out: &mut Vec<u8>, seg: PathSeg) {
+    match seg {
+        PathSeg::Empty => out.push(0),
+        PathSeg::Dot => out.push(1),
+        PathSeg::DotDot => out.push(2),
+        PathSeg::Name(id) => {
+            out.push(3);
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+}
+
+pub fn enc_normalize_lexical_path(
+    out: &mut Vec<u8>,
+    input: &[u8],
+) -> Result<(), RattleAuthorityError> {
+    out.push(0x42);
+    push_len_bytes(out, input, MAX_POLICY_ARG_LEN, "lexical path")
+}
+
+pub fn enc_classify_managed_tool(
+    out: &mut Vec<u8>,
+    name: &[u8],
+) -> Result<(), RattleAuthorityError> {
+    out.push(0x43);
+    push_len_bytes(out, name, MAX_NAME_LEN, "managed tool name")
+}
+
+pub fn enc_classify_wrapper_option(
+    out: &mut Vec<u8>,
+    tool: ManagedTool,
+    arg: &[u8],
+) -> Result<(), RattleAuthorityError> {
+    out.push(0x44);
+    out.push(tool as u8);
+    push_len_bytes(out, arg, MAX_POLICY_ARG_LEN, "wrapper option arg")
+}
+
+pub fn enc_classify_cargo_arg(out: &mut Vec<u8>, arg: &[u8]) -> Result<(), RattleAuthorityError> {
+    out.push(0x45);
+    push_len_bytes(out, arg, MAX_POLICY_ARG_LEN, "cargo arg")
+}
+
+pub fn enc_classify_env_assignment(
+    out: &mut Vec<u8>,
+    arg: &[u8],
+) -> Result<(), RattleAuthorityError> {
+    out.push(0x46);
+    push_len_bytes(out, arg, MAX_POLICY_ARG_LEN, "env assignment")
+}
+
+pub fn enc_decide_command_verdict(out: &mut Vec<u8>, facts: CommandEvalFacts) {
+    out.push(0x47);
+    let flags = [
+        facts.raw_matches_allow,
+        facts.raw_matches_skip_source,
+        facts.normalized_matches_entry,
+        facts.has_cargo_disqualifying_flag,
+        facts.has_cargo_alias_env,
+        facts.is_managed_tool,
+        facts.has_unknown_flag,
+        facts.has_dynamic_expansion,
+        facts.has_multiple_stdin_redirects,
+        facts.has_non_stdin_fd_decoy,
+        facts.has_shell_control_bypass,
+        facts.strict_unresolved,
+    ];
+    for flag in flags {
+        out.push(u8::from(flag));
+    }
+}
+
+pub fn enc_decide_session_admission(out: &mut Vec<u8>, facts: SessionAdmissionFacts) {
+    out.push(0x48);
+    out.push(facts.host as u8);
+    let flags = [
+        facts.store_has_codex_bindings,
+        facts.binding_found,
+        facts.binding_ended,
+        facts.directory_matches,
+        facts.workspace_matches,
+        facts.cross_tree_or_inherited,
+        facts.has_agent_id,
+        facts.has_rules,
+        facts.has_policy,
+        facts.has_unsupported_workspace,
+    ];
+    for flag in flags {
+        out.push(u8::from(flag));
+    }
+}
+
+pub fn enc_classify_npm_subcommand(
+    out: &mut Vec<u8>,
+    arg: &[u8],
+) -> Result<(), RattleAuthorityError> {
+    out.push(0x49);
+    push_len_bytes(out, arg, MAX_NAME_LEN, "npm subcommand")
+}
+
+pub fn dec_ansi_result(
+    d: &mut Decoder<'_>,
+) -> Result<Result<Vec<u8>, AnsiDecodeError>, RattleAuthorityError> {
+    let status = d.take_u8()?;
+    if status == 0 {
+        return Ok(Ok(d.take_bytes_u16()?));
+    }
+    let err = AnsiDecodeError::from_tag(status - 1).ok_or_else(|| {
+        RattleAuthorityError::ProtocolViolation(format!("invalid AnsiDecodeError status {status}"))
+    })?;
+    Ok(Err(err))
+}
+
+pub fn dec_path_segments(d: &mut Decoder<'_>) -> Result<Vec<u32>, RattleAuthorityError> {
+    let count = usize::from(d.take_u16_le()?);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(d.take_u32_le()?);
+    }
+    Ok(out)
+}
+
+pub fn dec_lexical_path_result(
+    d: &mut Decoder<'_>,
+) -> Result<Result<Vec<u8>, PathNormError>, RattleAuthorityError> {
+    let status = d.take_u8()?;
+    if status == 0 {
+        return Ok(Ok(d.take_bytes_u16()?));
+    }
+    let err = PathNormError::from_tag(status - 1).ok_or_else(|| {
+        RattleAuthorityError::ProtocolViolation(format!("invalid PathNormError status {status}"))
+    })?;
+    Ok(Err(err))
+}
+
+pub fn dec_managed_tool(d: &mut Decoder<'_>) -> Result<ManagedTool, RattleAuthorityError> {
+    d.take_enum(ManagedTool::from_tag, "ManagedTool")
+}
+
+pub fn dec_wrapper_option(d: &mut Decoder<'_>) -> Result<WrapperOption, RattleAuthorityError> {
+    d.take_enum(WrapperOption::from_tag, "WrapperOption")
+}
+
+pub fn dec_cargo_arg_class(d: &mut Decoder<'_>) -> Result<CargoArgClass, RattleAuthorityError> {
+    d.take_enum(CargoArgClass::from_tag, "CargoArgClass")
+}
+
+pub fn dec_env_assign_class(d: &mut Decoder<'_>) -> Result<EnvAssignClass, RattleAuthorityError> {
+    d.take_enum(EnvAssignClass::from_tag, "EnvAssignClass")
+}
+
+pub fn dec_command_verdict(d: &mut Decoder<'_>) -> Result<CommandVerdict, RattleAuthorityError> {
+    d.take_enum(CommandVerdict::from_tag, "CommandVerdict")
+}
+
+pub fn dec_session_admission(
+    d: &mut Decoder<'_>,
+) -> Result<SessionAdmission, RattleAuthorityError> {
+    d.take_enum(SessionAdmission::from_tag, "SessionAdmission")
+}
+
+pub fn dec_npm_subcommand(d: &mut Decoder<'_>) -> Result<NpmSubcommand, RattleAuthorityError> {
+    d.take_enum(NpmSubcommand::from_tag, "NpmSubcommand")
 }

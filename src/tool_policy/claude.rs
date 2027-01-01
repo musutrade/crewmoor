@@ -33,6 +33,7 @@ fn claude_document(args: &[String], cwd: &Path, handler: Value) -> Result<Value>
     let object = document
         .as_object_mut()
         .ok_or("Claude --settings must be an object")?;
+    validate_claude_hooks_enabled(object)?;
     validate_claude_environment(object.get("env"))?;
     let hooks = object
         .entry("hooks")
@@ -46,6 +47,15 @@ fn claude_document(args: &[String], cwd: &Path, handler: Value) -> Result<Value>
         .ok_or("Claude PreToolUse must be an array")?;
     entries.push(json!({"matcher":"^Bash$","hooks":[handler]}));
     Ok(document)
+}
+fn validate_claude_hooks_enabled(object: &serde_json::Map<String, Value>) -> Result<()> {
+    if object.contains_key("disableAllHooks") || object.contains_key("allowManagedHooksOnly") {
+        return Err(
+            "Claude settings cannot set disableAllHooks or allowManagedHooksOnly on a guarded role"
+                .into(),
+        );
+    }
+    Ok(())
 }
 fn validate_claude_environment(value: Option<&Value>) -> Result<()> {
     if let Some(value) = value {

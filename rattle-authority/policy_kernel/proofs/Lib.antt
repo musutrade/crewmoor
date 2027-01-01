@@ -1,0 +1,184 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_front, drop_next, take_next
+from Rattle.policy_kernel.specs use
+    AnsiDecodeError, CommandEvalFacts, CommandVerdict, PathNormError, PathSeg,
+    SessionAdmission, SessionAdmissionFacts, SessionHost,
+    allow-blocked, decide-command-verdict, decide-session-admission,
+    effective-allow, has-ansi-delims, list-contains-zero, no-nul,
+    norm-segs, norm-segs-acc, path-has-leading-slash, pop-last,
+    step-seg, unresolved-trigger, wrap-names
+from RattleGenerated.Prelude use Bool, List, [], false, inl, inr, length, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths
+from std.List use append-nil, append_assoc
+from std.Path use sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, at_back, at_front, at_bound)
+
+-- ===========================================================================
+-- 1. Lexical Path Segment Normalization Idempotence Theorem
+-- ===========================================================================
+
+pub norm-segs-wrap-append :
+    (acc : List ℕ) (xs : List ℕ) →
+    norm-segs-acc acc (wrap-names xs) ≡ acc ++ xs
+norm-segs-wrap-append acc [] = sym (append-nil acc)
+norm-segs-wrap-append acc (x ∷ xs) =
+    norm-segs-wrap-append (acc ++ [ x ]) xs ∙ append_assoc acc [ x ] xs
+
+pub thm_norm_segs_idempotent :
+    (segs : List PathSeg) →
+    norm-segs (wrap-names (norm-segs segs)) ≡ norm-segs segs
+thm_norm_segs_idempotent segs = norm-segs-wrap-append [] (norm-segs segs)
+
+-- ===========================================================================
+-- 2. Core Theorem 1: Cargo Allow Guard
+--    Any raw argv carrying --config/--manifest-path/-C/-Z or CARGO_ALIAS_*
+--    can NEVER evaluate to Allow or AllowSkipSource; global-flag stripping
+--    for `entries` can NEVER widen `allow` matching.
+-- ===========================================================================
+
+pub thm_cargo_disqualifying_flag_never_allows :
+    (f : CommandEvalFacts) →
+    f.has_cargo_disqualifying_flag ≡ true →
+    (decide-command-verdict f ≢ CommandVerdict.Allow)
+    × (decide-command-verdict f ≢ CommandVerdict.AllowSkipSource)
+thm_cargo_disqualifying_flag_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_cargo_alias_env_never_allows :
+    (f : CommandEvalFacts) →
+    f.has_cargo_alias_env ≡ true →
+    (decide-command-verdict f ≢ CommandVerdict.Allow)
+    × (decide-command-verdict f ≢ CommandVerdict.AllowSkipSource)
+thm_cargo_alias_env_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_global_strip_never_widens_allow :
+    (f : CommandEvalFacts) →
+    f.raw_matches_allow ≡ false →
+    (decide-command-verdict f ≢ CommandVerdict.Allow)
+    × (decide-command-verdict f ≢ CommandVerdict.AllowSkipSource)
+thm_global_strip_never_widens_allow f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_cargo_disqualifying_with_entry_always_denies :
+    (f : CommandEvalFacts) →
+    f.normalized_matches_entry ≡ true →
+    f.has_cargo_disqualifying_flag ≡ true →
+    decide-command-verdict f ≡ CommandVerdict.DenyEntry
+thm_cargo_disqualifying_with_entry_always_denies f he hd = grind_qf only (he, hd)
+
+-- ===========================================================================
+-- 3. Core Theorem 2: Deny-Before-Allow / Fail-Closed Boundary
+--    Unknown flags, dynamic expansion, multiple stdin redirects, non-stdin fd
+--    decoys, or shell control bypasses NEVER silently return NoMatch or Allow.
+-- ===========================================================================
+
+pub thm_unknown_flag_never_no_match_or_allow :
+    (f : CommandEvalFacts) →
+    f.has_unknown_flag ≡ true →
+    (decide-command-verdict f ≢ CommandVerdict.NoMatch)
+    × (decide-command-verdict f ≢ CommandVerdict.Allow)
+    × (decide-command-verdict f ≢ CommandVerdict.AllowSkipSource)
+thm_unknown_flag_never_no_match_or_allow f h =
+    (grind_qf only (h), grind_qf only (h), grind_qf only (h))
+
+pub thm_dynamic_expansion_never_no_match_or_allow :
+    (f : CommandEvalFacts) →
+    f.has_dynamic_expansion ≡ true →
+    (decide-command-verdict f ≢ CommandVerdict.NoMatch)
+    × (decide-command-verdict f ≢ CommandVerdict.Allow)
+    × (decide-command-verdict f ≢ CommandVerdict.AllowSkipSource)
+thm_dynamic_expansion_never_no_match_or_allow f h =
+    (grind_qf only (h), grind_qf only (h), grind_qf only (h))
+
+pub thm_multi_stdin_redirect_never_no_match_or_allow :
+    (f : CommandEvalFacts) →
+    f.has_multiple_stdin_redirects ≡ true →
+    (decide-command-verdict f ≢ CommandVerdict.NoMatch)
+    × (decide-command-verdict f ≢ CommandVerdict.Allow)
+    × (decide-command-verdict f ≢ CommandVerdict.AllowSkipSource)
+thm_multi_stdin_redirect_never_no_match_or_allow f h =
+    (grind_qf only (h), grind_qf only (h), grind_qf only (h))
+
+pub thm_non_stdin_fd_decoy_never_no_match_or_allow :
+    (f : CommandEvalFacts) →
+    f.has_non_stdin_fd_decoy ≡ true →
+    (decide-command-verdict f ≢ CommandVerdict.NoMatch)
+    × (decide-command-verdict f ≢ CommandVerdict.Allow)
+    × (decide-command-verdict f ≢ CommandVerdict.AllowSkipSource)
+thm_non_stdin_fd_decoy_never_no_match_or_allow f h =
+    (grind_qf only (h), grind_qf only (h), grind_qf only (h))
+
+pub thm_shell_control_bypass_never_no_match_or_allow :
+    (f : CommandEvalFacts) →
+    f.has_shell_control_bypass ≡ true →
+    (decide-command-verdict f ≢ CommandVerdict.NoMatch)
+    × (decide-command-verdict f ≢ CommandVerdict.Allow)
+    × (decide-command-verdict f ≢ CommandVerdict.AllowSkipSource)
+thm_shell_control_bypass_never_no_match_or_allow f h =
+    (grind_qf only (h), grind_qf only (h), grind_qf only (h))
+
+pub thm_strict_unresolved_always_denies :
+    (f : CommandEvalFacts) →
+    f.strict_unresolved ≡ true →
+    unresolved-trigger f ≡ true →
+    (decide-command-verdict f ≡ CommandVerdict.DenyEntry)
+    ⊎ (decide-command-verdict f ≡ CommandVerdict.DenyUnresolved)
+thm_strict_unresolved_always_denies f hs hu =
+    elim f.normalized_matches_entry as (λ m.
+        (f.normalized_matches_entry ≡ m) →
+        (decide-command-verdict f ≡ CommandVerdict.DenyEntry)
+        ⊎ (decide-command-verdict f ≡ CommandVerdict.DenyUnresolved)) [
+      true ↦ λ hm. inl (grind_qf only (hs, hu, hm))
+    | false ↦ λ hm. inr (grind_qf only (hs, hu, hm))
+    ] refl
+
+-- ===========================================================================
+-- 4. Core Theorem 3: Session Ownership & Isolation Invariant
+--    Ended (tombstone), directory/workspace mismatch, cross-tree inheritance,
+--    subagent (`agent_id != null`), or corrupt policy binding NEVER allows.
+-- ===========================================================================
+
+pub thm_ended_session_never_allows :
+    (f : SessionAdmissionFacts) →
+    f.binding_ended ≡ true →
+    (decide-session-admission f ≢ SessionAdmission.AllowUnrestricted)
+    × (decide-session-admission f ≢ SessionAdmission.EvaluatePolicy)
+thm_ended_session_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_directory_mismatch_never_allows :
+    (f : SessionAdmissionFacts) →
+    f.directory_matches ≡ false →
+    (decide-session-admission f ≢ SessionAdmission.AllowUnrestricted)
+    × (decide-session-admission f ≢ SessionAdmission.EvaluatePolicy)
+thm_directory_mismatch_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_workspace_mismatch_never_allows :
+    (f : SessionAdmissionFacts) →
+    f.workspace_matches ≡ false →
+    (decide-session-admission f ≢ SessionAdmission.AllowUnrestricted)
+    × (decide-session-admission f ≢ SessionAdmission.EvaluatePolicy)
+thm_workspace_mismatch_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_cross_tree_inheritance_never_allows :
+    (f : SessionAdmissionFacts) →
+    f.cross_tree_or_inherited ≡ true →
+    (decide-session-admission f ≢ SessionAdmission.AllowUnrestricted)
+    × (decide-session-admission f ≢ SessionAdmission.EvaluatePolicy)
+thm_cross_tree_inheritance_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_subagent_never_allows :
+    (f : SessionAdmissionFacts) →
+    f.has_agent_id ≡ true →
+    (decide-session-admission f ≢ SessionAdmission.AllowUnrestricted)
+    × (decide-session-admission f ≢ SessionAdmission.EvaluatePolicy)
+thm_subagent_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_incomplete_policy_never_allows :
+    (f : SessionAdmissionFacts) →
+    f.has_rules ≢ f.has_policy →
+    (decide-session-admission f ≢ SessionAdmission.AllowUnrestricted)
+    × (decide-session-admission f ≢ SessionAdmission.EvaluatePolicy)
+thm_incomplete_policy_never_allows f h = (grind_qf only (h), grind_qf only (h))

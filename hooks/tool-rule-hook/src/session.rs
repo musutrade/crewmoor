@@ -1,15 +1,19 @@
 //! Explicit controller-owned bindings. Native tool calls only read this store.
 
-use crate::{Policy, Result, hook};
+use crate::{
+    Policy, Result, authority, hook,
+    policy_kernel::{SessionAdmission, SessionAdmissionFacts, SessionHost},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Verifier {
@@ -94,25 +98,42 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 fn existing_mode(path: &Path) -> Result<u32> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(meta.permissions().mode() & 0o777),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(
+                    "atomic destination must be a regular file; symlinks are forbidden".into(),
+                );
+            }
+            Ok((meta.permissions().mode() & 0o644) | 0o600)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0o600),
         Err(error) => Err(error.into()),
     }
 }
 fn mutate(root: &Path, operation: impl FnOnce(&mut Store) -> Result<Value>) -> Result<Value> {
     crate::absolute(root)?;
-    fs::create_dir_all(root)?;
+    ensure_private_dir(root)?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
         .open(root.join("bindings.lock"))?;
+    let _ = lock.set_permissions(fs::Permissions::from_mode(0o600));
     lock.lock()?;
     let mut store = read(root)?;
     let result = operation(&mut store)?;
     publish(root, &store)?;
     Ok(result)
+}
+fn ensure_private_dir(root: &Path) -> Result<()> {
+    let existed = root.exists();
+    fs::create_dir_all(root)?;
+    if !existed {
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 fn publish(root: &Path, store: &Store) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(store)?;
@@ -225,29 +246,67 @@ pub fn resolve(root: &Path, scope: &str, event: &Value) -> Result<Binding> {
         .ok_or("native calling session missing")?;
     let store = read(root)?;
     let identity = key("opencode", scope, session)?;
-    let binding=store.bindings.get(&identity).ok_or("native session is unbound; trusted controller must bind this exact session; no parent inheritance")?;
-    validate_store_key(&identity, binding)?;
-    validate_opencode_binding(binding)?;
-    check_location(binding, event)?;
-    Ok(binding.clone())
+    let binding = store.bindings.get(&identity);
+    if let Some(binding) = binding {
+        validate_store_key(&identity, binding)?;
+    }
+    let facts = opencode_facts(binding, event);
+    let admission = authority::decide_session_admission(facts)?;
+    apply_opencode_admission(admission, binding)
 }
-fn validate_opencode_binding(binding: &Binding) -> Result<()> {
-    if binding.ended {
-        return Err("native session binding has ended; start a new bound session".into());
+fn opencode_facts(binding: Option<&Binding>, event: &Value) -> SessionAdmissionFacts {
+    let Some(b) = binding else {
+        return SessionAdmissionFacts {
+            host: SessionHost::OpenCode,
+            store_has_codex_bindings: false,
+            binding_found: false,
+            binding_ended: false,
+            directory_matches: false,
+            workspace_matches: false,
+            cross_tree_or_inherited: false,
+            has_agent_id: false,
+            has_rules: false,
+            has_policy: false,
+            has_unsupported_workspace: false,
+        };
+    };
+    SessionAdmissionFacts {
+        host: SessionHost::OpenCode,
+        store_has_codex_bindings: false,
+        binding_found: true,
+        binding_ended: b.ended,
+        directory_matches: b.directory.is_absolute()
+            && event["directory"].as_str() == b.directory.to_str(),
+        workspace_matches: event["workspace"].as_str() == b.workspace.as_deref(),
+        cross_tree_or_inherited: false,
+        has_agent_id: false,
+        has_rules: b.rules.is_some(),
+        has_policy: b.policy.is_some(),
+        has_unsupported_workspace: false,
     }
-    if binding.rules.is_some() != binding.policy.is_some() {
-        return Err("stored OpenCode rule selection and policy snapshot are incomplete".into());
-    }
-    crate::absolute(&binding.directory)
 }
-fn check_location(binding: &Binding, event: &Value) -> Result<()> {
-    if event["directory"].as_str() != binding.directory.to_str() {
-        return Err("native session directory differs from bound location".into());
+fn apply_opencode_admission(
+    admission: SessionAdmission,
+    binding: Option<&Binding>,
+) -> Result<Binding> {
+    match admission {
+        SessionAdmission::AllowUnrestricted | SessionAdmission::EvaluatePolicy => Ok(binding
+            .ok_or("native session is unbound")?
+            .clone()),
+        SessionAdmission::DenyEnded => {
+            Err("native session binding has ended; start a new bound session".into())
+        }
+        SessionAdmission::DenyLocationMismatch => {
+            Err("native session directory or workspace differs from bound location".into())
+        }
+        SessionAdmission::DenyCorruptBinding => {
+            Err("stored OpenCode rule selection and policy snapshot are incomplete".into())
+        }
+        _ => Err(
+            "native session is unbound; trusted controller must bind this exact session; no parent inheritance"
+                .into(),
+        ),
     }
-    if event["workspace"].as_str() != binding.workspace.as_deref() {
-        return Err("native session workspace differs from bound location".into());
-    }
-    Ok(())
 }
 impl Verifier {
     fn validate(&self) -> Result<()> {
@@ -295,16 +354,12 @@ impl CodexBindings {
             .any(|key| key.starts_with("[\"codex\","))
     }
     pub(crate) fn resolve(&self, event: &Value) -> Result<Option<Binding>> {
-        let (tree, caller) = codex_caller(event)?;
-        let Some(binding) = self.0.bindings.get(&key("codex", tree, caller)?) else {
-            return if self.contains_tree(tree)? {
-                Err("native Codex caller is unbound in a selected tree; bind this exact caller; no parent or sibling inheritance".into())
-            } else {
-                Ok(None)
-            };
-        };
-        validate_codex_binding(binding)?;
-        Ok(Some(binding.clone()))
+        let (tree, caller, event_has_agent_id) = codex_caller(event)?;
+        let binding = self.0.bindings.get(&key("codex", tree, caller)?);
+        let in_tree = binding.is_none() && self.contains_tree(tree)?;
+        let facts = codex_facts(!self.is_empty(), binding, in_tree, event_has_agent_id);
+        let admission = authority::decide_session_admission(facts)?;
+        apply_codex_admission(admission, binding)
     }
     fn contains_tree(&self, tree: &str) -> Result<bool> {
         for (identity, binding) in &self.0.bindings {
@@ -315,34 +370,82 @@ impl CodexBindings {
         Ok(false)
     }
 }
-fn codex_caller(event: &Value) -> Result<(&str, &str)> {
+fn codex_facts(
+    has_bindings: bool,
+    binding: Option<&Binding>,
+    in_tree: bool,
+    event_has_agent_id: bool,
+) -> SessionAdmissionFacts {
+    let Some(b) = binding else {
+        return SessionAdmissionFacts {
+            host: SessionHost::Codex,
+            store_has_codex_bindings: has_bindings,
+            binding_found: false,
+            binding_ended: false,
+            directory_matches: true,
+            workspace_matches: true,
+            cross_tree_or_inherited: in_tree,
+            has_agent_id: false,
+            has_rules: false,
+            has_policy: false,
+            has_unsupported_workspace: false,
+        };
+    };
+    SessionAdmissionFacts {
+        host: SessionHost::Codex,
+        store_has_codex_bindings: has_bindings,
+        binding_found: true,
+        binding_ended: b.ended,
+        directory_matches: b.directory.is_absolute(),
+        workspace_matches: true,
+        cross_tree_or_inherited: false,
+        has_agent_id: event_has_agent_id && b.verifier.is_some(),
+        has_rules: b.rules.is_some(),
+        has_policy: b.policy.is_some(),
+        has_unsupported_workspace: b.workspace.is_some(),
+    }
+}
+fn apply_codex_admission(
+    admission: SessionAdmission,
+    binding: Option<&Binding>,
+) -> Result<Option<Binding>> {
+    match admission {
+        SessionAdmission::SkipUnselected => Ok(None),
+        SessionAdmission::AllowUnrestricted | SessionAdmission::EvaluatePolicy => Ok(binding.cloned()),
+        SessionAdmission::DenyEnded => {
+            Err("native Codex binding has ended; start and bind a new native session".into())
+        }
+        SessionAdmission::DenyCrossTree => Err(
+            "native Codex caller is unbound in a selected tree; bind this exact caller; no parent or sibling inheritance"
+                .into(),
+        ),
+        SessionAdmission::DenySubagent => {
+            Err("native Codex child caller is not allowed on a root role binding".into())
+        }
+        _ => Err(
+            "stored Codex rule selection, directory, workspace or policy snapshot is invalid".into(),
+        ),
+    }
+}
+fn codex_caller(event: &Value) -> Result<(&str, &str, bool)> {
     if event["hook_event_name"] != "PreToolUse" {
         return Err("expected native Codex PreToolUse input".into());
     }
     let tree = event["session_id"]
         .as_str()
         .ok_or("native Codex session tree missing")?;
-    let caller = match event.get("agent_id") {
-        None | Some(Value::Null) => tree,
-        Some(value) => value
-            .as_str()
-            .ok_or("native Codex caller ID must be text")?,
+    let (caller, has_agent_id) = match event.get("agent_id") {
+        None | Some(Value::Null) => (tree, false),
+        Some(value) => (
+            value
+                .as_str()
+                .ok_or("native Codex caller ID must be text")?,
+            true,
+        ),
     };
     crate::nonblank(tree)?;
     crate::nonblank(caller)?;
-    Ok((tree, caller))
-}
-fn validate_codex_binding(binding: &Binding) -> Result<()> {
-    if binding.ended {
-        return Err("native Codex binding has ended; start and bind a new native session".into());
-    }
-    if binding.workspace.is_some() {
-        return Err("stored Codex binding has unsupported workspace metadata".into());
-    }
-    if binding.rules.is_some() != binding.policy.is_some() {
-        return Err("stored Codex rule selection and policy snapshot are incomplete".into());
-    }
-    crate::absolute(&binding.directory)
+    Ok((tree, caller, has_agent_id))
 }
 fn validate_store_key(identity: &str, binding: &Binding) -> Result<()> {
     let (host, _, _): (String, String, String) = serde_json::from_str(identity)?;

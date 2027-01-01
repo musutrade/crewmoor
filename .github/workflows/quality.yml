@@ -42,3 +42,9 @@ jobs:
           cargo +stable fmt --manifest-path tools/smoke/Cargo.toml --all --check
           cargo +stable clippy --locked --manifest-path tools/smoke/Cargo.toml --all-targets -- -D warnings
           cargo +stable test --locked --manifest-path tools/smoke/Cargo.toml
+      - name: Setup Node.js for OpenCode bridge syntax check
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: OpenCode bridge TypeScript syntax check
+        run: node --experimental-strip-types --check hooks/tool-rule-hook/assets/opencode/index.ts

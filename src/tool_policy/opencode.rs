@@ -56,11 +56,8 @@ impl Guard {
             .as_array_mut()
             .ok_or("OpenCode plugins must be an array")?;
         let plugin = self.plugin.as_ref().ok_or("OpenCode bridge missing")?;
-        let mut options =
+        let options =
             json!({"checker":self.checker,"store":self.session_store,"scope":self.session_scope});
-        if self.rules.is_none() {
-            options["snapshot"] = json!(self.snapshot);
-        }
         plugins.push(json!({"package":plugin,"options":options}));
         Ok(content.to_string())
     }
@@ -94,6 +91,16 @@ mod tests {
         assert_eq!(merged["plugins"][0], "existing");
         assert_eq!(merged["plugins"][1]["package"], "/owned/plugin");
         assert_eq!(merged["example"], "preserved");
+        assert!(merged["plugins"][1]["options"].get("snapshot").is_none());
+        let mut unrestricted = guard.clone();
+        unrestricted.rules = None;
+        let unrestricted_doc: Value =
+            serde_json::from_str(&unrestricted.opencode_content(None).unwrap()).unwrap();
+        assert!(
+            unrestricted_doc["plugins"][0]["options"]
+                .get("snapshot")
+                .is_none()
+        );
         assert!(guard.opencode_content(Some("{\"plugins\":false}")).is_err());
         assert!(guard.opencode_content(Some("invalid")).is_err());
     }

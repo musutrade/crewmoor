@@ -18,6 +18,10 @@ use crewmoor::decisions::message_protocol::{
     self, BusinessCompletion, CliDisplayKind, ReceiptStatus, ReconcileFacts, SendOutcome,
     TerminateReason, TicketBatchPlan, TimelineState,
 };
+use crewmoor::decisions::policy_kernel::{
+    self, CommandEvalFacts, CommandVerdict, ManagedTool, PathSeg, SessionAdmission,
+    SessionAdmissionFacts, SessionHost,
+};
 
 const ALL_PHASES: &[Phase] = &[
     Phase::Prepared,
@@ -743,4 +747,443 @@ fn verify_multi_op_batch(client: &RattleAuthorityClient) {
     assert!(message_protocol::pre_invocation_must_refuse_before_forward(
         TicketBatchPlan::RefuseAllAndTerminateFirst
     ));
+}
+
+#[test]
+fn policy_kernel_ansi_and_paths_differential_parity() {
+    let disp = active_shadow_dispatcher();
+    for input in [
+        b"$'test'".as_slice(),
+        b"$'\\x74\\145\\u0073\\U00000074'",
+        b"$'\\cA\\c?\\n\\t\\r\\a\\b\\e\\E\\f\\v\\\\\\'\\\"\\?'",
+        b"$'\\xc3\\xa9'",
+        b"$'test\\0suffix'",
+        b"$'\\xff'",
+        b"$'\\qtest'",
+        b"bad",
+        b"$'unterminated",
+    ] {
+        let mut buf = Vec::new();
+        codec::enc_decode_ansi_c(&mut buf, input).unwrap();
+        let _ = disp
+            .dispatch(
+                "decode_ansi_c",
+                &buf,
+                || policy_kernel::decode_ansi_c(input),
+                codec::dec_ansi_result,
+            )
+            .unwrap();
+    }
+    for segs in [
+        vec![],
+        vec![PathSeg::Empty, PathSeg::Dot, PathSeg::Name(2)],
+        vec![
+            PathSeg::Name(2),
+            PathSeg::Name(3),
+            PathSeg::DotDot,
+            PathSeg::Name(4),
+            PathSeg::Dot,
+        ],
+        vec![
+            PathSeg::DotDot,
+            PathSeg::DotDot,
+            PathSeg::Name(5),
+            PathSeg::DotDot,
+        ],
+    ] {
+        let mut buf = Vec::new();
+        codec::enc_normalize_path_segments(&mut buf, &segs).unwrap();
+        let once = disp
+            .dispatch(
+                "normalize_path_segments",
+                &buf,
+                || policy_kernel::normalize_path_segments(&segs),
+                codec::dec_path_segments,
+            )
+            .unwrap();
+        let lifted: Vec<PathSeg> = once.iter().copied().map(PathSeg::Name).collect();
+        assert_eq!(policy_kernel::normalize_path_segments(&lifted), once);
+    }
+    for path in [
+        b"/a/b/../c/./d".as_slice(),
+        b"/../../../etc/passwd",
+        b"/",
+        b"relative/path",
+        b"/bad\0path",
+    ] {
+        let mut buf = Vec::new();
+        codec::enc_normalize_lexical_path(&mut buf, path).unwrap();
+        let _ = disp
+            .dispatch(
+                "normalize_lexical_path",
+                &buf,
+                || policy_kernel::normalize_lexical_path(path),
+                codec::dec_lexical_path_result,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn policy_kernel_classifiers_differential_parity() {
+    let disp = active_shadow_dispatcher();
+    for name in [
+        b"env".as_slice(),
+        b"command",
+        b"exec",
+        b"nohup",
+        b"timeout",
+        b"nice",
+        b"stdbuf",
+        b"setsid",
+        b"sh",
+        b"bash",
+        b"dash",
+        b"zsh",
+        b"python",
+        b"python3",
+        b"python3.12",
+        b"python3.x",
+        b"npm",
+        b"cargo",
+        b"cd",
+        b"pushd",
+        b"popd",
+        b"eval",
+        b"builtin",
+        b"trap",
+        b"source",
+        b".",
+        b"echo",
+    ] {
+        let mut buf = Vec::new();
+        codec::enc_classify_managed_tool(&mut buf, name).unwrap();
+        disp.dispatch(
+            "classify_managed_tool",
+            &buf,
+            || policy_kernel::classify_managed_tool(name),
+            codec::dec_managed_tool,
+        )
+        .unwrap();
+    }
+    check_wrapper_and_cargo_classifiers(&disp);
+}
+
+fn check_wrapper_and_cargo_classifiers(disp: &AuthorityDispatcher) {
+    let cases: &[(ManagedTool, &[u8])] = &[
+        (ManagedTool::Env, b"-S"),
+        (ManagedTool::Env, b"-Sfoo=1"),
+        (ManagedTool::Env, b"--split-string=cargo test"),
+        (ManagedTool::Env, b"-C"),
+        (ManagedTool::Env, b"-C/tmp"),
+        (ManagedTool::Env, b"--chdir=/tmp"),
+        (ManagedTool::Env, b"-iuFOO"),
+        (ManagedTool::Env, b"-iu"),
+        (ManagedTool::Env, b"-iC/tmp"),
+        (ManagedTool::Env, b"-iC"),
+        (ManagedTool::Env, b"-iSfoo"),
+        (ManagedTool::Env, b"-iS"),
+        (ManagedTool::Env, b"-iz"),
+        (ManagedTool::Env, b"-i0v"),
+        (ManagedTool::Env, b"FOO=1"),
+        (ManagedTool::Env, b"--unknown"),
+        (ManagedTool::Shell, b"--norc"),
+        (ManagedTool::Shell, b"+e"),
+        (ManagedTool::Shell, b"-euc"),
+        (ManagedTool::Shell, b"-cs"),
+        (ManagedTool::Shell, b"-z"),
+        (ManagedTool::Shell, b"-O"),
+        (ManagedTool::Shell, b"--bogus"),
+        (ManagedTool::Python, b"-uB"),
+        (ManagedTool::Python, b"-uBc"),
+        (ManagedTool::Python, b"-uBcprint(1)"),
+        (ManagedTool::Python, b"-P"),
+        (ManagedTool::Python, b"-m"),
+        (ManagedTool::Python, b"-mmod"),
+        (ManagedTool::Python, b"-Wignore"),
+        (ManagedTool::Python, b"-W"),
+        (ManagedTool::Python, b"-z"),
+        (ManagedTool::Python, b"--unknown"),
+        (ManagedTool::Npm, b"--prefix"),
+        (ManagedTool::Npm, b"--prefix=."),
+        (ManagedTool::Npm, b"-Csub"),
+        (ManagedTool::Npm, b"--silent"),
+        (ManagedTool::Npm, b"-s"),
+        (ManagedTool::Npm, b"--unknown"),
+        (ManagedTool::Timeout, b"-sKILL"),
+        (ManagedTool::Timeout, b"-k5"),
+        (ManagedTool::Timeout, b"-vs"),
+        (ManagedTool::Timeout, b"-vz"),
+        (ManagedTool::Timeout, b"-v"),
+        (ManagedTool::Timeout, b"--signal=KILL"),
+        (ManagedTool::Nice, b"-n10"),
+        (ManagedTool::Nice, b"-10"),
+        (ManagedTool::Nice, b"--adjustment=5"),
+        (ManagedTool::Exec, b"-afoo"),
+        (ManagedTool::Exec, b"-ca"),
+        (ManagedTool::Exec, b"-cz"),
+        (ManagedTool::Exec, b"-cl"),
+        (ManagedTool::Stdbuf, b"-oL"),
+        (ManagedTool::Stdbuf, b"--output=L"),
+        (ManagedTool::Setsid, b"-cw"),
+        (ManagedTool::Setsid, b"-cz"),
+        (ManagedTool::Setsid, b"--wait"),
+        (ManagedTool::Command, b"-v"),
+        (ManagedTool::Command, b"-p"),
+        (ManagedTool::Command, b"-pz"),
+        (ManagedTool::Nohup, b"--"),
+        (ManagedTool::Nohup, b"-x"),
+        (ManagedTool::Cargo, b"x"),
+    ];
+    for &(tool, arg) in cases {
+        let mut buf = Vec::new();
+        codec::enc_classify_wrapper_option(&mut buf, tool, arg).unwrap();
+        disp.dispatch(
+            "classify_wrapper_option",
+            &buf,
+            || policy_kernel::classify_wrapper_option(tool, arg),
+            codec::dec_wrapper_option,
+        )
+        .unwrap();
+    }
+    check_cargo_env_npm_classifiers(disp);
+}
+
+fn check_cargo_env_npm_classifiers(disp: &AuthorityDispatcher) {
+    for arg in [
+        b"--config".as_slice(),
+        b"--config=alias.x=\"test\"",
+        b"--manifest-path",
+        b"--manifest-path=/x",
+        b"-C",
+        b"-C.",
+        b"-Z",
+        b"-Zunstable-options",
+        b"+stable",
+        b"-vv",
+        b"-qq",
+        b"--target-dir",
+        b"t",
+        b"b",
+        b"c",
+        b"r",
+        b"test",
+    ] {
+        let mut buf = Vec::new();
+        codec::enc_classify_cargo_arg(&mut buf, arg).unwrap();
+        disp.dispatch(
+            "classify_cargo_arg",
+            &buf,
+            || policy_kernel::classify_cargo_arg(arg),
+            codec::dec_cargo_arg_class,
+        )
+        .unwrap();
+    }
+    for assign in [
+        b"CARGO_ALIAS_X=test".as_slice(),
+        b"BASH_ENV=/tmp/e.sh",
+        b"ENV=/tmp/e.sh",
+        b"ZDOTDIR=/tmp",
+        b"CDPATH=/tmp",
+        b"FOO=bar",
+        b"not_an_assign",
+    ] {
+        let mut buf = Vec::new();
+        codec::enc_classify_env_assignment(&mut buf, assign).unwrap();
+        disp.dispatch(
+            "classify_env_assignment",
+            &buf,
+            || policy_kernel::classify_env_assignment(assign),
+            codec::dec_env_assign_class,
+        )
+        .unwrap();
+    }
+    for sub in [
+        b"test".as_slice(),
+        b"t",
+        b"tst",
+        b"run",
+        b"run-script",
+        b"rum",
+        b"urn",
+        b"install",
+    ] {
+        let mut buf = Vec::new();
+        codec::enc_classify_npm_subcommand(&mut buf, sub).unwrap();
+        disp.dispatch(
+            "classify_npm_subcommand",
+            &buf,
+            || policy_kernel::classify_npm_subcommand(sub),
+            codec::dec_npm_subcommand,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn policy_kernel_command_verdict_and_session_theorems_differential_parity() {
+    let disp = active_shadow_dispatcher();
+    check_verdict_theorems(&disp);
+    check_session_theorems(&disp);
+}
+
+fn check_verdict_theorems(disp: &AuthorityDispatcher) {
+    let clean = CommandEvalFacts {
+        raw_matches_allow: false,
+        raw_matches_skip_source: false,
+        normalized_matches_entry: false,
+        has_cargo_disqualifying_flag: false,
+        has_cargo_alias_env: false,
+        is_managed_tool: true,
+        has_unknown_flag: false,
+        has_dynamic_expansion: false,
+        has_multiple_stdin_redirects: false,
+        has_non_stdin_fd_decoy: false,
+        has_shell_control_bypass: false,
+        strict_unresolved: false,
+    };
+    let cases = [
+        CommandEvalFacts {
+            raw_matches_allow: true,
+            normalized_matches_entry: true,
+            has_cargo_disqualifying_flag: true,
+            ..clean
+        },
+        CommandEvalFacts {
+            raw_matches_allow: true,
+            normalized_matches_entry: true,
+            has_cargo_alias_env: true,
+            ..clean
+        },
+        CommandEvalFacts {
+            raw_matches_allow: true,
+            normalized_matches_entry: true,
+            ..clean
+        },
+        CommandEvalFacts {
+            raw_matches_allow: true,
+            raw_matches_skip_source: true,
+            normalized_matches_entry: true,
+            ..clean
+        },
+        CommandEvalFacts {
+            has_unknown_flag: true,
+            ..clean
+        },
+        CommandEvalFacts {
+            has_unknown_flag: true,
+            strict_unresolved: true,
+            ..clean
+        },
+        CommandEvalFacts {
+            has_dynamic_expansion: true,
+            strict_unresolved: true,
+            ..clean
+        },
+        CommandEvalFacts {
+            has_non_stdin_fd_decoy: true,
+            ..clean
+        },
+        CommandEvalFacts {
+            has_shell_control_bypass: true,
+            strict_unresolved: true,
+            ..clean
+        },
+        CommandEvalFacts {
+            is_managed_tool: false,
+            ..clean
+        },
+    ];
+    for facts in cases {
+        let mut buf = Vec::new();
+        codec::enc_decide_command_verdict(&mut buf, facts);
+        let verdict = disp
+            .dispatch(
+                "decide_command_verdict",
+                &buf,
+                || policy_kernel::decide_command_verdict(facts),
+                codec::dec_command_verdict,
+            )
+            .unwrap();
+        if facts.has_cargo_disqualifying_flag || facts.has_cargo_alias_env {
+            assert_ne!(verdict, CommandVerdict::Allow);
+            assert_ne!(verdict, CommandVerdict::AllowSkipSource);
+        }
+    }
+}
+
+fn check_session_theorems(disp: &AuthorityDispatcher) {
+    let valid_codex = SessionAdmissionFacts {
+        host: SessionHost::Codex,
+        store_has_codex_bindings: true,
+        binding_found: true,
+        binding_ended: false,
+        directory_matches: true,
+        workspace_matches: true,
+        cross_tree_or_inherited: false,
+        has_agent_id: false,
+        has_rules: true,
+        has_policy: true,
+        has_unsupported_workspace: false,
+    };
+    let cases = [
+        valid_codex,
+        SessionAdmissionFacts {
+            binding_ended: true,
+            ..valid_codex
+        },
+        SessionAdmissionFacts {
+            has_agent_id: true,
+            ..valid_codex
+        },
+        SessionAdmissionFacts {
+            directory_matches: false,
+            ..valid_codex
+        },
+        SessionAdmissionFacts {
+            binding_found: false,
+            cross_tree_or_inherited: true,
+            ..valid_codex
+        },
+        SessionAdmissionFacts {
+            binding_found: false,
+            cross_tree_or_inherited: false,
+            ..valid_codex
+        },
+        SessionAdmissionFacts {
+            has_policy: false,
+            ..valid_codex
+        },
+        SessionAdmissionFacts {
+            has_unsupported_workspace: true,
+            ..valid_codex
+        },
+        SessionAdmissionFacts {
+            host: SessionHost::OpenCode,
+            workspace_matches: false,
+            ..valid_codex
+        },
+        SessionAdmissionFacts {
+            host: SessionHost::OpenCode,
+            has_rules: false,
+            has_policy: false,
+            ..valid_codex
+        },
+    ];
+    for facts in cases {
+        let mut buf = Vec::new();
+        codec::enc_decide_session_admission(&mut buf, facts);
+        let adm = disp
+            .dispatch(
+                "decide_session_admission",
+                &buf,
+                || policy_kernel::decide_session_admission(facts),
+                codec::dec_session_admission,
+            )
+            .unwrap();
+        if facts.binding_ended || facts.has_agent_id || !facts.directory_matches {
+            assert_ne!(adm, SessionAdmission::AllowUnrestricted);
+            assert_ne!(adm, SessionAdmission::EvaluatePolicy);
+        }
+    }
 }

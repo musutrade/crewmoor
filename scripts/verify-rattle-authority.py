@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed end-to-end verifier for CrewMoor Rattle Authority (CMRA v1).
+"""Fail-closed end-to-end verifier for CrewMoor Rattle Authority (CMRA v2).
 
 Steps (any failure aborts fail-closed with a non-zero exit code):
 1. Build `//cli:crewmoor-rattle-authority` via Bazel (`-O3` pure Linux x86-64 Rattle ELF).
@@ -8,9 +8,9 @@ Steps (any failure aborts fail-closed with a non-zero exit code):
 4. Verify zero `.axioms` files were emitted under `bazel-bin/`.
 5. Compute SHA-256 of `bazel-bin/cli/crewmoor_rattle_authority` and verify `.verdict` digest match.
 6. Execute `cargo test --locked --test rattle_authority_differential` pinned to the built ELF + SHA-256.
-7. Execute `cargo test --locked --test rattle_authority_runtime` under both
+7. Execute `cargo test --locked --test rattle_authority_runtime` and `hooks/tool-rule-hook` tests under both
    `CREWMOOR_RATTLE_AUTHORITY_MODE=enforce` and `shadow`.
-8. Emit a machine-readable JSON receipt (`schema: "crewmoor-rattle-authority-verify/v1"`).
+8. Emit a machine-readable JSON receipt (`schema: "crewmoor-rattle-authority-verify/v2"`).
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ VERDICT_REL = Path("bazel-bin") / "cli" / "crewmoor_rattle_authority.verdict"
 EXPECTED_BAZEL_TESTS = (
     "//lifecycle:lifecycle_test",
     "//message_protocol:message_protocol_test",
+    "//policy_kernel:policy_kernel_test",
 )
 BAZEL_TEST_LINE_RE = re.compile(r"^(//[^\s]+)\s+(?:\(cached\)\s+)?([A-Z_]+)\b")
 
@@ -103,11 +104,12 @@ def write_receipt(output: str | None, receipt: dict[str, Any]) -> None:
 
 def verify(rattle_repo: str | None, bazel_bin_cmd: str) -> dict[str, Any]:
     receipt: dict[str, Any] = {
-        "schema": "crewmoor-rattle-authority-verify/v1",
-        "protocol": "CMRA/v1",
+        "schema": "crewmoor-rattle-authority-verify/v2",
+        "protocol": "CMRA/v2",
         "modules": [
             "lifecycle",
             "message_protocol",
+            "policy_kernel",
         ],
         "passed": False,
         "binary_sha256": None,
@@ -117,6 +119,8 @@ def verify(rattle_repo: str | None, bazel_bin_cmd: str) -> dict[str, Any]:
         "differential_passed": False,
         "runtime_enforce_passed": False,
         "runtime_shadow_passed": False,
+        "hook_enforce_passed": False,
+        "hook_shadow_passed": False,
     }
 
     if not AUTHORITY_DIR.is_dir():
@@ -281,6 +285,39 @@ def verify(rattle_repo: str | None, bazel_bin_cmd: str) -> dict[str, Any]:
             return receipt
         receipt[receipt_key] = True
 
+    # 8. Execute tool-rule-hook integration regressions under live `enforce` and `shadow` modes.
+    for mode, receipt_key in (
+        ("enforce", "hook_enforce_passed"),
+        ("shadow", "hook_shadow_passed"),
+    ):
+        hk_env = diff_env.copy()
+        hk_env["CREWMOOR_RATTLE_AUTHORITY_MODE"] = mode
+        try:
+            hk_proc = run_step(
+                [
+                    "cargo",
+                    "+stable",
+                    "test",
+                    "--locked",
+                    "--manifest-path",
+                    "hooks/tool-rule-hook/Cargo.toml",
+                    "--test",
+                    "security_regressions",
+                ],
+                cwd=REPO_ROOT,
+                env=hk_env,
+            )
+        except OSError as exc:
+            receipt["error"] = f"failed to invoke hook cargo test ({mode}): {exc}"
+            return receipt
+        if hk_proc.returncode != 0:
+            receipt["error"] = (
+                f"tool-rule-hook security_regressions ({mode}) failed (exit {hk_proc.returncode})"
+            )
+            receipt[f"hook_{mode}_stderr"] = hk_proc.stderr[-4000:]
+            return receipt
+        receipt[receipt_key] = True
+
     receipt["passed"] = True
     return receipt
 
@@ -322,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
                 "differential_passed": receipt["differential_passed"],
                 "runtime_enforce_passed": receipt["runtime_enforce_passed"],
                 "runtime_shadow_passed": receipt["runtime_shadow_passed"],
+                "hook_enforce_passed": receipt["hook_enforce_passed"],
+                "hook_shadow_passed": receipt["hook_shadow_passed"],
                 **({"error": receipt["error"]} if "error" in receipt else {}),
             },
             sort_keys=True,
