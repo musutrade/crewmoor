@@ -115,11 +115,7 @@ impl Policy {
         for argv in &self.allow {
             validate_argv(argv)?;
             let canonical = normalize::argv(argv, Some(&self.base_dir))?;
-            if !self.entries.iter().any(|entry| {
-                normalize::argv(&entry.argv, Some(&self.base_dir)).is_ok_and(|prefix| {
-                    canonical.starts_with(&prefix) && canonical.len() > prefix.len()
-                })
-            }) {
+            if !self.matches_any_entry_prefix(&canonical)? {
                 return Err(
                     "a targeted exception must extend a configured entry with exact arguments"
                         .into(),
@@ -128,11 +124,19 @@ impl Policy {
         }
         Ok(())
     }
+    fn matches_any_entry_prefix(&self, canonical: &[String]) -> Result<bool> {
+        for entry in &self.entries {
+            let prefix = normalize::argv(&entry.argv, Some(&self.base_dir))?;
+            if canonical.starts_with(&prefix) && canonical.len() > prefix.len() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn validate_source_exceptions(&self) -> Result<()> {
         for argv in &self.skip_source {
-            if !self.allow.contains(argv)
-                || !normalize::python_script(&normalize::argv(argv, Some(&self.base_dir))?)
-            {
+            let canonical = normalize::argv(argv, Some(&self.base_dir))?;
+            if !self.allow.contains(argv) || !normalize::python_script(&canonical)? {
                 return Err(
                     "skip_source must name an exact allow entry for a Python script".into(),
                 );
@@ -653,12 +657,7 @@ impl Scanner<'_> {
     }
 
     fn wrapper(&mut self, tool: ManagedTool, args: &[String], stdin: Option<&str>) -> Result<()> {
-        if tool == ManagedTool::Command
-            && args.first().is_some_and(|arg| {
-                authority::classify_wrapper_option(ManagedTool::Command, arg.as_bytes())
-                    .is_ok_and(|o| o == WrapperOption::CommandQuery)
-            })
-        {
+        if is_command_query(tool, args)? {
             return Ok(());
         }
         if let Some(next) = wrapper_args(tool, args)? {
@@ -723,6 +722,19 @@ fn parse_cargo_alias_env(assign: &str, literal_val: Option<&str>) -> Option<(Str
     let val = literal_val.filter(|v| !v.is_empty() && !v.contains('\0'))?;
     let tokens = shlex::split(val).filter(|t| !t.is_empty())?;
     Some((suffix.to_ascii_lowercase().replace('_', "-"), tokens))
+}
+
+fn is_command_query(tool: ManagedTool, args: &[String]) -> Result<bool> {
+    if tool != ManagedTool::Command {
+        return Ok(false);
+    }
+    let Some(first) = args.first() else {
+        return Ok(false);
+    };
+    Ok(
+        authority::classify_wrapper_option(ManagedTool::Command, first.as_bytes())?
+            == WrapperOption::CommandQuery,
+    )
 }
 
 struct EvalBuild {

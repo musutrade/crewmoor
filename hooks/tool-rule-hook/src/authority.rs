@@ -1,10 +1,12 @@
 //! Opt-in, strict fail-closed `CMRA` v2 Rattle Authority client for `tool-rule-hook`.
 //!
 //! When `CREWMOOR_RATTLE_AUTHORITY*` env vars are unset, executes local isomorphic
-//! `crate::policy_kernel` directly. When configured (`enforce` or `shadow`), verifies
-//! regular ELF file (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), optional SHA-256 pin,
-//! spawns `/proc/self/fd/<fd>` with `env_clear()`, exchanges one `CMRA` v2 framed RPC,
-//! reaps the child, and fails closed on ANY error (zero silent fallback).
+//! `crate::policy_kernel` directly. When configured (`enforce` or `shadow`), mirrors
+//! `crewmoor::authority`: opens the regular ELF with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
+//! copies and hashes into an anonymous `memfd`, verifies `\x7fELF` + execute bits + optional SHA-256,
+//! applies `fchmod(0o500)` and 4 immutable seals (`WRITE | SHRINK | GROW | SEAL`), reopens
+//! `/proc/self/fd/<fd>` read-only, spawns with `env_clear()`, runs deadline-bounded non-blocking
+//! `poll` write+read, reaps the child, and fails closed on ANY error (zero silent fallback).
 
 use crate::{
     Result,
@@ -16,14 +18,21 @@ use crate::{
 };
 use std::{
     ffi::OsString,
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::fd::AsRawFd,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    fs::File,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
+    process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
+};
+
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::CString,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
+    },
+    process::{ChildStdin, ChildStdout},
 };
 
 const ENV_BIN: &str = "CREWMOOR_RATTLE_AUTHORITY";
@@ -34,7 +43,6 @@ const REQUIRED_CAPABILITIES: u16 = 0x0007;
 const MAX_FRAME_LEN: usize = 65536;
 const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(4);
-const O_NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x800;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Mode {
@@ -177,127 +185,239 @@ fn execute_one_shot(
     frame: &[u8],
     expected_ops: u16,
 ) -> Result<Vec<u8>> {
-    let file = open_verified_elf(path, expected_sha)?;
-    let mut child = spawn_verified_fd(&file)?;
-    drop(file);
-    let deadline = Instant::now() + RPC_TIMEOUT;
-    let outcome = exchange_and_wait(&mut child, frame, expected_ops, deadline);
-    if outcome.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    outcome
+    let child = spawn_authority_process(path, expected_sha)?;
+    run_child_one_shot(child, frame, expected_ops, RPC_TIMEOUT)
 }
 
-fn open_verified_elf(path: &Path, expected_sha: Option<&str>) -> Result<File> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_BINARY_BYTES || (meta.permissions().mode() & 0o111) == 0
-    {
-        return Err("authority binary must be a regular executable ELF <= 64 MiB".into());
-    }
-    verify_elf_and_hash(&mut file, expected_sha)?;
-    Ok(file)
-}
+// ── Linux TOCTOU-free sealed memfd launcher ──────────────────────────────────
 
-fn verify_elf_and_hash(file: &mut File, expected_sha: Option<&str>) -> Result<()> {
-    let mut buf = [0u8; 8192];
-    let mut hdr = [0u8; 4];
-    let mut hdr_len = 0usize;
-    let mut total = 0u64;
-    let mut hasher = Sha256::new();
+fn read_chunk_retry_eintr(src: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     loop {
-        let n = file.read(&mut buf)?;
+        match src.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_regular_authority_file(path: &Path) -> Result<(File, u32)> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| "authority path contains NUL byte")?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `cpath` is a valid NUL-terminated C string; `open` returns an owned fd or -1.
+    let raw = unsafe { libc::open(cpath.as_ptr(), flags) };
+    if raw < 0 {
+        return Err(map_open_error(io::Error::last_os_error()));
+    }
+    // SAFETY: `raw` is a freshly opened valid file descriptor.
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    check_regular_metadata(file)
+}
+
+#[cfg(target_os = "linux")]
+fn map_open_error(err: io::Error) -> Box<dyn std::error::Error + Send + Sync> {
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return "authority binary must be a regular file, not a symlink".into();
+    }
+    err.into()
+}
+
+#[cfg(target_os = "linux")]
+fn check_regular_metadata(file: File) -> Result<(File, u32)> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err("authority binary must be a regular file".into());
+    }
+    if meta.len() > MAX_BINARY_BYTES {
+        return Err("authority binary exceeds 64 MiB".into());
+    }
+    Ok((file, meta.permissions().mode()))
+}
+
+#[cfg(target_os = "linux")]
+fn create_sealable_memfd() -> io::Result<File> {
+    let name = c"crewmoor-rattle-authority";
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    // SAFETY: `name` is a valid static CStr literal; `memfd_create` returns an owned fd or -1.
+    let raw = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a freshly created valid memfd file descriptor.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(raw) }))
+}
+
+#[cfg(target_os = "linux")]
+fn copy_and_hash_to_memfd(src: &mut File, dst: &mut File) -> Result<(String, bool)> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut header = [0u8; 4];
+    let mut header_len = 0usize;
+    let mut total = 0u64;
+    loop {
+        let n = read_chunk_retry_eintr(src, &mut buf)?;
         if n == 0 {
             break;
         }
-        total = total.saturating_add(n as u64);
-        if total > MAX_BINARY_BYTES {
-            return Err("authority binary exceeds 64 MiB".into());
-        }
-        collect_header(&mut hdr, &mut hdr_len, &buf[..n]);
-        if expected_sha.is_some() {
-            hasher.update(&buf[..n]);
-        }
+        total = add_bounded_len(total, n)?;
+        check_elf_header_prefix(&mut header, &mut header_len, &buf[..n])?;
+        hasher.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
     }
-    check_header_and_digest(&hdr, hdr_len, expected_sha, hasher)
+    Ok((
+        hasher.finalize_hex(),
+        header_len == 4 && &header == b"\x7fELF",
+    ))
 }
 
-fn collect_header(hdr: &mut [u8; 4], hdr_len: &mut usize, chunk: &[u8]) {
-    if *hdr_len < 4 {
-        let take = (4 - *hdr_len).min(chunk.len());
-        hdr[*hdr_len..*hdr_len + take].copy_from_slice(&chunk[..take]);
-        *hdr_len += take;
+#[cfg(target_os = "linux")]
+fn add_bounded_len(total: u64, chunk_len: usize) -> Result<u64> {
+    let next = total.saturating_add(chunk_len as u64);
+    if next > MAX_BINARY_BYTES {
+        return Err("authority binary stream exceeds 64 MiB".into());
     }
+    Ok(next)
 }
 
-fn check_header_and_digest(
-    hdr: &[u8; 4],
-    hdr_len: usize,
-    expected_sha: Option<&str>,
-    hasher: Sha256,
+#[cfg(target_os = "linux")]
+fn check_elf_header_prefix(
+    header: &mut [u8; 4],
+    header_len: &mut usize,
+    chunk: &[u8],
 ) -> Result<()> {
-    if hdr_len < 4 || hdr != b"\x7fELF" {
-        return Err("authority file is not an ELF binary".into());
+    if *header_len < header.len() {
+        let take = (header.len() - *header_len).min(chunk.len());
+        header[*header_len..*header_len + take].copy_from_slice(&chunk[..take]);
+        *header_len += take;
     }
-    if let Some(exp) = expected_sha {
-        let actual = hasher.finalize_hex();
-        if actual != exp {
-            return Err(format!("authority SHA-256 mismatch: expected {exp}, got {actual}").into());
-        }
+    if *header_len == 4 && header != b"\x7fELF" {
+        return Err("authority file is not an ELF binary".into());
     }
     Ok(())
 }
 
-fn spawn_verified_fd(file: &File) -> Result<Child> {
-    let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-    Ok(Command::new(fd_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_clear()
-        .spawn()?)
+#[cfg(target_os = "linux")]
+fn verify_binary_properties(
+    expected: Option<&str>,
+    actual: &str,
+    is_elf: bool,
+    mode: u32,
+) -> Result<()> {
+    if !is_elf {
+        return Err("authority file is not an ELF binary".into());
+    }
+    if let Some(exp) = expected
+        && actual != exp
+    {
+        return Err(format!("authority SHA-256 mismatch: expected {exp}, got {actual}").into());
+    }
+    if (mode & 0o111) == 0 {
+        return Err("authority binary is not executable".into());
+    }
+    Ok(())
 }
 
-fn exchange_and_wait(
+#[cfg(target_os = "linux")]
+fn seal_and_reopen_readonly(memfd: File) -> io::Result<File> {
+    let fd = memfd.as_raw_fd();
+    // SAFETY: `fd` is an open owned memfd descriptor; applying mode 0o500 and immutable seals.
+    if unsafe { libc::fchmod(fd, 0o500) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: `fd` is an open sealable memfd; `F_ADD_SEALS` takes one `c_int` bitmask.
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ro_file = File::open(format!("/proc/self/fd/{fd}"))?;
+    drop(memfd);
+    Ok(ro_file)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_sealed_authority(path: &Path, expected_sha: Option<&str>) -> Result<File> {
+    let (mut src, mode) = open_regular_authority_file(path)?;
+    let mut memfd = create_sealable_memfd()?;
+    let (actual, is_elf) = copy_and_hash_to_memfd(&mut src, &mut memfd)?;
+    verify_binary_properties(expected_sha, &actual, is_elf, mode)?;
+    Ok(seal_and_reopen_readonly(memfd)?)
+}
+
+fn spawn_authority_process(path: &Path, expected_sha: Option<&str>) -> Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        let ro_file = prepare_sealed_authority(path, expected_sha)?;
+        let child = Command::new(format!("/proc/self/fd/{}", ro_file.as_raw_fd()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env_clear()
+            .spawn();
+        drop(ro_file);
+        Ok(child?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, expected_sha);
+        Err("rattle authority is only supported on Linux x86-64".into())
+    }
+}
+
+// ── Deadline-bounded non-blocking poll RPC exchange ──────────────────────────
+
+fn run_child_one_shot(
+    mut child: Child,
+    frame: &[u8],
+    expected_ops: u16,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let Some((stdin, stdout)) = take_stdio(&mut child) else {
+        kill_and_reap(&mut child);
+        return Err("failed to capture authority stdio pipes".into());
+    };
+    let deadline = Instant::now() + timeout;
+    let outcome = exchange_and_reap(&mut child, stdin, stdout, frame, expected_ops, deadline);
+    if outcome.is_err() {
+        kill_and_reap(&mut child);
+    }
+    outcome
+}
+
+fn take_stdio(child: &mut Child) -> Option<(std::process::ChildStdin, std::process::ChildStdout)> {
+    let stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    Some((stdin, stdout))
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn exchange_and_reap(
     child: &mut Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
     frame: &[u8],
     expected_ops: u16,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
-    let mut stdin = child.stdin.take().ok_or("authority stdin missing")?;
-    let stdout = child.stdout.take().ok_or("authority stdout missing")?;
-    let out_rx = spawn_reader(stdout);
-    let _ = stdin.write_all(frame);
-    drop(stdin);
+    let body = exchange_pipes(stdin, stdout, frame, deadline)?;
     let status = wait_deadline(child, deadline)?;
-    let raw = recv_deadline(&out_rx, deadline)?;
+    require_clean_exit(status)?;
+    unwrap_response_body(&body, expected_ops)
+}
+
+fn require_clean_exit(status: ExitStatus) -> Result<()> {
     if !status.success() {
         return Err(format!("authority exited with status {status}").into());
     }
-    unwrap_response(&raw, expected_ops)
+    Ok(())
 }
 
-fn spawn_reader(
-    mut stdout: std::process::ChildStdout,
-) -> mpsc::Receiver<std::result::Result<Vec<u8>, String>> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = (&mut stdout)
-            .take((MAX_FRAME_LEN + 13) as u64)
-            .read_to_end(&mut buf)
-            .map(|_| buf)
-            .map_err(|e| e.to_string());
-        let _ = tx.send(res);
-    });
-    rx
-}
-
-fn wait_deadline(child: &mut Child, deadline: Instant) -> Result<std::process::ExitStatus> {
+fn wait_deadline(child: &mut Child, deadline: Instant) -> Result<ExitStatus> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
@@ -309,37 +429,187 @@ fn wait_deadline(child: &mut Child, deadline: Instant) -> Result<std::process::E
     }
 }
 
-fn recv_deadline(
-    rx: &mpsc::Receiver<std::result::Result<Vec<u8>, String>>,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    let rem = deadline.saturating_duration_since(Instant::now());
-    let res = rx
-        .recv_timeout(rem)
-        .map_err(|_| "authority stdout timed out")?;
-    res.map_err(Into::into)
+#[cfg(target_os = "linux")]
+fn set_nonblocking(fd: i32) -> io::Result<()> {
+    // SAFETY: `fd` is a valid open pipe file descriptor; F_GETFL/F_SETFL set O_NONBLOCK.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a valid open pipe file descriptor.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
-fn unwrap_response(raw: &[u8], expected_ops: u16) -> Result<Vec<u8>> {
-    if raw.len() < 14 {
-        return Err("authority response frame truncated".into());
+#[cfg(target_os = "linux")]
+fn poll_fd(fd: i32, events: i16, deadline: Instant) -> Result<()> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err("authority RPC timed out".into());
+        }
+        let rem_ms = remaining_poll_ms(deadline);
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` struct.
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc == 0 {
+            return Err("authority RPC timed out".into());
+        }
+        retry_or_io_err(io::Error::last_os_error())?;
     }
-    validate_ack(raw)?;
-    let frame_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
-    if frame_len < 2 || raw.len() != 12 + frame_len {
-        return Err("authority response frame length mismatch".into());
+}
+
+#[cfg(target_os = "linux")]
+fn remaining_poll_ms(deadline: Instant) -> i32 {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    i32::try_from(rem.as_millis()).unwrap_or(i32::MAX)
+}
+
+#[cfg(target_os = "linux")]
+fn retry_or_io_err(err: io::Error) -> Result<()> {
+    if err.kind() == io::ErrorKind::Interrupted {
+        return Ok(());
     }
-    let count = u16::from_le_bytes([raw[12], raw[13]]);
+    Err(err.into())
+}
+
+fn exchange_pipes(
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    frame: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut stdin = stdin;
+        let mut stdout = stdout;
+        set_nonblocking(stdin.as_raw_fd())?;
+        set_nonblocking(stdout.as_raw_fd())?;
+        write_all_deadline(&mut stdin, frame, deadline)?;
+        drop(stdin);
+        read_framed_response(&mut stdout, deadline)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (stdin, stdout, frame, deadline);
+        Err("rattle authority pipe exchange is only supported on Linux".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_all_deadline(stdin: &mut ChildStdin, data: &[u8], deadline: Instant) -> Result<()> {
+    let mut written = 0usize;
+    while written < data.len() {
+        poll_fd(stdin.as_raw_fd(), libc::POLLOUT, deadline)?;
+        written += write_once(stdin, &data[written..])?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn write_once(stdin: &mut impl Write, chunk: &[u8]) -> Result<usize> {
+    match stdin.write(chunk) {
+        Ok(0) => Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+        Ok(n) => Ok(n),
+        Err(err) if is_retryable(&err) => Ok(0),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_framed_response(stdout: &mut ChildStdout, deadline: Instant) -> Result<Vec<u8>> {
+    let mut ack = [0u8; 8];
+    read_exact_deadline(stdout, &mut ack, deadline)?;
+    validate_ack(&ack)?;
+    let mut len_buf = [0u8; 4];
+    read_exact_deadline(stdout, &mut len_buf, deadline)?;
+    let resp_len = validate_resp_len(u32::from_le_bytes(len_buf))?;
+    let mut body = vec![0u8; resp_len];
+    read_exact_deadline(stdout, &mut body, deadline)?;
+    ensure_stdout_eof(stdout, deadline)?;
+    Ok(body)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_stdout_eof(stdout: &mut ChildStdout, deadline: Instant) -> Result<()> {
+    loop {
+        poll_fd(stdout.as_raw_fd(), libc::POLLIN, deadline)?;
+        if read_eof_probe(stdout)? {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_eof_probe(stdout: &mut impl Read) -> Result<bool> {
+    let mut probe = [0u8; 1];
+    match stdout.read(&mut probe) {
+        Ok(0) => Ok(true),
+        Ok(_) => Err("unexpected trailing bytes after authority response frame".into()),
+        Err(err) if is_retryable(&err) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_exact_deadline(stdout: &mut ChildStdout, dst: &mut [u8], deadline: Instant) -> Result<()> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        poll_fd(stdout.as_raw_fd(), libc::POLLIN, deadline)?;
+        filled += read_once(stdout, &mut dst[filled..])?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_once(stdout: &mut impl Read, dst: &mut [u8]) -> Result<usize> {
+    match stdout.read(dst) {
+        Ok(0) => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+        Ok(n) => Ok(n),
+        Err(err) if is_retryable(&err) => Ok(0),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_retryable(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    )
+}
+
+fn validate_resp_len(raw: u32) -> Result<usize> {
+    let len = raw as usize;
+    if !(2..=MAX_FRAME_LEN).contains(&len) {
+        return Err("authority response frame length out of bounds".into());
+    }
+    Ok(len)
+}
+
+fn unwrap_response_body(body: &[u8], expected_ops: u16) -> Result<Vec<u8>> {
+    if body.len() < 2 {
+        return Err("authority response body truncated".into());
+    }
+    let count = u16::from_le_bytes([body[0], body[1]]);
     if count != expected_ops {
         return Err("authority response op_count mismatch".into());
     }
-    Ok(raw[14..].to_vec())
+    Ok(body[2..].to_vec())
 }
 
-fn validate_ack(raw: &[u8]) -> Result<()> {
-    let ver = u16::from_le_bytes([raw[4], raw[5]]);
-    let caps = u16::from_le_bytes([raw[6], raw[7]]);
-    if &raw[0..4] != b"CMRK" || ver != PROTOCOL_VERSION || caps != REQUIRED_CAPABILITIES {
+fn validate_ack(ack: &[u8; 8]) -> Result<()> {
+    let ver = u16::from_le_bytes([ack[4], ack[5]]);
+    let caps = u16::from_le_bytes([ack[6], ack[7]]);
+    if &ack[0..4] != b"CMRK" || ver != PROTOCOL_VERSION || caps != REQUIRED_CAPABILITIES {
         return Err("authority handshake ack invalid".into());
     }
     Ok(())
@@ -666,8 +936,45 @@ fn expand_schedule(block: &[u8; 64]) -> [u32; 64] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::symlink;
+
+    struct ScriptedIo(Option<io::ErrorKind>, usize);
+    impl Write for ScriptedIo {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            match self.0 {
+                Some(kind) => Err(io::Error::from(kind)),
+                None => Ok(self.1),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Read for ScriptedIo {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            match self.0 {
+                Some(kind) => Err(io::Error::from(kind)),
+                None => Ok(self.1),
+            }
+        }
+    }
+
+    struct FlakyRead(u8);
+    impl Read for FlakyRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                2 => {
+                    buf[0] = b'x';
+                    Ok(1)
+                }
+                _ => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            }
+        }
+    }
 
     #[test]
     fn env_config_and_sha256_validation_cover_all_paths() {
@@ -744,18 +1051,17 @@ mod tests {
     }
 
     #[test]
-    fn frame_decoders_and_elf_checks_cover_valid_and_error_paths() {
+    fn frame_decoders_and_sealed_memfd_checks_cover_valid_and_error_paths() {
         assert!(encode_frame(&vec![0u8; MAX_FRAME_LEN], 1).is_err());
         let ok_frame = encode_frame(&[0x43, 1, 0, b'a'], 1).unwrap();
         assert_eq!(&ok_frame[0..4], b"CMRA");
-        assert!(unwrap_response(b"short", 1).is_err());
-        assert!(unwrap_response(b"BAD!\x02\x00\x07\x00\x03\x00\x00\x00\x01\x00\x01", 1).is_err());
-        assert!(unwrap_response(b"CMRK\x02\x00\x07\x00\x01\x00\x00\x00\x01\x00", 1).is_err());
-        assert!(unwrap_response(b"CMRK\x02\x00\x07\x00\x03\x00\x00\x00\x02\x00\x01", 1).is_err());
-        assert_eq!(
-            unwrap_response(b"CMRK\x02\x00\x07\x00\x03\x00\x00\x00\x01\x00\x07", 1).unwrap(),
-            vec![7]
-        );
+        assert!(validate_ack(b"CMRK\x02\x00\x07\x00").is_ok());
+        assert!(validate_ack(b"BAD!\x02\x00\x07\x00").is_err());
+        assert!(validate_resp_len(1).is_err());
+        assert_eq!(validate_resp_len(2).unwrap(), 2);
+        assert!(unwrap_response_body(&[0], 1).is_err());
+        assert!(unwrap_response_body(&[2, 0, 1], 1).is_err());
+        assert_eq!(unwrap_response_body(&[1, 0, 7], 1).unwrap(), vec![7]);
 
         let mut buf = Vec::new();
         assert!(push_bytes(&mut buf, &[b'a'; 10], 4).is_err());
@@ -781,24 +1087,55 @@ mod tests {
         assert!(dec_len_bytes(&[0]).is_err());
         assert!(dec_len_bytes(&[5, 0, 1]).is_err());
 
+        check_sealed_memfd_guards();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_sealed_memfd_guards() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(open_verified_elf(dir.path(), None).is_err());
+        assert!(spawn_authority_process(dir.path(), None).is_err());
+        assert!(
+            spawn_authority_process(Path::new(OsStr::from_bytes(b"/tmp/\0bad")), None).is_err()
+        );
         let non_elf = dir.path().join("script");
         std::fs::write(&non_elf, b"#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&non_elf, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(open_verified_elf(&non_elf, None).is_err());
+        assert!(spawn_authority_process(&non_elf, None).is_err());
+        let tiny = dir.path().join("tiny.elf");
+        std::fs::write(&tiny, b"\x7fE").unwrap();
+        std::fs::set_permissions(&tiny, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(spawn_authority_process(&tiny, None).is_err());
         let link = dir.path().join("link");
         symlink(&non_elf, &link).unwrap();
-        assert!(open_verified_elf(&link, None).is_err());
+        assert!(spawn_authority_process(&link, None).is_err());
+
+        let fifo = dir.path().join("pipe.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(spawn_authority_process(&fifo, None).is_err());
+
+        let huge = dir.path().join("huge.elf");
+        let f = File::create(&huge).unwrap();
+        f.set_len(MAX_BINARY_BYTES + 1).unwrap();
+        assert!(spawn_authority_process(&huge, None).is_err());
+
         let fake_elf = dir.path().join("fake.elf");
         std::fs::write(&fake_elf, b"\x7fELFxxxx").unwrap();
+        std::fs::set_permissions(&fake_elf, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(spawn_authority_process(&fake_elf, None).is_err());
+
         std::fs::set_permissions(&fake_elf, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(open_verified_elf(&fake_elf, Some(&"0".repeat(64))).is_err());
+        assert!(spawn_authority_process(&fake_elf, Some(&"0".repeat(64))).is_err());
         let mut h = Sha256::new();
         h.update(b"\x7fELFxxxx");
         let good_sha = h.finalize_hex();
-        let file = open_verified_elf(&fake_elf, Some(&good_sha)).unwrap();
-        assert!(spawn_verified_fd(&file).is_err());
+        let ro = prepare_sealed_authority(&fake_elf, Some(&good_sha)).unwrap();
+        // Verify all 4 immutable seals were applied on the memfd.
+        let seals = unsafe { libc::fcntl(ro.as_raw_fd(), libc::F_GET_SEALS) };
+        let expected_seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        assert_eq!(seals & expected_seals, expected_seals);
+        drop(ro);
         let cfg = Config {
             mode: Mode::Shadow,
             path: Some(fake_elf),
@@ -812,60 +1149,95 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn exchange_and_wait_and_policy_kernel_tags_cover_remaining_branches() {
+    fn poll_exchange_deadlines_and_io_helpers_cover_all_branches() {
         let frame = encode_frame(&[0x43, 0, 0], 1).unwrap();
-        let mut ok_child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let resp = exchange_and_wait(
-            &mut ok_child,
-            &frame,
-            1,
-            Instant::now() + Duration::from_secs(2),
-        )
-        .unwrap();
-        assert_eq!(resp, vec![0]);
-
-        let mut fail_child = Command::new("/bin/sh")
-            .args(["-c", "cat >/dev/null; exit 1"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        assert!(
-            exchange_and_wait(
-                &mut fail_child,
-                &frame,
-                1,
-                Instant::now() + Duration::from_secs(2)
-            )
-            .is_err()
+        let ok_child = spawn_sh(
+            "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'",
+        );
+        assert_eq!(
+            run_child_one_shot(ok_child, &frame, 1, Duration::from_secs(2)).unwrap(),
+            vec![0]
         );
 
-        let mut hung = Command::new("/bin/sleep")
-            .arg("5")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+        let no_pipes = Command::new("/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        assert!(
-            exchange_and_wait(
-                &mut hung,
-                &frame,
-                1,
-                Instant::now() + Duration::from_millis(25)
-            )
-            .is_err()
+        assert!(run_child_one_shot(no_pipes, &frame, 1, Duration::from_secs(2)).is_err());
+
+        let trailing = spawn_sh(
+            "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000X'",
         );
-        let _ = hung.kill();
-        let _ = hung.wait();
+        assert!(run_child_one_shot(trailing, &frame, 1, Duration::from_secs(2)).is_err());
+
+        let fail_child = spawn_sh(
+            "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'; exit 1",
+        );
+        assert!(run_child_one_shot(fail_child, &frame, 1, Duration::from_secs(2)).is_err());
+
+        // Stalled child with >64 KiB frame must hit deadline without deadlocking stdin write.
+        let big_frame = vec![b'A'; 131_072];
+        let stalled_write = spawn_sh("sleep 5");
+        let started = Instant::now();
+        assert!(
+            run_child_one_shot(stalled_write, &big_frame, 1, Duration::from_millis(60)).is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let hung_exit = spawn_sh(
+            "cat >/dev/null; printf 'CMRK\\002\\000\\007\\000\\003\\000\\000\\000\\001\\000\\000'; exec >/dev/null; sleep 5",
+        );
+        assert!(run_child_one_shot(hung_exit, &frame, 1, Duration::from_millis(60)).is_err());
+
+        check_io_and_kernel_helpers();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_sh(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_io_and_kernel_helpers() {
+        let mut flaky = FlakyRead(0);
+        let mut b = [0u8; 4];
+        assert_eq!(read_chunk_retry_eintr(&mut flaky, &mut b).unwrap(), 1);
+        assert!(read_chunk_retry_eintr(&mut flaky, &mut b).is_err());
+        assert_eq!(add_bounded_len(10, 5).unwrap(), 15);
+        assert!(add_bounded_len(MAX_BINARY_BYTES, 1).is_err());
+        let _ = map_open_error(io::Error::from_raw_os_error(libc::ELOOP));
+        let _ = map_open_error(io::Error::from_raw_os_error(libc::ENOENT));
+        assert_eq!(write_once(&mut ScriptedIo(None, 3), b"abc").unwrap(), 3);
+        assert_eq!(
+            write_once(&mut ScriptedIo(Some(io::ErrorKind::WouldBlock), 0), b"a").unwrap(),
+            0
+        );
+        assert!(write_once(&mut ScriptedIo(None, 0), b"a").is_err());
+        assert!(write_once(&mut ScriptedIo(Some(io::ErrorKind::BrokenPipe), 0), b"a").is_err());
+        assert_eq!(read_once(&mut ScriptedIo(None, 2), &mut b).unwrap(), 2);
+        assert_eq!(
+            read_once(&mut ScriptedIo(Some(io::ErrorKind::Interrupted), 0), &mut b).unwrap(),
+            0
+        );
+        assert!(read_once(&mut ScriptedIo(None, 0), &mut b).is_err());
+        assert!(read_once(&mut ScriptedIo(Some(io::ErrorKind::BrokenPipe), 0), &mut b).is_err());
+        assert!(read_eof_probe(&mut ScriptedIo(None, 0)).unwrap());
+        assert!(!read_eof_probe(&mut ScriptedIo(Some(io::ErrorKind::WouldBlock), 0)).unwrap());
+        assert!(read_eof_probe(&mut ScriptedIo(None, 1)).is_err());
+        assert!(read_eof_probe(&mut ScriptedIo(Some(io::ErrorKind::BrokenPipe), 0)).is_err());
+        assert!(retry_or_io_err(io::Error::from(io::ErrorKind::Interrupted)).is_ok());
+        assert!(retry_or_io_err(io::Error::from(io::ErrorKind::BrokenPipe)).is_err());
+        assert!(set_nonblocking(-1).is_err());
+        assert!(poll_fd(-1, libc::POLLIN, Instant::now()).is_err());
 
         for tag in 0..=4 {
             let _ = AnsiDecodeError::from_tag(tag).map(AnsiDecodeError::message);

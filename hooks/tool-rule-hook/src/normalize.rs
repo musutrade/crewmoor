@@ -1,6 +1,6 @@
 use crate::{
     Result, absolute, authority,
-    policy_kernel::{self, ManagedTool, NpmSubcommand, WrapperOption},
+    policy_kernel::{ManagedTool, NpmSubcommand, WrapperOption},
 };
 use std::path::Path;
 
@@ -61,8 +61,8 @@ pub(crate) fn argv_for_allow(input: &[String], cwd: Option<&Path>) -> Result<Vec
     }
 }
 
-pub(crate) fn python(program: &str) -> bool {
-    policy_kernel::classify_managed_tool(program.as_bytes()) == ManagedTool::Python
+pub(crate) fn python(program: &str) -> Result<bool> {
+    Ok(authority::classify_managed_tool(program.as_bytes())? == ManagedTool::Python)
 }
 
 /// Index of the source selector; unknown flags remain explicit unknowns.
@@ -113,9 +113,14 @@ fn python_argv(argv: &[String], cwd: Option<&Path>) -> Result<Vec<String>> {
     Ok(result)
 }
 
-pub(crate) fn python_script(argv: &[String]) -> bool {
-    argv.first().is_some_and(|program| python(program))
-        && argv.get(1).is_some_and(|script| !script.starts_with('-'))
+pub(crate) fn python_script(argv: &[String]) -> Result<bool> {
+    let Some(program) = argv.first() else {
+        return Ok(false);
+    };
+    if !python(program)? {
+        return Ok(false);
+    }
+    Ok(argv.get(1).is_some_and(|script| !script.starts_with('-')))
 }
 
 fn npm_prefix(argv: &[String]) -> Result<(Vec<String>, Option<String>)> {

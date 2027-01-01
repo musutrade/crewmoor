@@ -402,4 +402,63 @@ fn broken_rattle_authority_env_fails_closed_without_rust_fallback() {
             .unwrap()
             .contains("checker failure")
     );
+
+    // `validate` with allow + skip_source must also fail closed when authority is broken.
+    let script_rules = root.path().join("script-rules.json");
+    fs::write(
+        &script_rules,
+        json!({
+            "base_dir": root.path(),
+            "entries": [{"argv": ["python3", "tools/check.py"], "label": "py"}],
+            "allow": [["python3", "tools/check.py", "fast"]],
+            "skip_source": [["python3", "tools/check.py", "fast"]],
+            "feedback": "denied"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let val_out = Command::new(env!("CARGO_BIN_EXE_tool-rule-hook"))
+        .arg("validate")
+        .arg(&script_rules)
+        .env("CREWMOOR_RATTLE_AUTHORITY", root.path().join("missing.elf"))
+        .env_remove("CREWMOOR_RATTLE_AUTHORITY_SHA256")
+        .env_remove("CREWMOOR_RATTLE_AUTHORITY_MODE")
+        .output()
+        .unwrap();
+    assert!(!val_out.status.success());
+
+    // `command -v cargo` must also fail closed when authority is broken.
+    let query_event = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "command -v cargo"},
+        "cwd": root.path(),
+        "session_id": "s1"
+    });
+    let mut qchild = Command::new(env!("CARGO_BIN_EXE_tool-rule-hook"))
+        .arg("hook")
+        .env("TOOL_RULE_HOOK_RULES", &rules)
+        .env("CREWMOOR_RATTLE_AUTHORITY", root.path().join("missing.elf"))
+        .env_remove("CREWMOOR_RATTLE_AUTHORITY_SHA256")
+        .env_remove("CREWMOOR_RATTLE_AUTHORITY_MODE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    qchild
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(query_event.to_string().as_bytes())
+        .unwrap();
+    let qout = qchild.wait_with_output().unwrap();
+    let qval: Value = serde_json::from_slice(&qout.stdout).unwrap();
+    assert_eq!(qval["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        qval["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("checker failure")
+    );
 }
