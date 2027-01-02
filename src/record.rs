@@ -214,6 +214,14 @@ fn record_from_v1(v1: RecordV1) -> std::result::Result<Record, String> {
 }
 
 fn record_from_v2(v2: RecordV2) -> std::result::Result<Record, String> {
+    if !v2.host_state.matches_runtime(&v2.config.runtime) {
+        return Err("record host_state does not match config.runtime".into());
+    }
+    if let Some(spec) = &v2.config.host_spec
+        && !spec.matches_runtime(&v2.config.runtime)
+    {
+        return Err("record config.host_spec does not match config.runtime".into());
+    }
     Ok(Record {
         schema_version: v2.schema_version,
         crewmoor_version: v2.crewmoor_version,

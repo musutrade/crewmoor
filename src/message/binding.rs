@@ -338,14 +338,43 @@ fn binding_from_v1(v1: BindingV1) -> std::result::Result<Binding, String> {
 }
 
 fn binding_from_v2(v2: BindingV2) -> std::result::Result<Binding, String> {
+    let config = msg_config_from_v2(v2.config);
+    check_binding_v2_runtime(
+        &config,
+        &v2.host_binding,
+        &v2.dispatcher.host_member,
+        &v2.worker.host_member,
+    )?;
     Ok(Binding {
         schema_version: v2.schema_version,
-        config: msg_config_from_v2(v2.config),
+        config,
         team: v2.team,
         host_binding: v2.host_binding,
         dispatcher: member_from_v2(v2.dispatcher),
         worker: member_from_v2(v2.worker),
     })
+}
+
+fn check_binding_v2_runtime(
+    config: &Config,
+    host_binding: &HostBindingState,
+    dispatcher: &HostMemberState,
+    worker: &HostMemberState,
+) -> std::result::Result<(), String> {
+    if !host_binding.matches_runtime(&config.runtime) {
+        return Err("binding host_binding does not match config.runtime".into());
+    }
+    if config
+        .host_spec
+        .as_ref()
+        .is_some_and(|spec| !spec.matches_runtime(&config.runtime))
+    {
+        return Err("binding config.host_spec does not match config.runtime".into());
+    }
+    if !dispatcher.matches_runtime(&config.runtime) || !worker.matches_runtime(&config.runtime) {
+        return Err("binding member host_member does not match config.runtime".into());
+    }
+    Ok(())
 }
 
 impl Serialize for Binding {

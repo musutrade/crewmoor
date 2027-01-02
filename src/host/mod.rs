@@ -308,16 +308,18 @@ impl HostAdapter {
         }
     }
 
+    pub fn prepare_deliver_args(self, recipient: &Member, text: &str) -> Result<Vec<String>> {
+        self.check_deliver_size(text)?;
+        Ok(self.prompt_args(&recipient.handle, text))
+    }
+
     pub fn deliver(
         self,
         binding: &Binding,
-        recipient: &Member,
-        text: &str,
+        args: &[String],
         transport_impl: &impl Transport,
     ) -> Result<Value> {
-        self.check_deliver_size(text)?;
-        let args = self.prompt_args(&recipient.handle, text);
-        transport_impl.call(&binding.config, &args)
+        transport_impl.call(&binding.config, args)
     }
 
     fn check_deliver_size(self, text: &str) -> Result<()> {
@@ -393,14 +395,12 @@ impl HostAdapter {
         }
     }
 
-    pub fn deliver_compact(
+    pub fn plan_compact(
         self,
-        config: &message::Config,
         member: &Member,
         snapshot: &Value,
         agent: &AgentKind,
-        transport_impl: &impl Transport,
-    ) -> Result<Value> {
+    ) -> Result<Vec<String>> {
         let caps = self.capabilities(agent);
         let facts = CapsCompactAdmissionFacts {
             caps,
@@ -413,8 +413,16 @@ impl HostAdapter {
                 && snapshot["status"]["state"].as_str() == Some("done"),
         };
         let admission = crate::authority::runtime::decide_compact_admission_by_caps(facts)?;
-        let args = self.compact_args(admission, &member.handle)?;
-        transport_impl.call(config, &args)
+        self.compact_args(admission, &member.handle)
+    }
+
+    pub fn deliver_compact(
+        self,
+        config: &message::Config,
+        args: &[String],
+        transport_impl: &impl Transport,
+    ) -> Result<Value> {
+        transport_impl.call(config, args)
     }
 
     fn compact_args(self, admission: CapsCompactAdmission, handle: &str) -> Result<Vec<String>> {

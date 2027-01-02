@@ -200,6 +200,13 @@ pub enum HostRecordState {
 }
 
 impl HostRecordState {
+    pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
+        matches!(
+            (self, runtime),
+            (Self::HerdrTui { .. }, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+        )
+    }
+
     pub fn default_for(runtime: &Runtime) -> Self {
         match runtime {
             Runtime::Tui => Self::HerdrTui {
@@ -286,6 +293,13 @@ pub enum HostBindingState {
 }
 
 impl HostBindingState {
+    pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
+        matches!(
+            (self, runtime),
+            (Self::HerdrTui { .. }, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+        )
+    }
+
     pub fn for_runtime(runtime: &Runtime, socket_device: u64, socket_inode: u64) -> Self {
         match runtime {
             Runtime::Tui => Self::HerdrTui {
@@ -329,4 +343,13 @@ pub enum HostMemberState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         core: Option<crate::message::core::Identity>,
     },
+}
+
+impl HostMemberState {
+    pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
+        matches!(
+            (self, runtime),
+            (Self::HerdrTui { .. }, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+        )
+    }
 }

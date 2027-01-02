@@ -326,13 +326,15 @@ fn submit_compact(target: &Target, transport: &impl Transport) -> Result<Option<
         &target.member.context,
         &target.session,
     )?;
-    let result = target.config.adapter().deliver_compact(
-        &target.config,
-        &target.member,
-        &target.snapshot,
-        &target.agent,
-        transport,
-    );
+    let args =
+        target
+            .config
+            .adapter()
+            .plan_compact(&target.member, &target.snapshot, &target.agent)?;
+    let result = target
+        .config
+        .adapter()
+        .deliver_compact(&target.config, &args, transport);
     confirm_submission(target, result, transport)
 }
 

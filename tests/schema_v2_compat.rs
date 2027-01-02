@@ -398,6 +398,79 @@ fn fail_closed_on_invalid_versions_unknown_fields_and_mixed_v1_v2_shapes() {
     let mut mixed_v2_bind = valid_v2_bind;
     mixed_v2_bind["socket_inode"] = json!(99);
     assert!(serde_json::from_value::<Binding>(mixed_v2_bind).is_err());
+
+    assert_v2_runtime_enum_mismatch_rejected(&base, &bin, &sock, &reg, &disp, &work);
+}
+
+fn assert_v2_runtime_enum_mismatch_rejected(
+    base: &Path,
+    bin: &Path,
+    sock: &Path,
+    reg: &Path,
+    disp: &feedback::Context,
+    work: &feedback::Context,
+) {
+    let paths = V1Paths {
+        base,
+        bin,
+        sock,
+        reg,
+    };
+    let rec_v2 = serde_json::to_value(
+        serde_json::from_value::<Record>(v1_record_json(
+            &paths,
+            "worker",
+            &work.instance,
+            "w9:p1",
+            Some(1),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut bad_rec_state = rec_v2.clone();
+    bad_rec_state["host_state"] = json!({"kind": "herdr_core"});
+    let err = serde_json::from_value::<Record>(bad_rec_state)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("host_state"), "{err}");
+
+    let mut bad_rec_cfg = rec_v2;
+    bad_rec_cfg["config"]["host_spec"] = json!({"kind": "herdr_core"});
+    let err = serde_json::from_value::<Record>(bad_rec_cfg)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("host_spec"), "{err}");
+
+    let bind_v2 = serde_json::to_value(
+        serde_json::from_value::<Binding>(v1_binding_json(bin, sock, reg, disp, work, Some(1)))
+            .unwrap(),
+    )
+    .unwrap();
+    for (label, mutate) in [
+        (
+            "host_binding",
+            (|doc: &mut Value| {
+                doc["host_binding"] =
+                    json!({"kind": "herdr_core", "socket_device": 7, "socket_inode": 42});
+            }) as fn(&mut Value),
+        ),
+        ("host_spec", |doc: &mut Value| {
+            doc["config"]["host_spec"] = json!({"kind": "herdr_core"});
+        }),
+        ("dispatcher", |doc: &mut Value| {
+            doc["dispatcher"]["host_member"] = json!({"kind": "herdr_core"});
+        }),
+        ("worker", |doc: &mut Value| {
+            doc["worker"]["host_member"] = json!({"kind": "herdr_core"});
+        }),
+    ] {
+        let mut doc = bind_v2.clone();
+        mutate(&mut doc);
+        assert!(
+            serde_json::from_value::<Binding>(doc).is_err(),
+            "expected mismatch failure for {label}"
+        );
+    }
 }
 
 #[test]
@@ -626,6 +699,213 @@ fn cover_spec_enum_accessors() {
     assert_eq!(bind_core.socket_id(), (1, 2));
 
     let _member_core = HostMemberState::HerdrCore { core: None };
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn oversized_tui_prepare_deliver_args_fails_pre_submit_without_unconfirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let bin = make_exec(&base.join("herdr"));
+    let sock = base.join("host.sock");
+    let _listener = UnixListener::bind(&sock).unwrap();
+    let reg = base.join("reg");
+    let disp = register(&reg, &base, "lead", "s-lead");
+    let work = register(&reg, &base, "worker", "s-worker");
+
+    let binding: Binding =
+        serde_json::from_value(v1_binding_json(&bin, &sock, &reg, &disp, &work, Some(1))).unwrap();
+    let huge = "x".repeat(132_000);
+    let err = HostAdapter::HerdrTui
+        .prepare_deliver_args(&binding.worker, &huge)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nothing submitted"), "{err}");
+    assert!(
+        !err.contains(crewmoor::message::SUBMISSION_UNCONFIRMED),
+        "{err}"
+    );
+}
+
+struct DenyCompactCoreTransport {
+    cwd: PathBuf,
+    argv: Vec<String>,
+    send_calls: std::cell::Cell<usize>,
+}
+
+impl crewmoor::message::Transport for DenyCompactCoreTransport {
+    fn call(
+        &self,
+        _config: &crewmoor::message::Config,
+        args: &[String],
+    ) -> crewmoor::Result<Value> {
+        match args.first().map(String::as_str) {
+            Some("server") => Ok(json!({"core": {"id": "c-compact"}, "version": "0.1.23"})),
+            Some("get") => Ok(json!({
+                "address": "t-work",
+                "created_ms": 1,
+                "pid": std::process::id(),
+                "cwd": self.cwd,
+                "argv": self.argv,
+                "state": "live",
+                "reported": true,
+                "status": {"state": "unknown"}
+            })),
+            Some("send") => {
+                self.send_calls.set(self.send_calls.get() + 1);
+                Err("denied /compact admission must never invoke terminal.send".into())
+            }
+            _ => Err(format!("unexpected transport args: {args:?}").into()),
+        }
+    }
+}
+
+#[test]
+fn denied_compact_admission_fails_pre_write_without_unconfirmed_or_send_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let bin = std::env::current_exe().unwrap();
+    let sock = base.join("core.sock");
+    let _listener = UnixListener::bind(&sock).unwrap();
+    let app_target = base.join("app.toml");
+    fs::write(
+        &app_target,
+        format!(
+            "session = \"s\"\nsocket = \"{}\"\ncore_id = \"c-compact\"\nmachine = \"m\"\n",
+            sock.display()
+        ),
+    )
+    .unwrap();
+    let reg = base.join("reg");
+    let team_dir = base.join("teams/cmp");
+    fs::create_dir_all(team_dir.join("roles/worker")).unwrap();
+    let team = build_compact_core_team(&cwd, &bin, &app_target, &reg);
+    fs::write(
+        team_dir.join("team.json"),
+        serde_json::to_vec(&team).unwrap(),
+    )
+    .unwrap();
+
+    let ctx = feedback::register(
+        &reg,
+        feedback::Registration {
+            team: "cmp".into(),
+            role: "worker".into(),
+            task: "issue-153".into(),
+            cwd: cwd.clone(),
+            agent: AgentKind::Codex,
+            agent_version: None,
+            evidence: feedback::Evidence::Synthetic,
+            native_session_id: Some("s-work".into()),
+        },
+    )
+    .unwrap();
+    fs::write(
+        team_dir.join("roles/worker/context.json"),
+        serde_json::to_vec(&ctx).unwrap(),
+    )
+    .unwrap();
+    let stop_ev = json!({
+        "session_id": "s-work",
+        "cwd": cwd,
+        "hook_event_name": "Stop"
+    });
+    feedback::ingest(
+        &reg,
+        &ctx.instance,
+        &AgentKind::Codex,
+        &serde_json::to_vec(&stop_ev).unwrap(),
+    )
+    .unwrap();
+
+    let mut rec = write_observed_core_record(&cwd, &bin, &app_target, &reg, &team_dir, &ctx);
+    let argv = crewmoor::core::launch_argv(&rec);
+    rec.agent_image = Some(crewmoor::process::Executable::capture(&bin).unwrap());
+    rec.save().unwrap();
+
+    let transport = DenyCompactCoreTransport {
+        cwd,
+        argv,
+        send_calls: std::cell::Cell::new(0),
+    };
+    let err = crewmoor::team::compact(&team_dir, "worker", &transport)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("refusing /compact"), "{err}");
+    assert!(
+        !err.contains(crewmoor::message::SUBMISSION_UNCONFIRMED),
+        "denied /compact admission must not report SUBMISSION_UNCONFIRMED: {err}"
+    );
+    assert_eq!(transport.send_calls.get(), 0);
+}
+
+fn build_compact_core_team(base: &Path, bin: &Path, app_target: &Path, reg: &Path) -> Team {
+    serde_json::from_value(json!({
+        "team": "cmp",
+        "task": "issue-153",
+        "runtime": "core",
+        "runtime_binary": bin,
+        "runtime_version": "hc 0.1.23",
+        "app_target": app_target,
+        "feedback_registry": reg,
+        "evidence": "synthetic",
+        "dispatcher": "lead",
+        "roles": [
+            {"role": "lead", "cwd": base, "agent": "codex", "agent_executable": bin},
+            {"role": "worker", "cwd": base, "agent": "codex", "agent_executable": bin}
+        ]
+    }))
+    .unwrap()
+}
+
+fn write_observed_core_record(
+    base: &Path,
+    bin: &Path,
+    app_target: &Path,
+    reg: &Path,
+    team_dir: &Path,
+    ctx: &feedback::Context,
+) -> Record {
+    let app = crewmoor::app::Binding::load(app_target, &Runtime::Core).unwrap();
+    let cfg = Config {
+        schema_version: Some(CURRENT_SCHEMA_VERSION),
+        team: "cmp".into(),
+        role: "worker".into(),
+        runtime: Runtime::Core,
+        cwd: base.to_path_buf(),
+        store: team_dir.join("roles/worker"),
+        endpoint_dir: None,
+        runtime_binary: bin.to_path_buf(),
+        runtime_version: "hc 0.1.23".into(),
+        agent: AgentKind::Codex,
+        agent_executable: bin.to_path_buf(),
+        agent_version: None,
+        agent_args: Vec::new(),
+        feedback_instance: Some(ctx.instance.clone()),
+        initial_prompt: None,
+        opencode: None,
+        feedback_registry: Some(reg.to_path_buf()),
+        tool_guard: None,
+        label: None,
+        trust_cwd: false,
+        defer_initial_prompt: false,
+        auto_compact_override: None,
+        host_spec: Some(HostConfig::HerdrCore {
+            app: Some(app),
+            app_target: None,
+            team_project: None,
+        }),
+    };
+    let mut rec = Record::prepare(cfg, &crewmoor::team::launch_root(team_dir, "worker")).unwrap();
+    rec.phase = crewmoor::record::Phase::Observed;
+    rec.accepted = Some(true);
+    rec.server = Some(crewmoor::process::identity(std::process::id()).unwrap());
+    rec.handle = Some("t-work".into());
+    rec.created_ms = Some(1);
+    rec.capture_socket().unwrap();
+    rec.save().unwrap();
+    rec
 }
 
 fn register(reg: &Path, cwd: &Path, role: &str, sess: &str) -> feedback::Context {
