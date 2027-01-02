@@ -1345,6 +1345,7 @@ fn write_minimal_binding(
         },
         dispatcher: d_member,
         worker: w_member,
+        remote: None,
     };
     let path = base.join("binding.json");
     fs::write(&path, serde_json::to_vec(&binding).unwrap()).unwrap();

@@ -4,7 +4,10 @@ Issue #9 adds a message entry for one fixed dispatcher/worker pair; Issue #11 ad
 the existing herdr-core socket path. Issue #155 adds optional poll-free liveness
 metadata (`reply_by` / `sla_hint`), verifiable receiver-side `(binding_id, message_id)`
 idempotency ledgers (`intake-ledger.jsonl`), explicit CMRA-gated `crewmoor message resend`,
-and platform-agnostic operator escalations — see [escalations.md](escalations.md). Both roles use the same local runtime socket.
+and platform-agnostic operator escalations — see [escalations.md](escalations.md).
+Issue #156 adds non-shared-filesystem `file://` and `ssh://` `EndpointUri` descriptors,
+`(host_id, role, session_ref)` logical addressing, and the zero-daemon `crewmoor receive`
+entrypoint for cross-host and heterogeneous handoffs — see [remote-endpoints.md](remote-endpoints.md). Both roles use the same local runtime socket in single-host mode.
 Codex, Claude, Antigravity CLI and explicit OpenCode v2 identities are accepted,
 using the existing AgentKind and Issue #4 feedback contexts. This entry does not
 launch, register with Herdr, rename, move or close an Agent, pane or server.

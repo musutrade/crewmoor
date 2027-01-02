@@ -18,8 +18,8 @@ use wake::Wake;
 
 pub(crate) use hook::hook;
 pub use reconcile::{ReconcileReport, format_reconcile_compact, reconcile};
-pub(crate) use ticket::has_pending_tickets;
 pub use ticket::{TICKET_DIRECTORY, revoke_instance};
+pub(crate) use ticket::{find_pending_intake, has_pending_tickets};
 
 const INPUT_LIMIT: u64 = 1_048_576;
 /// Written by the native PreInvocation Hook when a model turn starts.
@@ -84,10 +84,14 @@ pub(super) fn send_with_hash(
     };
     let wake = Wake::bind(&ticket)?;
     let created_ms = now_ms()?;
-    let sender = sender_member(binding, recipient);
+    let sender_instance = if binding.remote.is_some() {
+        None
+    } else {
+        Some(sender_member(binding, recipient).context.instance.clone())
+    };
     ticket.publish(&Pending {
-        sender_instance: Some(sender.context.instance.clone()),
-        binding_id: Some(super::dedup::binding_id(binding)),
+        sender_instance,
+        binding_id: Some(binding.effective_binding_id()),
         payload_sha256,
         recipient_instance: recipient.context.instance.clone(),
         expected_conversation_id: session.into(),

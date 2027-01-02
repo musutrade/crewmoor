@@ -40,7 +40,9 @@ Existing sessions are not imported into this workflow.
 | Command | Responsibility |
 |---|---|
 | `crewmoor team` | Generate factual config, start/stop a team, bind workers, inspect read-only `status`, `rotate`, `compact`, `constraint`, `allow-rule`, `rename-tabs` |
-| `crewmoor message` | Bind pairs, `send` (file or `-` stdin, optional `--verify-handoff`), read-only `query` receipts, `reconcile` orphan Antigravity tickets, objective `verify-handoff`, attach `source` |
+| `crewmoor message` | Bind pairs, `send` (file or `-` stdin, optional `--verify-handoff`), explicit CMRA-gated `resend`, read-only `query` receipts, `reconcile` orphan Antigravity tickets, objective `verify-handoff`, attach `source` |
+| `crewmoor receive` | Zero-daemon single-shot remote intake over stdin/stdout for `file://` and `ssh://` cross-host / heterogeneous endpoints (see [docs/remote-endpoints.md](docs/remote-endpoints.md)) |
+| `crewmoor escalation` | Platform-agnostic operator escalation queue (`list`/`query`/`ack`/`raise`) and one-shot external command sink |
 | `crewmoor trace` | Zero-write, lock-free, FIFO-safe causal timeline across all roles, `receipts.jsonl`, `events.jsonl`, and `rotations/` (`--compact`, `--json`, `--sanitize`) |
 | `crewmoor project` | Validate versioned `.crewmoor/project.json` repository workflow contracts (`validate PATH [--json]`) |
 | `crewmoor batch` | Atomic `prepare` (isolated per-worktree git excludes + automatic rollback), zero-write `check`, and guarded `disband` |

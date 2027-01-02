@@ -274,6 +274,56 @@ fn scan_pending_entries(entries: fs::ReadDir, instance: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Look up a live (non-expired) unclaimed `.pending` ticket matching
+/// `(recipient_instance, binding_id, message_id)`.
+pub(crate) fn find_pending_intake(
+    registry: &Path,
+    recipient_instance: &str,
+    binding_id: &str,
+    message_id: &str,
+) -> Result<Option<(String, Option<String>)>> {
+    let entries = match fs::read_dir(registry.join(TICKET_DIRECTORY)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    let now = super::now_ms()?;
+    scan_matching_pending(entries, recipient_instance, binding_id, message_id, now)
+}
+
+fn scan_matching_pending(
+    entries: fs::ReadDir,
+    recipient_instance: &str,
+    binding_id: &str,
+    message_id: &str,
+    now: u64,
+) -> Result<Option<(String, Option<String>)>> {
+    for entry in entries {
+        let path = entry?.path();
+        if let Some(pending) = read_scannable_pending(&path)
+            && pending_matches_intake(&pending, recipient_instance, binding_id, message_id, now)
+        {
+            return Ok(Some((
+                pending.expected_conversation_id,
+                pending.payload_sha256,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn pending_matches_intake(
+    pending: &Pending,
+    recipient_instance: &str,
+    binding_id: &str,
+    message_id: &str,
+    now: u64,
+) -> bool {
+    pending.recipient_instance == recipient_instance
+        && pending.binding_id.as_deref() == Some(binding_id)
+        && pending.message_id == message_id
+        && pending.expires_ms > now
+}
+
 /// Read one `.pending` entry during a shared-directory scan, skipping and logging any corrupt,
 /// oversized, unreadable, or non-regular file so unrelated teams remain isolated.
 pub(super) fn read_scannable_pending(path: &Path) -> Option<Pending> {

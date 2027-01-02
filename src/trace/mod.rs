@@ -74,6 +74,16 @@ pub struct TraceEvent {
     pub kind: &'static str,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_host_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_session_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,

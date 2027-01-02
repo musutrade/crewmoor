@@ -22,16 +22,25 @@ use std::{
 };
 
 const LOCK_WAIT: Duration = Duration::from_millis(200);
-const ALLOWED_TRANSPORTS: &[&str] = &["accepted", "ticket-queued", "hook-injected"];
-const ALLOWED_UNCONFIRMED_KINDS: &[&str] = &[
+const ALLOWED_TRANSPORTS: &[&str] = &[
+    "accepted",
+    "ticket-queued",
+    "hook-injected",
+    "remote-accepted",
+    "remote-dedup",
+];
+pub(crate) const ALLOWED_UNCONFIRMED_KINDS: &[&str] = &[
     "timeout",
     "post_submit_identity_changed",
     "post_submit_withdrawn",
     "hook_refused",
+    "remote_receipt_lost",
+    "remote_unconfirmed",
     "submission_unconfirmed",
+    "payload_conflict_after_submit",
 ];
 const ALLOWED_REVOKED_KINDS: &[&str] = &["orphan_ticket_revoked"];
-const ALLOWED_REFUSAL_KINDS: &[&str] = &[
+pub(crate) const ALLOWED_REFUSAL_KINDS: &[&str] = &[
     "agent_blocked",
     "not_started",
     "spawn_failed",
@@ -43,6 +52,14 @@ const ALLOWED_REFUSAL_KINDS: &[&str] = &[
     "role_invalid",
     "message_invalid",
     "process_or_location_mismatch",
+    "unauthorized_sender",
+    "binding_mismatch",
+    "auth_failed",
+    "payload_tampered",
+    "payload_conflict",
+    "receive_lock_busy",
+    "endpoint_invalid",
+    "remote_rejected",
     "rejected_before_submit",
 ];
 
@@ -65,6 +82,16 @@ pub struct ReceiptRecord {
     pub id: String,
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_session_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_binding_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     pub delivery: DeliveryStatus,
@@ -103,6 +130,14 @@ pub struct QueryReport {
     pub from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_session_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_session_ref: Option<String>,
     pub delivery: DeliveryFact,
     pub reply: ReplyFact,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -116,6 +151,14 @@ pub struct QueryReport {
 pub struct DirectionGroup {
     pub from: String,
     pub to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_session_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_session_ref: Option<String>,
     pub bound_direction: bool,
     pub delivery: DeliveryFact,
     pub reply: ReplyFact,
@@ -125,8 +168,16 @@ pub struct DirectionGroup {
 pub struct BindingRoles {
     pub dispatcher: String,
     pub dispatcher_instance: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatcher_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatcher_session_ref: Option<String>,
     pub worker: String,
     pub worker_instance: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_session_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -160,6 +211,14 @@ pub struct ReceiptEntry {
     pub from: String,
     pub to: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_session_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_session_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     pub recorded_ms: u64,
     pub delivery: DeliveryStatus,
@@ -185,6 +244,10 @@ impl From<ReceiptRecord> for ReceiptEntry {
             id: record.id,
             from: record.from,
             to: record.to,
+            from_host: record.from_host,
+            to_host: record.to_host,
+            from_session_ref: record.from_session_ref,
+            to_session_ref: record.to_session_ref,
             reply_to: record.reply_to,
             recorded_ms: record.recorded_ms,
             delivery: record.delivery,
@@ -231,6 +294,50 @@ pub fn record_outcome(
     append_record(binding_path, &record)
 }
 
+/// Persist one inbound receipt recorded by `crewmoor receive` in the target binding's sibling log.
+pub(crate) fn record_incoming_outcome(
+    binding_path: &Path,
+    binding: &Binding,
+    message: &Message,
+    delivery: DeliveryStatus,
+    transport: Option<&str>,
+    failure_kind: Option<&str>,
+    remote_binding_id: Option<&str>,
+) -> Result<()> {
+    if !valid_record_message(message) {
+        return Ok(());
+    }
+    let record = ReceiptRecord {
+        recorded_ms: now_ms()?,
+        team: binding.team.clone(),
+        dispatcher_instance: binding.dispatcher.context.instance.clone(),
+        worker_instance: binding.worker.context.instance.clone(),
+        id: message.id.clone(),
+        from: message.from.clone(),
+        to: message.to.clone(),
+        from_host: message.from_host.clone(),
+        to_host: message.to_host.clone(),
+        from_session_ref: message.from_session_ref.clone(),
+        to_session_ref: message.to_session_ref.clone(),
+        remote_binding_id: remote_binding_id.map(str::to_owned),
+        reply_to: sanitized_reply_to(message),
+        delivery,
+        transport: transport.map(str::to_owned),
+        failure_kind: failure_kind.map(str::to_owned),
+        handoff_kind: message.handoff.as_ref().map(|h| h.kind),
+        handoff_verdict: message.handoff.as_ref().map(|h| h.verdict),
+        handoff_verification: None,
+        reply_by: message.reply_by.filter(|v| *v > 0),
+        sla_hint: sanitized_sla_hint(message),
+        idempotency_key: remote_binding_id.map(|bid| format!("{bid}:{}", message.id)),
+        payload_sha256: super::dedup::payload_sha256(message).ok(),
+        target_session: message.to_session_ref.clone(),
+        target_incarnation: None,
+        orca_old_host: None,
+    };
+    append_record(binding_path, &record)
+}
+
 /// Record that an unclaimed orphan Antigravity `.pending` ticket for `message_id` was
 /// safely reconciled and atomically revoked after verification.
 pub(crate) fn record_ticket_revoked(
@@ -251,6 +358,11 @@ pub(crate) fn record_ticket_revoked(
         id: message_id.into(),
         from: from.into(),
         to: to.into(),
+        from_host: None,
+        to_host: None,
+        from_session_ref: None,
+        to_session_ref: None,
+        remote_binding_id: binding.remote.as_ref().map(|r| r.binding_id.clone()),
         reply_to: None,
         delivery: DeliveryStatus::TicketRevoked,
         transport: None,
@@ -284,6 +396,7 @@ fn build_record(
         .and_then(|r| r.handoff_verification.as_ref())
         .map(|v| v.overall);
     let dedup_meta = extract_dedup_meta(binding, message, result);
+    let addr = resolve_record_addresses(binding, message);
     Ok(Some(ReceiptRecord {
         recorded_ms: now_ms()?,
         team: binding.team.clone(),
@@ -292,6 +405,11 @@ fn build_record(
         id: message.id.clone(),
         from: message.from.clone(),
         to: message.to.clone(),
+        from_host: addr.from_host,
+        to_host: addr.to_host,
+        from_session_ref: addr.from_session_ref,
+        to_session_ref: addr.to_session_ref,
+        remote_binding_id: binding.remote.as_ref().map(|r| r.binding_id.clone()),
         reply_to: sanitized_reply_to(message),
         delivery,
         transport,
@@ -309,6 +427,50 @@ fn build_record(
     }))
 }
 
+struct RecordAddresses {
+    from_host: Option<String>,
+    to_host: Option<String>,
+    from_session_ref: Option<String>,
+    to_session_ref: Option<String>,
+}
+
+fn resolve_record_addresses(binding: &Binding, message: &Message) -> RecordAddresses {
+    let Some(remote) = &binding.remote else {
+        return RecordAddresses {
+            from_host: sanitized_host(message.from_host.as_deref()),
+            to_host: sanitized_host(message.to_host.as_deref()),
+            from_session_ref: sanitized_opt_id(message.from_session_ref.as_deref()),
+            to_session_ref: sanitized_opt_id(message.to_session_ref.as_deref()),
+        };
+    };
+    let local_session = binding
+        .local_member()
+        .native_session
+        .clone()
+        .or_else(|| remote.local_address.session_ref.clone());
+    RecordAddresses {
+        from_host: sanitized_host(message.from_host.as_deref())
+            .or_else(|| Some(remote.local_address.host_id.clone())),
+        to_host: sanitized_host(message.to_host.as_deref())
+            .or_else(|| Some(remote.remote_address.host_id.clone())),
+        from_session_ref: sanitized_opt_id(message.from_session_ref.as_deref()).or(local_session),
+        to_session_ref: sanitized_opt_id(message.to_session_ref.as_deref())
+            .or_else(|| remote.remote_address.session_ref.clone()),
+    }
+}
+
+fn sanitized_host(raw: Option<&str>) -> Option<String> {
+    let value = raw?;
+    crate::remote::validate_host_id(value).ok()?;
+    Some(value.to_owned())
+}
+
+fn sanitized_opt_id(raw: Option<&str>) -> Option<String> {
+    let value = raw?;
+    model::identifier(value).ok()?;
+    Some(value.to_owned())
+}
+
 struct ReceiptDedupMeta {
     idempotency_key: Option<String>,
     payload_sha256: Option<String>,
@@ -322,6 +484,9 @@ fn extract_dedup_meta(
     message: &Message,
     result: &Result<Receipt<'_>>,
 ) -> ReceiptDedupMeta {
+    if let Some(remote) = &binding.remote {
+        return extract_remote_dedup_meta(remote, message);
+    }
     let recipient = binding.member(&message.to).ok();
     let orca_old_host = extract_orca_old_host(result);
     let idempotency_key =
@@ -332,6 +497,24 @@ fn extract_dedup_meta(
         target_session: recipient.and_then(|m| m.native_session.clone()),
         target_incarnation: recipient.and_then(|m| m.orca_incarnation_id().map(str::to_owned)),
         orca_old_host: orca_old_host.then_some(true),
+    }
+}
+
+fn extract_remote_dedup_meta(
+    remote: &crate::remote::RemotePeerBinding,
+    message: &Message,
+) -> ReceiptDedupMeta {
+    use crate::decisions::capability_matrix::IntakeIdempotency;
+    let idempotency_key = (remote.intake_idempotency == IntakeIdempotency::ReceiverDedup)
+        .then(|| format!("{}:{}", remote.binding_id, message.id));
+    let target_session = sanitized_opt_id(message.to_session_ref.as_deref())
+        .or_else(|| remote.remote_address.session_ref.clone());
+    ReceiptDedupMeta {
+        idempotency_key,
+        payload_sha256: super::dedup::payload_sha256(message).ok(),
+        target_session,
+        target_incarnation: None,
+        orca_old_host: None,
     }
 }
 
@@ -454,6 +637,12 @@ pub(crate) fn classify_send_error(
     crate::decisions::message_protocol::SendOutcome,
     &'static str,
 ) {
+    if let Some(remote) = error.downcast_ref::<crate::remote::RemoteRefusalError>() {
+        return (refusal_kind_to_outcome(remote.kind), remote.kind);
+    }
+    if let Some(remote) = error.downcast_ref::<crate::remote::RemoteUnconfirmedError>() {
+        return (unconfirmed_kind_to_outcome(remote.kind), remote.kind);
+    }
     if let Some(post) = error.downcast_ref::<PostSubmitError>() {
         return classify_post_submit_outcome(&post.to_string());
     }
@@ -870,8 +1059,35 @@ fn validate_receipt_record(record: &ReceiptRecord) -> std::result::Result<(), &'
     if !has_binding_ids(record) || !has_message_ids(record) {
         return Err("missing or invalid team/binding/message identity");
     }
+    validate_receipt_addresses(record)?;
     validate_receipt_reply(record)?;
     validate_receipt_delivery(record)
+}
+
+fn validate_receipt_addresses(record: &ReceiptRecord) -> std::result::Result<(), &'static str> {
+    if record
+        .from_host
+        .as_deref()
+        .is_some_and(|h| crate::remote::validate_host_id(h).is_err())
+        || record
+            .to_host
+            .as_deref()
+            .is_some_and(|h| crate::remote::validate_host_id(h).is_err())
+    {
+        return Err("invalid from_host or to_host identifier");
+    }
+    if record
+        .from_session_ref
+        .as_deref()
+        .is_some_and(|s| model::identifier(s).is_err())
+        || record
+            .to_session_ref
+            .as_deref()
+            .is_some_and(|s| model::identifier(s).is_err())
+    {
+        return Err("invalid from_session_ref or to_session_ref identifier");
+    }
+    Ok(())
 }
 
 fn has_binding_ids(record: &ReceiptRecord) -> bool {
@@ -933,9 +1149,53 @@ fn validate_failed_delivery(
 }
 
 fn matches_binding(record: &ReceiptRecord, binding: &Binding) -> bool {
-    record.team == binding.team
-        && record.dispatcher_instance == binding.dispatcher.context.instance
-        && record.worker_instance == binding.worker.context.instance
+    if record.team != binding.team
+        || record.dispatcher_instance != binding.dispatcher.context.instance
+        || record.worker_instance != binding.worker.context.instance
+    {
+        return false;
+    }
+    if let (Some(remote), Some(rec_bid)) = (&binding.remote, &record.remote_binding_id) {
+        return rec_bid == &remote.binding_id;
+    }
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirectionKey {
+    from_host: Option<String>,
+    from: String,
+    to_host: Option<String>,
+    to: String,
+}
+
+impl DirectionKey {
+    fn of_record(record: &ReceiptRecord) -> Self {
+        Self {
+            from_host: record.from_host.clone(),
+            from: record.from.clone(),
+            to_host: record.to_host.clone(),
+            to: record.to.clone(),
+        }
+    }
+
+    fn matches(&self, record: &ReceiptRecord) -> bool {
+        self.from_host == record.from_host
+            && self.from == record.from
+            && self.to_host == record.to_host
+            && self.to == record.to
+    }
+}
+
+struct DirectionSummary {
+    from: Option<String>,
+    to: Option<String>,
+    from_host: Option<String>,
+    to_host: Option<String>,
+    from_session_ref: Option<String>,
+    to_session_ref: Option<String>,
+    delivery: DeliveryFact,
+    reply: ReplyFact,
 }
 
 fn build_report(
@@ -950,16 +1210,19 @@ fn build_report(
         .cloned()
         .collect();
     let directions = build_direction_groups(binding, message_id, &origin, &records)?;
-    let (from, to, delivery, reply) =
-        summarize_directions(binding, message_id, &origin, &records, &directions)?;
+    let summary = summarize_directions(binding, message_id, &origin, &records, &directions)?;
     Ok(QueryReport {
         team: binding.team.clone(),
         binding: binding_roles(binding),
         message_id: message_id.into(),
-        from,
-        to,
-        delivery,
-        reply,
+        from: summary.from,
+        to: summary.to,
+        from_host: summary.from_host,
+        to_host: summary.to_host,
+        from_session_ref: summary.from_session_ref,
+        to_session_ref: summary.to_session_ref,
+        delivery: summary.delivery,
+        reply: summary.reply,
         directions,
         business_completion: "unknown",
         unterminated_trailing_line,
@@ -974,14 +1237,14 @@ fn build_direction_groups(
 ) -> Result<Vec<DirectionGroup>> {
     let keys = distinct_directions(origin);
     keys.into_iter()
-        .map(|(from, to)| build_one_direction(binding, message_id, from, to, origin, all_records))
+        .map(|key| build_one_direction(binding, message_id, key, origin, all_records))
         .collect()
 }
 
-fn distinct_directions(origin: &[ReceiptRecord]) -> Vec<(String, String)> {
-    let mut keys: Vec<(String, String)> = Vec::new();
+fn distinct_directions(origin: &[ReceiptRecord]) -> Vec<DirectionKey> {
+    let mut keys: Vec<DirectionKey> = Vec::new();
     for record in origin {
-        let key = (record.from.clone(), record.to.clone());
+        let key = DirectionKey::of_record(record);
         if !keys.contains(&key) {
             keys.push(key);
         }
@@ -992,22 +1255,33 @@ fn distinct_directions(origin: &[ReceiptRecord]) -> Vec<(String, String)> {
 fn build_one_direction(
     binding: &Binding,
     message_id: &str,
-    from: String,
-    to: String,
+    key: DirectionKey,
     origin: &[ReceiptRecord],
     all_records: &[ReceiptRecord],
 ) -> Result<DirectionGroup> {
-    let bound_direction = is_bound_pair(&from, &to, binding);
+    let bound_direction = is_bound_pair(&key, binding);
     let receipts: Vec<ReceiptEntry> = origin
         .iter()
-        .filter(|r| r.from == from && r.to == to)
+        .filter(|r| key.matches(r))
         .cloned()
         .map(ReceiptEntry::from)
         .collect();
-    let replies = collect_direction_replies(bound_direction, message_id, &from, &to, all_records);
+    let from_session_ref = select_origin_session_ref(&receipts, |r| r.from_session_ref.as_deref());
+    let to_session_ref = select_origin_session_ref(&receipts, |r| r.to_session_ref.as_deref());
+    let replies = collect_direction_replies(
+        bound_direction,
+        message_id,
+        &key,
+        to_session_ref.as_deref(),
+        all_records,
+    );
     Ok(DirectionGroup {
-        from,
-        to,
+        from: key.from,
+        to: key.to,
+        from_host: key.from_host,
+        to_host: key.to_host,
+        from_session_ref,
+        to_session_ref,
         bound_direction,
         delivery: build_delivery_fact(receipts)?,
         reply: build_reply_fact(replies),
@@ -1017,8 +1291,8 @@ fn build_one_direction(
 fn collect_direction_replies(
     bound_direction: bool,
     message_id: &str,
-    from: &str,
-    to: &str,
+    key: &DirectionKey,
+    origin_target_session: Option<&str>,
     records: &[ReceiptRecord],
 ) -> Vec<ReceiptEntry> {
     if !bound_direction {
@@ -1026,7 +1300,7 @@ fn collect_direction_replies(
     }
     records
         .iter()
-        .filter(|r| is_correlated_reply(r, message_id, from, to))
+        .filter(|r| is_correlated_reply(r, message_id, key, origin_target_session))
         .cloned()
         .map(ReceiptEntry::from)
         .collect()
@@ -1038,17 +1312,21 @@ fn summarize_directions(
     origin: &[ReceiptRecord],
     all_records: &[ReceiptRecord],
     directions: &[DirectionGroup],
-) -> Result<(Option<String>, Option<String>, DeliveryFact, ReplyFact)> {
+) -> Result<DirectionSummary> {
     if directions.is_empty() {
         return summarize_orphan_replies(binding, message_id, all_records);
     }
     if let Some(primary) = unique_primary_direction(directions) {
-        return Ok((
-            Some(primary.from.clone()),
-            Some(primary.to.clone()),
-            primary.delivery.clone(),
-            primary.reply.clone(),
-        ));
+        return Ok(DirectionSummary {
+            from: Some(primary.from.clone()),
+            to: Some(primary.to.clone()),
+            from_host: primary.from_host.clone(),
+            to_host: primary.to_host.clone(),
+            from_session_ref: primary.from_session_ref.clone(),
+            to_session_ref: primary.to_session_ref.clone(),
+            delivery: primary.delivery.clone(),
+            reply: primary.reply.clone(),
+        });
     }
     Ok(summarize_multiple_directions(origin, directions))
 }
@@ -1057,7 +1335,7 @@ fn summarize_orphan_replies(
     binding: &Binding,
     message_id: &str,
     all_records: &[ReceiptRecord],
-) -> Result<(Option<String>, Option<String>, DeliveryFact, ReplyFact)> {
+) -> Result<DirectionSummary> {
     use crate::decisions::message_protocol::QueryReplyMode;
     let replies = collect_orphan_replies(binding, message_id, all_records);
     let reply_dirs = distinct_reply_directions(&replies);
@@ -1077,7 +1355,16 @@ fn summarize_orphan_replies(
         },
         _ => build_reply_fact(Vec::new()),
     };
-    Ok((None, None, build_delivery_fact(Vec::new())?, reply_fact))
+    Ok(DirectionSummary {
+        from: None,
+        to: None,
+        from_host: None,
+        to_host: None,
+        from_session_ref: None,
+        to_session_ref: None,
+        delivery: build_delivery_fact(Vec::new())?,
+        reply: reply_fact,
+    })
 }
 
 fn collect_orphan_replies(
@@ -1087,16 +1374,25 @@ fn collect_orphan_replies(
 ) -> Vec<ReceiptEntry> {
     records
         .iter()
-        .filter(|r| is_reply_id_match(r, message_id) && is_bound_pair(&r.from, &r.to, binding))
+        .filter(|r| {
+            is_reply_id_match(r, message_id) && is_bound_pair(&DirectionKey::of_record(r), binding)
+        })
         .cloned()
         .map(ReceiptEntry::from)
         .collect()
 }
 
-fn distinct_reply_directions(replies: &[ReceiptEntry]) -> Vec<(&str, &str)> {
-    let mut keys: Vec<(&str, &str)> = Vec::new();
+fn distinct_reply_directions(
+    replies: &[ReceiptEntry],
+) -> Vec<(Option<&str>, &str, Option<&str>, &str)> {
+    let mut keys = Vec::new();
     for entry in replies {
-        let key = (entry.from.as_str(), entry.to.as_str());
+        let key = (
+            entry.from_host.as_deref(),
+            entry.from.as_str(),
+            entry.to_host.as_deref(),
+            entry.to.as_str(),
+        );
         if !keys.contains(&key) {
             keys.push(key);
         }
@@ -1119,7 +1415,7 @@ fn unique_primary_direction(directions: &[DirectionGroup]) -> Option<&DirectionG
 fn summarize_multiple_directions(
     origin: &[ReceiptRecord],
     directions: &[DirectionGroup],
-) -> (Option<String>, Option<String>, DeliveryFact, ReplyFact) {
+) -> DirectionSummary {
     let receipts: Vec<ReceiptEntry> = origin.iter().cloned().map(ReceiptEntry::from).collect();
     let had_accepted = directions.iter().any(|g| g.delivery.had_accepted);
     let had_unconfirmed = directions.iter().any(|g| g.delivery.had_unconfirmed);
@@ -1134,7 +1430,16 @@ fn summarize_multiple_directions(
         receipts,
     };
     let reply = aggregate_ambiguous_replies(directions);
-    (None, None, delivery, reply)
+    DirectionSummary {
+        from: None,
+        to: None,
+        from_host: None,
+        to_host: None,
+        from_session_ref: None,
+        to_session_ref: None,
+        delivery,
+        reply,
+    }
 }
 
 fn aggregate_ambiguous_replies(directions: &[DirectionGroup]) -> ReplyFact {
@@ -1159,9 +1464,17 @@ fn aggregate_ambiguous_replies(directions: &[DirectionGroup]) -> ReplyFact {
     }
 }
 
-fn is_bound_pair(from: &str, to: &str, binding: &Binding) -> bool {
-    let disp = &binding.dispatcher.context.registration.role;
-    let work = &binding.worker.context.registration.role;
+fn is_bound_pair(key: &DirectionKey, binding: &Binding) -> bool {
+    let disp = (
+        binding.dispatcher_host(),
+        binding.dispatcher.context.registration.role.as_str(),
+    );
+    let work = (
+        binding.worker_host(),
+        binding.worker.context.registration.role.as_str(),
+    );
+    let from = (key.from_host.as_deref(), key.from.as_str());
+    let to = (key.to_host.as_deref(), key.to.as_str());
     (from == disp && to == work) || (from == work && to == disp)
 }
 
@@ -1169,17 +1482,64 @@ fn binding_roles(binding: &Binding) -> BindingRoles {
     BindingRoles {
         dispatcher: binding.dispatcher.context.registration.role.clone(),
         dispatcher_instance: binding.dispatcher.context.instance.clone(),
+        dispatcher_host: binding.dispatcher_host().map(str::to_owned),
+        dispatcher_session_ref: binding.dispatcher_session_ref().map(str::to_owned),
         worker: binding.worker.context.registration.role.clone(),
         worker_instance: binding.worker.context.instance.clone(),
+        worker_host: binding.worker_host().map(str::to_owned),
+        worker_session_ref: binding.worker_session_ref().map(str::to_owned),
     }
 }
 
-fn is_correlated_reply(record: &ReceiptRecord, message_id: &str, from: &str, to: &str) -> bool {
-    is_reply_id_match(record, message_id) && is_opposite_direction(record, from, to)
+fn is_correlated_reply(
+    record: &ReceiptRecord,
+    message_id: &str,
+    key: &DirectionKey,
+    origin_target_session: Option<&str>,
+) -> bool {
+    is_reply_id_match(record, message_id)
+        && is_opposite_direction(record, key)
+        && reply_session_matches_origin(record, origin_target_session)
 }
 
-fn is_opposite_direction(record: &ReceiptRecord, orig_from: &str, orig_to: &str) -> bool {
-    orig_from != orig_to && record.from == orig_to && record.to == orig_from
+fn is_opposite_direction(record: &ReceiptRecord, orig: &DirectionKey) -> bool {
+    let orig_from = (orig.from_host.as_deref(), orig.from.as_str());
+    let orig_to = (orig.to_host.as_deref(), orig.to.as_str());
+    let rec_from = (record.from_host.as_deref(), record.from.as_str());
+    let rec_to = (record.to_host.as_deref(), record.to.as_str());
+    orig_from != orig_to && rec_from == orig_to && rec_to == orig_from
+}
+
+fn select_origin_session_ref(
+    receipts: &[ReceiptEntry],
+    field: impl Fn(&ReceiptEntry) -> Option<&str>,
+) -> Option<String> {
+    let preferred = receipts
+        .iter()
+        .rev()
+        .filter(|r| {
+            matches!(
+                r.delivery,
+                DeliveryStatus::ChannelAccepted | DeliveryStatus::Unconfirmed
+            )
+        })
+        .find_map(|r| field(r).map(str::to_owned));
+    preferred.or_else(|| {
+        receipts
+            .iter()
+            .rev()
+            .find_map(|r| field(r).map(str::to_owned))
+    })
+}
+
+fn reply_session_matches_origin(
+    record: &ReceiptRecord,
+    origin_target_session: Option<&str>,
+) -> bool {
+    match origin_target_session {
+        None => true,
+        Some(expected) => record.from_session_ref.as_deref() == Some(expected),
+    }
 }
 
 fn is_reply_id_match(record: &ReceiptRecord, message_id: &str) -> bool {
@@ -1364,7 +1724,9 @@ fn append_extra_directions(lines: &mut Vec<String>, report: &QueryReport) {
 }
 
 fn is_top_level_direction(report: &QueryReport, group: &DirectionGroup) -> bool {
-    report.from.as_deref() == Some(group.from.as_str())
+    report.from_host == group.from_host
+        && report.from.as_deref() == Some(group.from.as_str())
+        && report.to_host == group.to_host
         && report.to.as_deref() == Some(group.to.as_str())
 }
 
@@ -1374,10 +1736,10 @@ fn format_direction_group(group: &DirectionGroup) -> String {
     } else {
         "其他方向尝试"
     };
+    let from = crate::remote::format_endpoint(group.from_host.as_deref(), &group.from);
+    let to = crate::remote::format_endpoint(group.to_host.as_deref(), &group.to);
     format!(
-        "{label}：{} → {} · {} · {}",
-        group.from,
-        group.to,
+        "{label}：{from} → {to} · {} · {}",
         format_delivery_line(&group.delivery),
         format_reply_line(&group.reply)
     )
@@ -1385,7 +1747,11 @@ fn format_direction_group(group: &DirectionGroup) -> String {
 
 fn format_direction(report: &QueryReport) -> String {
     match (&report.from, &report.to) {
-        (Some(from), Some(to)) => format!("{from} → {to}"),
+        (Some(from), Some(to)) => format!(
+            "{} → {}",
+            crate::remote::format_endpoint(report.from_host.as_deref(), from),
+            crate::remote::format_endpoint(report.to_host.as_deref(), to)
+        ),
         _ => "方向未知".into(),
     }
 }
@@ -1407,7 +1773,14 @@ fn format_reply_line(reply: &ReplyFact) -> String {
     let items: Vec<String> = reply
         .replies
         .iter()
-        .map(|entry| format!("{} ({} → {})", entry.id, entry.from, entry.to))
+        .map(|entry| {
+            format!(
+                "{} ({} → {})",
+                entry.id,
+                crate::remote::format_endpoint(entry.from_host.as_deref(), &entry.from),
+                crate::remote::format_endpoint(entry.to_host.as_deref(), &entry.to)
+            )
+        })
         .collect();
     format!("回复：{} · {}", reply.summary, items.join(", "))
 }
