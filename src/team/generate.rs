@@ -237,6 +237,7 @@ fn generate(input: Template) -> Result<String> {
         evidence: input.evidence,
         dispatcher: input.dispatcher,
         host_spec: Some(host_spec),
+        escalation_sink: None,
         roles,
     };
     render(team, server_version, layout)

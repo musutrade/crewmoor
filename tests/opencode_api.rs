@@ -625,6 +625,8 @@ fn send_fixture() -> SendFixture {
         reply_to: None,
         content: "hello".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     SendFixture {
         _root: root,

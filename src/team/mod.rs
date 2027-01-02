@@ -13,6 +13,7 @@ mod start;
 mod status;
 mod status_checks;
 mod status_context;
+mod status_liveness;
 mod stop;
 mod tabs;
 
@@ -42,7 +43,10 @@ pub use start::{
     ObservedVersions, observe_agent_versions, preflight, start, start_with_pacing,
     start_with_stagger,
 };
-pub use status::{RoleStatus, TeamStatus, format_compact, status, status_with_trusted_checker};
+pub use status::{
+    RoleStatus, TeamStatus, format_compact, status, status_with_clock, status_with_trusted_checker,
+};
+pub use status_liveness::LivenessSummary;
 pub use stop::stop;
 pub use tabs::rename_tabs;
 

@@ -3,9 +3,11 @@ pub(crate) mod binding;
 mod cli;
 mod constraint;
 pub(crate) mod core;
+pub mod dedup;
 mod format;
 pub mod handoff;
 pub mod receipt;
+pub mod resend;
 #[cfg(target_os = "linux")]
 mod size;
 mod transport;
@@ -16,12 +18,14 @@ pub use antigravity::{ReconcileReport, format_reconcile_compact, reconcile};
 pub use binding::{Binding, Config, Launch, Member, Peer};
 pub use cli::cli;
 pub(crate) use constraint::validate as validate_constraint;
+pub use dedup::{CommitOutcome, IntakeLedgerEntry, binding_id, payload_sha256};
 pub use format::{format_receipt, format_send_error};
 pub use handoff::{EvidenceFileClaim, GateCheckClaim, HandoffClaim, HandoffKind, HandoffVerdict};
 pub use receipt::{
     DeliveryFact, DeliveryStatus, DirectionGroup, QueryReport, ReceiptEntry, ReceiptRecord,
     ReplyFact, format_query_compact, log_path as receipt_log_path, query, record_outcome,
 };
+pub use resend::resend;
 #[cfg(test)]
 pub(crate) use transport::resolve_core_send_timeout;
 pub use transport::{
@@ -55,6 +59,12 @@ pub struct Message {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<HandoffClaim>,
+    /// Optional objective reply deadline (UTC epoch milliseconds) for poll-free liveness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_by: Option<u64>,
+    /// Optional concise SLA hint (1..=128 non-control chars) for poll-free liveness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sla_hint: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct Envelope<'a> {
@@ -88,6 +98,10 @@ pub struct Receipt<'a> {
     pub native_prompt: Option<crate::opencode::api::PromptReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff_verification: Option<HandoffVerification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orca_request_id: Option<String>,
+    #[serde(skip_serializing_if = "crate::config::is_false")]
+    pub orca_old_host: bool,
 }
 impl Message {
     pub fn validate(&self) -> Result<()> {
@@ -95,8 +109,19 @@ impl Message {
         crate::config::name(&self.from)?;
         crate::config::name(&self.to)?;
         self.validate_reply_and_content()?;
+        self.validate_liveness()?;
         if let Some(claim) = &self.handoff {
             claim.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_liveness(&self) -> Result<()> {
+        if self.reply_by == Some(0) {
+            return Err("reply_by must be a positive epoch millisecond timestamp".into());
+        }
+        if let Some(hint) = &self.sla_hint {
+            validate_sla_hint(hint)?;
         }
         Ok(())
     }
@@ -113,6 +138,17 @@ impl Message {
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_sla_hint(hint: &str) -> Result<()> {
+    if hint.is_empty()
+        || hint.trim() != hint
+        || hint.chars().count() > 128
+        || hint.chars().any(char::is_control)
+    {
+        return Err("sla_hint must be 1..=128 non-control characters without edge spaces".into());
+    }
+    Ok(())
 }
 /// Submit one envelope with the unchanged business message and current recipient constraints.
 /// Callers needing automatic per-binding receipt persistence should use [`send_with_receipts`].
@@ -145,7 +181,84 @@ pub fn send_with_receipts<'a>(
             binding_path.display()
         );
     }
+    emit_send_escalation(binding_path, binding, message, &result);
     result
+}
+
+pub(crate) fn emit_send_escalation(
+    binding_path: &std::path::Path,
+    binding: &Binding,
+    message: &Message,
+    result: &Result<Receipt<'_>>,
+) {
+    let Err(error) = result else {
+        return;
+    };
+    let (outcome, kind_label) = receipt::classify_send_error(error.as_ref());
+    let Ok(mapped) = crate::authority::runtime::map_send_outcome(outcome) else {
+        return;
+    };
+    if let Some(input) =
+        build_send_escalation(binding, message, mapped.receipt_category, kind_label)
+    {
+        crate::escalation::emit_for_binding(binding_path, binding, input);
+    }
+}
+
+fn build_send_escalation(
+    binding: &Binding,
+    message: &Message,
+    category: crate::decisions::message_protocol::ReceiptCategory,
+    failure_kind: &str,
+) -> Option<crate::escalation::RaiseInput> {
+    use crate::decisions::message_protocol::ReceiptCategory;
+    use crate::escalation::{EscalationKind, RaiseInput};
+    let bid = dedup::binding_id(binding);
+    let recipient_instance = binding
+        .member(&message.to)
+        .ok()
+        .map(|m| m.context.instance.clone());
+    if category == ReceiptCategory::Unconfirmed {
+        return Some(RaiseInput {
+            team: binding.team.clone(),
+            kind: EscalationKind::UnconfirmedDelivery,
+            dedup_key: format!("unconfirmed:{bid}:{}", message.id),
+            role: message.to.clone(),
+            instance: recipient_instance,
+            message_id: Some(message.id.clone()),
+            summary: format!(
+                "unconfirmed delivery {} -> {} ({failure_kind})",
+                message.from, message.to
+            ),
+            detail: serde_json::json!({
+                "from": message.from,
+                "to": message.to,
+                "message_id": message.id,
+                "failure_kind": failure_kind,
+            }),
+        });
+    }
+    if binding.adapter() == crate::host::HostAdapter::Orca && failure_kind == "agent_blocked" {
+        return Some(RaiseInput {
+            team: binding.team.clone(),
+            kind: EscalationKind::OrcaPromptBlocked,
+            dedup_key: format!("orca_prompt_blocked:{bid}:{}", message.id),
+            role: message.to.clone(),
+            instance: recipient_instance,
+            message_id: Some(message.id.clone()),
+            summary: format!(
+                "Orca prompt blocked for {} -> {} (id={})",
+                message.from, message.to, message.id
+            ),
+            detail: serde_json::json!({
+                "from": message.from,
+                "to": message.to,
+                "message_id": message.id,
+                "failure_kind": failure_kind,
+            }),
+        });
+    }
+    None
 }
 /// Send a halt notification to the dispatcher only.
 /// Skips the sender session check because the worker has a rejected session after `/clear`.
@@ -247,7 +360,7 @@ fn resolve_recipient_constraints(binding: &Binding, to: &str, skip: bool) -> Res
     constraint::recipient(binding, to)
 }
 
-fn verify_business_handoff(
+pub(crate) fn verify_business_handoff(
     binding: &Binding,
     message: &Message,
     is_business: bool,
@@ -278,14 +391,23 @@ fn dispatch_agent_send<'a>(
             send_opencode(binding, recipient, envelope, text, is_halt, transport)
         }
         crate::config::AgentKind::Antigravity => {
-            let outcome =
-                antigravity::send(binding, recipient, &envelope.message.id, text, transport)?;
+            let payload_hash = dedup::payload_sha256(envelope.message).ok();
+            let outcome = antigravity::send_with_hash(
+                binding,
+                recipient,
+                &envelope.message.id,
+                text,
+                payload_hash,
+                transport,
+            )?;
             Ok(Receipt {
                 envelope,
                 transport: outcome.transport(),
                 native_turn: None,
                 native_prompt: None,
                 handoff_verification: None,
+                orca_request_id: None,
+                orca_old_host: false,
             })
         }
         _ => send_terminal(binding, recipient, envelope, text, is_halt, transport),
@@ -296,6 +418,8 @@ pub(crate) struct SubmissionError {
     display: String,
     pre_write_refusal: Option<String>,
     pre_submit_kind: Option<&'static str>,
+    orca_request_id: Option<String>,
+    orca_old_host: bool,
 }
 impl SubmissionError {
     pub(crate) fn pre_write_refusal(&self) -> Option<&str> {
@@ -303,6 +427,12 @@ impl SubmissionError {
     }
     pub(crate) fn pre_submit_kind(&self) -> Option<&'static str> {
         self.pre_submit_kind
+    }
+    pub(crate) fn orca_request_id(&self) -> Option<&str> {
+        self.orca_request_id.as_deref()
+    }
+    pub(crate) fn orca_old_host(&self) -> bool {
+        self.orca_old_host
     }
 }
 impl std::fmt::Display for SubmissionError {
@@ -333,7 +463,7 @@ impl std::error::Error for PostSubmitError {
     }
 }
 
-fn validate_terminal_text(text: &str) -> Result<()> {
+pub(crate) fn validate_terminal_text(text: &str) -> Result<()> {
     if text.contains('\0') {
         return Err(
             "terminal delivery cannot preserve embedded NUL byte; nothing submitted".into(),
@@ -348,6 +478,12 @@ fn validate_terminal_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct SubmissionOutcome {
+    pub(crate) native_turn: Option<u64>,
+    pub(crate) orca_request_id: Option<String>,
+    pub(crate) orca_old_host: bool,
+}
+
 fn send_terminal<'a>(
     binding: &'a Binding,
     recipient: &Member,
@@ -359,15 +495,58 @@ fn send_terminal<'a>(
     validate_terminal_text(text)?;
     let args = binding.adapter().prepare_deliver_args(recipient, text)?;
     let result = binding.adapter().deliver(binding, &args, transport);
-    let native_turn = submission(binding, recipient, result, is_halt, transport)?;
+    let outcome = submission_with_meta(binding, recipient, result, is_halt, transport)?;
+    if binding.adapter() == crate::host::HostAdapter::Orca && !outcome.orca_old_host {
+        record_orca_intake(
+            binding,
+            recipient,
+            envelope.message,
+            outcome.orca_request_id.as_deref(),
+        );
+    }
     Ok(Receipt {
         envelope,
         transport: "accepted",
-        native_turn,
+        native_turn: outcome.native_turn,
         native_prompt: None,
         handoff_verification: None,
+        orca_request_id: outcome.orca_request_id,
+        orca_old_host: outcome.orca_old_host,
     })
 }
+
+fn record_orca_intake(
+    binding: &Binding,
+    recipient: &Member,
+    message: &Message,
+    request_id: Option<&str>,
+) {
+    let Ok(recorded_ms) = dedup::now_ms() else {
+        return;
+    };
+    let Ok(hash) = dedup::payload_sha256(message) else {
+        return;
+    };
+    let entry = dedup::IntakeLedgerEntry {
+        recorded_ms,
+        binding_id: dedup::binding_id(binding),
+        message_id: message.id.clone(),
+        channel: "orca_retry".into(),
+        session_id: recipient
+            .orca_incarnation_id()
+            .or(recipient.native_session.as_deref())
+            .unwrap_or("unknown")
+            .to_owned(),
+        payload_sha256: hash,
+        native_id: request_id.map(str::to_owned),
+    };
+    let _ = dedup::commit_accepted(
+        &binding.config.feedback_registry,
+        &recipient.context.instance,
+        entry,
+    );
+}
+
 fn send_opencode<'a>(
     binding: &'a Binding,
     recipient: &'a Member,
@@ -376,6 +555,21 @@ fn send_opencode<'a>(
     is_halt: bool,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
+    let bid = dedup::binding_id(binding);
+    if dedup::is_accepted(
+        &binding.config.feedback_registry,
+        &recipient.context.instance,
+        &bid,
+        &envelope.message.id,
+    )?
+    .is_some()
+    {
+        return Err(format!(
+            "duplicate OpenCode delivery refused: ({bid}, {}) already accepted in intake ledger",
+            envelope.message.id
+        )
+        .into());
+    }
     let submitted = transport.session_prompt(&binding.config, recipient, text);
     if submitted
         .as_ref()
@@ -385,6 +579,7 @@ fn send_opencode<'a>(
     }
     let verified = submitted
         .and_then(|receipt| {
+            commit_opencode_intake(binding, recipient, envelope.message, &receipt);
             recheck_bound(binding, is_halt, transport)?;
             Ok(receipt)
         })
@@ -397,7 +592,37 @@ fn send_opencode<'a>(
         native_turn: None,
         native_prompt: Some(verified),
         handoff_verification: None,
+        orca_request_id: None,
+        orca_old_host: false,
     })
+}
+
+fn commit_opencode_intake(
+    binding: &Binding,
+    recipient: &Member,
+    message: &Message,
+    receipt: &crate::opencode::api::PromptReceipt,
+) {
+    let Ok(recorded_ms) = dedup::now_ms() else {
+        return;
+    };
+    let Ok(hash) = dedup::payload_sha256(message) else {
+        return;
+    };
+    let entry = dedup::IntakeLedgerEntry {
+        recorded_ms,
+        binding_id: dedup::binding_id(binding),
+        message_id: message.id.clone(),
+        channel: "opencode_api".into(),
+        session_id: receipt.session_id.clone(),
+        payload_sha256: hash,
+        native_id: Some(receipt.id.clone()),
+    };
+    let _ = dedup::commit_accepted(
+        &binding.config.feedback_registry,
+        &recipient.context.instance,
+        entry,
+    );
 }
 pub(crate) fn recheck_bound(
     binding: &Binding,
@@ -459,28 +684,65 @@ fn core_native_pre_submit_kind(code: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn submission(
+pub(crate) fn submission_with_meta(
     binding: &Binding,
     recipient: &Member,
     result: Result<serde_json::Value>,
     is_halt: bool,
     transport: &impl Transport,
-) -> Result<Option<u64>> {
+) -> Result<SubmissionOutcome> {
     // A prompt that was never started was not submitted; only a started one is unknown.
     let value = match result {
         Err(error) if is_not_started(error.as_ref()) => return Err(error),
         Err(error) => {
             let refusal = pre_write_refusal(error.as_ref());
             let kind = pre_submit_kind(binding.adapter(), error.as_ref(), refusal.is_some());
-            return Err(unconfirmed_error(error.as_ref(), refusal, kind));
+            return Err(unconfirmed_error(
+                error.as_ref(),
+                refusal,
+                kind,
+                None,
+                false,
+            ));
         }
         Ok(value) => value,
     };
-    binding
+    let (orca_request_id, orca_old_host) = extract_orca_meta(binding.adapter(), &value);
+    let native_turn = binding
         .adapter()
         .verify_prompt_submission(binding, recipient, &value, is_halt, transport)
-        .map_err(|error| unconfirmed_error(error.as_ref(), None, None))
+        .map_err(|error| {
+            unconfirmed_error(
+                error.as_ref(),
+                None,
+                None,
+                orca_request_id.clone(),
+                orca_old_host,
+            )
+        })?;
+    Ok(SubmissionOutcome {
+        native_turn,
+        orca_request_id,
+        orca_old_host,
+    })
 }
+
+fn extract_orca_meta(
+    adapter: crate::host::HostAdapter,
+    value: &serde_json::Value,
+) -> (Option<String>, bool) {
+    if adapter != crate::host::HostAdapter::Orca {
+        return (None, false);
+    }
+    let old_host = crate::host::orca::is_old_host_send_reply(value);
+    let request_id = (!old_host)
+        .then(|| crate::host::orca::prompt_request_id(value))
+        .flatten()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .map(str::to_owned);
+    (request_id, old_host)
+}
+
 fn is_not_started(error: &(dyn std::error::Error + 'static)) -> bool {
     error.is::<NotStarted>() || error.is::<CoreTimeoutConfigError>()
 }
@@ -488,6 +750,8 @@ fn unconfirmed_error(
     error: &(dyn std::error::Error + 'static),
     pre_write_refusal: Option<String>,
     pre_submit_kind: Option<&'static str>,
+    orca_request_id: Option<String>,
+    orca_old_host: bool,
 ) -> Box<dyn std::error::Error> {
     Box::new(SubmissionError {
         display: format!(
@@ -495,6 +759,8 @@ fn unconfirmed_error(
         ),
         pre_write_refusal,
         pre_submit_kind,
+        orca_request_id,
+        orca_old_host,
     })
 }
 
@@ -559,6 +825,8 @@ mod tests {
             reply_to: None,
             content: "notice".into(),
             handoff: None,
+            reply_by: None,
+            sla_hint: None,
         };
         let huge_fact = json!({"payload": "x".repeat(132_000)});
         let transport = CountPromptTransport(Cell::new(0));

@@ -536,6 +536,8 @@ mod tests {
     fn sample_pending() -> Pending {
         Pending {
             sender_instance: Some("inst-sender".into()),
+            binding_id: None,
+            payload_sha256: None,
             recipient_instance: "inst-a".into(),
             expected_conversation_id: "conv-a".into(),
             message_id: "msg-1".into(),

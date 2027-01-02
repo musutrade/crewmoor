@@ -459,6 +459,8 @@ fn write_message(dir: &Path, id: &str, from: &str, to: &str, content: &str) -> P
         reply_to: None,
         content: content.into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     fs::write(&path, serde_json::to_vec(&msg).unwrap()).unwrap();
     path
@@ -1265,6 +1267,7 @@ fn assert_reserved_team_names_rejected_for_orca() {
                 worktree: wt.clone(),
                 environment: None,
             }),
+            escalation_sink: None,
             roles: vec![
                 sample_orca_role("lead", &fake.root, &fake.agent_bin),
                 sample_orca_role("worker", &fake.root, &fake.agent_bin),

@@ -21,7 +21,7 @@ zero-overhead `HostAdapter` enum (`src/host/mod.rs`, `src/host/herdr_tui.rs`,
 - `idle_gate`: `native_if_idle` (Herdr Core `--if idle`) vs `hook_only` (Herdr TUI and Orca) vs `none` (Herdr OpenCode)
 - `tool_policy_host`: `fail_closed`
 - `context_meter`: `native_step_tokens` (Antigravity transcript) vs `unknown`
-- `intake_idempotency`: `at_most_once` (Herdr TUI/Core and legacy Orca `provider: old-host`) vs `receiver_dedup` (modern Orca `v1.4.329+` with `terminal.prompt-delivery.v1`)
+- `intake_idempotency`: `at_most_once` (plain PTY Herdr TUI/Core × Codex/Claude, OpenCode v2 HTTP prompt API without server idempotency keys, and legacy Orca `provider: old-host`) vs `receiver_dedup` (Antigravity `agy-tickets/` + `PreInvocation` atomic `(binding_id, message_id)` ledger, and modern Orca `v1.4.329+` × Codex/Claude/Antigravity with `terminal.prompt-delivery.v1` and `--retry-request`)
 - `endpoint_identity`: `unix_socket_inode` (Herdr TUI/Core) vs `runtime_handle` (Orca `terminalHandle` + `incarnationId`)
 - `has_delivery_hold_window`, `supports_native_working_report`, and `supports_interactive_compact`
 

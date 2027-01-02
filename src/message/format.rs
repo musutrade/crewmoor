@@ -45,14 +45,21 @@ fn render_business(envelope: &Envelope<'_>) -> String {
 fn meta_line(envelope: &Envelope<'_>) -> String {
     let msg = envelope.message;
     let id = format_id(&msg.id);
-    match &msg.reply_to {
+    let mut line = match &msg.reply_to {
         Some(reply) => format!(
             "团队 {} · 消息 {id} · 回复 {}",
             envelope.team,
             format_id(reply)
         ),
         None => format!("团队 {} · 消息 {id}", envelope.team),
+    };
+    if let Some(deadline) = msg.reply_by {
+        line.push_str(&format!(" · 期望回复截止 {deadline}ms"));
     }
+    if let Some(hint) = &msg.sla_hint {
+        line.push_str(&format!(" · SLA {hint}"));
+    }
+    line
 }
 
 fn format_id(id: &str) -> String {

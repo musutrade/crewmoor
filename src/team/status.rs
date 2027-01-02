@@ -5,6 +5,7 @@ use super::{
     launch_root, role_dir,
     status_checks::{PeerSnapshot, inspect_binding, inspect_session_store},
     status_context::{ContextSummary, format_compact_context, inspect_role_context},
+    status_liveness::{LivenessSummary, format_compact_liveness, inspect_role_liveness},
 };
 use crate::{
     Result,
@@ -37,6 +38,9 @@ pub struct TeamStatus {
     pub feedback_registry: PathBuf,
     pub note: &'static str,
     pub incomplete: bool,
+    pub pending_escalations: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub escalation_errors: Vec<String>,
     pub roles: Vec<RoleStatus>,
 }
 
@@ -62,6 +66,7 @@ pub struct RoleStatus {
     pub binding: BindingSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_pending_tickets: Option<PendingTicketsSummary>,
+    pub liveness: LivenessSummary,
     pub session_store: SessionStoreSummary,
     pub errors: Vec<RoleFailure>,
 }
@@ -339,9 +344,28 @@ pub fn status_with_trusted_checker(
     dir: &Path,
     trusted_checker: Option<&Path>,
 ) -> Result<TeamStatus> {
+    let now_ms = crate::escalation::now_ms()?;
+    status_with_clock(dir, trusted_checker, now_ms)
+}
+
+/// Produce a zero-write, lock-free snapshot of `TEAM_DIR` with an explicit clock (`now_ms`)
+/// for deterministic liveness and `reply_by` overdue evaluation.
+pub fn status_with_clock(
+    dir: &Path,
+    trusted_checker: Option<&Path>,
+    now_ms: u64,
+) -> Result<TeamStatus> {
     let (canonical_dir, team) = load_owned_team(dir)?;
-    let roles = inspect_all_roles(&team, &canonical_dir, trusted_checker);
-    let incomplete = roles.iter().any(|role| !role.errors.is_empty());
+    let esc_report = crate::escalation::pending_counts_tolerant_readonly(&canonical_dir);
+    let roles = inspect_all_roles(
+        &team,
+        &canonical_dir,
+        trusted_checker,
+        now_ms,
+        &esc_report.by_role,
+    );
+    let incomplete =
+        roles.iter().any(|role| !role.errors.is_empty()) || !esc_report.warnings.is_empty();
     Ok(TeamStatus {
         team_dir: dir.to_path_buf(),
         team: team.team,
@@ -351,6 +375,8 @@ pub fn status_with_trusted_checker(
         feedback_registry: team.feedback_registry,
         note: STATUS_NOTE,
         incomplete,
+        pending_escalations: esc_report.total_open,
+        escalation_errors: esc_report.warnings,
         roles,
     })
 }
@@ -406,12 +432,26 @@ fn verify_team_dir_ownership(canonical_dir: &Path, team: &Team) -> Result<()> {
     require_directory(&canonical_dir.join("roles"), "team roles directory")
 }
 
-fn inspect_all_roles(team: &Team, dir: &Path, trusted_checker: Option<&Path>) -> Vec<RoleStatus> {
+fn inspect_all_roles(
+    team: &Team,
+    dir: &Path,
+    trusted_checker: Option<&Path>,
+    now_ms: u64,
+    esc_by_role: &std::collections::BTreeMap<String, usize>,
+) -> Vec<RoleStatus> {
     let mut roles = Vec::new();
     let mut dispatcher = DispatcherFacts::default();
     for role in team.ordered() {
-        let (summary, updated) =
-            inspect_role(team, dir, role, &dispatcher.snapshot(), trusted_checker);
+        let role_esc = esc_by_role.get(&role.role).copied().unwrap_or(0);
+        let (summary, updated) = inspect_role(
+            team,
+            dir,
+            role,
+            &dispatcher.snapshot(),
+            trusted_checker,
+            now_ms,
+            role_esc,
+        );
         if role.role == team.dispatcher {
             dispatcher = updated;
         }
@@ -426,6 +466,8 @@ fn inspect_role(
     role: &Role,
     dispatcher: &PeerSnapshot<'_>,
     trusted_checker: Option<&Path>,
+    now_ms: u64,
+    role_pending_escalations: usize,
 ) -> (RoleStatus, DispatcherFacts) {
     let mut errors = Vec::new();
     let (context, context_failed) = load_role_context(team, dir, role, &mut errors);
@@ -447,6 +489,7 @@ fn inspect_role(
     };
     let binding = inspect_binding(team, dir, role, dispatcher, &worker_peer, &mut errors);
     let tickets = inspect_antigravity_tickets(team, role, context.as_ref(), &mut errors);
+    let liveness = inspect_role_liveness(team, dir, role, now_ms, role_pending_escalations);
     let store = inspect_session_store(
         role,
         launch.status,
@@ -473,6 +516,7 @@ fn inspect_role(
         context: role_context,
         binding,
         antigravity_pending_tickets: tickets,
+        liveness,
         session_store: store,
         errors,
     };
@@ -849,6 +893,11 @@ fn append_optional_fields(line: &mut String, role: &RoleStatus) {
     }
     if let Some(tickets) = &role.antigravity_pending_tickets {
         line.push_str(&format!(" tickets={}", tickets.status));
+    }
+    let liveness = format_compact_liveness(&role.liveness);
+    if !liveness.is_empty() {
+        line.push(' ');
+        line.push_str(&liveness);
     }
     line.push_str(&format!(" ctx={}", format_compact_context(&role.context)));
     append_feedback_flags(line, role.feedback.as_ref());

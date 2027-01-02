@@ -17,6 +17,8 @@ fn request() -> Message {
         reply_to: None,
         content: "literal JSON quote \" newline\n中文 $(no shell)".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     }
 }
 
@@ -90,6 +92,8 @@ fn native_socket_protocol_delivers_both_directions_without_cli_autostart_or_stat
         reply_to: Some("core-request-1".into()),
         content: "Agent-authored synthetic reply".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     message::send(&binding, &reply, &Native).unwrap();
     let sends = fixture.sends();
@@ -677,6 +681,8 @@ fn core_working_receiver_queues_behind_the_native_working_gate() {
         reply_to: None,
         content: "synthetic business body core".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let receipt = message::send(&binding, &message, &ShortWindow).unwrap();
     assert_eq!(receipt.transport, "ticket-queued");
@@ -774,6 +780,8 @@ fn core_halt_to_dispatcher_succeeds_after_worker_session_rejection() {
         reply_to: None,
         content: "worker session changed".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let receipt = message::send_halt_to_dispatcher(&binding, &halt, &Native).unwrap();
     assert_eq!(receipt.transport, "accepted");
@@ -792,6 +800,8 @@ fn core_terminal_rejects_embedded_nul_and_paste_end_before_submission() {
         reply_to: None,
         content: "a\0b".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let nul_err = message::send(&binding, &nul, &Native)
         .unwrap_err()
@@ -806,6 +816,8 @@ fn core_terminal_rejects_embedded_nul_and_paste_end_before_submission() {
         reply_to: None,
         content: "a\x1b[201~b".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let paste_err = message::send(&binding, &paste_end, &Native)
         .unwrap_err()
@@ -878,6 +890,8 @@ fn core_antigravity_reply_delivers_roles_body_and_reply_to_in_single_hook_inject
         reply_to: Some("req-core-77".into()),
         content: "核心回复\n含换行与\\反斜杠与\x1b[201~原文".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let receipt = message::send(&binding, &reply, &ShortWindow).unwrap();
     assert_eq!(receipt.transport, "ticket-queued");

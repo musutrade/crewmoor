@@ -44,6 +44,12 @@ pub(super) struct Pending {
     /// Bound sender feedback instance UUID recorded at send time (absent in pre-#135 tickets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) sender_instance: Option<String>,
+    /// Canonical binding identifier recorded for receiver-side `(binding_id, message_id)` dedup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) binding_id: Option<String>,
+    /// Deterministic SHA-256 digest of business message payload (absent in pre-#155 tickets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) payload_sha256: Option<String>,
     pub(super) recipient_instance: String,
     pub(super) expected_conversation_id: String,
     pub(super) message_id: String,

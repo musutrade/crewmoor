@@ -250,7 +250,71 @@ fn claim_and_inject(
             "CrewMoor task unavailable. The delivery can no longer be claimed.",
         );
     }
-    inject(registry, context, &input.conversation_id, output, &claimed)
+    let accepted = admit_claimed_dedup(registry, context, &input.conversation_id, claimed);
+    if accepted.is_empty() {
+        return reject(
+            output,
+            "CrewMoor task deduplicated: message was already accepted.",
+        );
+    }
+    inject(registry, context, &input.conversation_id, output, &accepted)
+}
+
+fn admit_claimed_dedup(
+    registry: &Path,
+    context: &feedback::Context,
+    conversation: &str,
+    claimed: Vec<(Ticket, Pending)>,
+) -> Vec<(Ticket, Pending)> {
+    let mut accepted = Vec::new();
+    for (ticket, pending) in claimed {
+        if try_commit_ticket_intake(registry, context, conversation, &ticket, &pending) {
+            accepted.push((ticket, pending));
+        } else {
+            let _ = ticket.confirm(REFUSED);
+            ticket.wake();
+        }
+    }
+    accepted
+}
+
+fn try_commit_ticket_intake(
+    registry: &Path,
+    context: &feedback::Context,
+    conversation: &str,
+    ticket: &Ticket,
+    pending: &Pending,
+) -> bool {
+    let bid = pending.binding_id.clone().unwrap_or_else(|| {
+        format!(
+            "{}:{}",
+            pending.sender_instance.as_deref().unwrap_or("unknown"),
+            pending.recipient_instance
+        )
+    });
+    let entry = crate::message::dedup::IntakeLedgerEntry {
+        recorded_ms: now_ms().unwrap_or(0),
+        binding_id: bid,
+        message_id: pending.message_id.clone(),
+        channel: "antigravity_hook".into(),
+        session_id: conversation.to_owned(),
+        payload_sha256: pending
+            .payload_sha256
+            .clone()
+            .unwrap_or_else(|| "legacy".into()),
+        native_id: Some(ticket.token.clone()),
+    };
+    match crate::message::dedup::commit_accepted(registry, &context.instance, entry) {
+        Ok(crate::message::dedup::CommitOutcome::Accepted) => true,
+        Ok(crate::message::dedup::CommitOutcome::AlreadyAccepted(_)) => false,
+        Err(err) => {
+            eprintln!(
+                "CrewMoor intake ledger error for ticket {}: {err}",
+                ticket.token
+            );
+            false
+        }
+    }
 }
 
 fn handle_unavailable(

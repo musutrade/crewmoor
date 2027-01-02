@@ -1,7 +1,10 @@
 # One message round trip in one existing Herdr instance
 
 Issue #9 adds a message entry for one fixed dispatcher/worker pair; Issue #11 adds
-the existing herdr-core socket path. Both roles use the same local runtime socket.
+the existing herdr-core socket path. Issue #155 adds optional poll-free liveness
+metadata (`reply_by` / `sla_hint`), verifiable receiver-side `(binding_id, message_id)`
+idempotency ledgers (`intake-ledger.jsonl`), explicit CMRA-gated `crewmoor message resend`,
+and platform-agnostic operator escalations — see [escalations.md](escalations.md). Both roles use the same local runtime socket.
 Codex, Claude, Antigravity CLI and explicit OpenCode v2 identities are accepted,
 using the existing AgentKind and Issue #4 feedback contexts. This entry does not
 launch, register with Herdr, rename, move or close an Agent, pane or server.

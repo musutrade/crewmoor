@@ -609,6 +609,7 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
         feedback_registry: reg.clone(),
         evidence: feedback::Evidence::Synthetic,
         dispatcher: "lead".into(),
+        escalation_sink: None,
         roles: vec![
             role_spec("lead", &repo, &agent_bin, None, WorkspaceMode::ReadWrite),
             role_spec(
@@ -862,6 +863,8 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
             verdict: HandoffVerdict::Pass,
             workspace_mode: WorkspaceMode::ReadWrite,
         }),
+        reply_by: None,
+        sla_hint: None,
     };
     let enforced_binding = verify_message_handoff_with_binding(&binding, &msg).unwrap();
     assert_eq!(enforced_binding.overall, VerificationStatus::Mismatch);

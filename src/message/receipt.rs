@@ -78,6 +78,20 @@ pub struct ReceiptRecord {
     pub handoff_verdict: Option<HandoffVerdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_verification: Option<VerificationStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_by: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sla_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_incarnation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_old_host: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -159,6 +173,10 @@ pub struct ReceiptEntry {
     pub handoff_verdict: Option<HandoffVerdict>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff_verification: Option<VerificationStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_by: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sla_hint: Option<String>,
 }
 
 impl From<ReceiptRecord> for ReceiptEntry {
@@ -175,6 +193,8 @@ impl From<ReceiptRecord> for ReceiptEntry {
             handoff_kind: record.handoff_kind,
             handoff_verdict: record.handoff_verdict,
             handoff_verification: record.handoff_verification,
+            reply_by: record.reply_by,
+            sla_hint: record.sla_hint,
         }
     }
 }
@@ -238,6 +258,13 @@ pub(crate) fn record_ticket_revoked(
         handoff_kind: None,
         handoff_verdict: None,
         handoff_verification: None,
+        reply_by: None,
+        sla_hint: None,
+        idempotency_key: None,
+        payload_sha256: None,
+        target_session: None,
+        target_incarnation: None,
+        orca_old_host: None,
     };
     append_record(binding_path, &record)
 }
@@ -256,6 +283,7 @@ fn build_record(
         .ok()
         .and_then(|r| r.handoff_verification.as_ref())
         .map(|v| v.overall);
+    let dedup_meta = extract_dedup_meta(binding, message, result);
     Ok(Some(ReceiptRecord {
         recorded_ms: now_ms()?,
         team: binding.team.clone(),
@@ -271,7 +299,101 @@ fn build_record(
         handoff_kind: message.handoff.as_ref().map(|h| h.kind),
         handoff_verdict: message.handoff.as_ref().map(|h| h.verdict),
         handoff_verification,
+        reply_by: message.reply_by.filter(|v| *v > 0),
+        sla_hint: sanitized_sla_hint(message),
+        idempotency_key: dedup_meta.idempotency_key,
+        payload_sha256: dedup_meta.payload_sha256,
+        target_session: dedup_meta.target_session,
+        target_incarnation: dedup_meta.target_incarnation,
+        orca_old_host: dedup_meta.orca_old_host,
     }))
+}
+
+struct ReceiptDedupMeta {
+    idempotency_key: Option<String>,
+    payload_sha256: Option<String>,
+    target_session: Option<String>,
+    target_incarnation: Option<String>,
+    orca_old_host: Option<bool>,
+}
+
+fn extract_dedup_meta(
+    binding: &Binding,
+    message: &Message,
+    result: &Result<Receipt<'_>>,
+) -> ReceiptDedupMeta {
+    let recipient = binding.member(&message.to).ok();
+    let orca_old_host = extract_orca_old_host(result);
+    let idempotency_key =
+        extract_idempotency_key(binding, recipient, message, result, orca_old_host);
+    ReceiptDedupMeta {
+        idempotency_key,
+        payload_sha256: super::dedup::payload_sha256(message).ok(),
+        target_session: recipient.and_then(|m| m.native_session.clone()),
+        target_incarnation: recipient.and_then(|m| m.orca_incarnation_id().map(str::to_owned)),
+        orca_old_host: orca_old_host.then_some(true),
+    }
+}
+
+fn extract_orca_old_host(result: &Result<Receipt<'_>>) -> bool {
+    match result {
+        Ok(receipt) => receipt.orca_old_host,
+        Err(error) => error
+            .downcast_ref::<SubmissionError>()
+            .is_some_and(SubmissionError::orca_old_host),
+    }
+}
+
+fn extract_idempotency_key(
+    binding: &Binding,
+    recipient: Option<&super::Member>,
+    message: &Message,
+    result: &Result<Receipt<'_>>,
+    orca_old_host: bool,
+) -> Option<String> {
+    let member = recipient?;
+    if member.context.registration.agent == config::AgentKind::Antigravity {
+        return antigravity_idempotency_key(binding, message, orca_old_host);
+    }
+    orca_idempotency_key(binding, result, orca_old_host)
+}
+
+fn antigravity_idempotency_key(
+    binding: &Binding,
+    message: &Message,
+    orca_old_host: bool,
+) -> Option<String> {
+    if binding.adapter() == crate::host::HostAdapter::Orca && orca_old_host {
+        return None;
+    }
+    Some(format!(
+        "{}:{}",
+        super::dedup::binding_id(binding),
+        message.id
+    ))
+}
+
+fn orca_idempotency_key(
+    binding: &Binding,
+    result: &Result<Receipt<'_>>,
+    orca_old_host: bool,
+) -> Option<String> {
+    if binding.adapter() != crate::host::HostAdapter::Orca || orca_old_host {
+        return None;
+    }
+    match result {
+        Ok(receipt) => receipt.orca_request_id.clone(),
+        Err(error) => error
+            .downcast_ref::<SubmissionError>()
+            .and_then(SubmissionError::orca_request_id)
+            .map(str::to_owned),
+    }
+}
+
+fn sanitized_sla_hint(message: &Message) -> Option<String> {
+    let hint = message.sla_hint.as_deref()?;
+    super::validate_sla_hint(hint).ok()?;
+    Some(hint.to_owned())
 }
 
 fn valid_record_message(message: &Message) -> bool {
@@ -471,6 +593,9 @@ fn classify_unconfirmed(text: &str) -> &'static str {
 }
 
 const REFUSAL_PATTERNS: &[(&str, &str)] = &[
+    ("native agent_prompt_blocked:", "agent_blocked"),
+    ("native agent_blocked:", "agent_blocked"),
+    ("native blocked:", "agent_blocked"),
     ("corrupt feedback journal", "journal_corrupt"),
     ("herdr-core config", "core_not_submitted"),
     ("session", "session_changed"),
@@ -656,6 +781,18 @@ pub fn query(binding_path: &Path, binding: &Binding, message_id: &str) -> Result
     let path = log_path(binding_path)?;
     let (records, unterminated) = scan_receipt_log(&path, binding, message_id)?;
     build_report(binding, message_id, records, unterminated)
+}
+
+/// Strictly read-only scan of receipts matching `binding` and `message_id` (used by explicit resend).
+pub(crate) fn scan_binding_receipts_for_id(
+    binding_path: &Path,
+    binding: &Binding,
+    message_id: &str,
+) -> Result<Vec<ReceiptRecord>> {
+    model::identifier(message_id)?;
+    let path = log_path(binding_path)?;
+    let (records, _) = scan_receipt_log(&path, binding, message_id)?;
+    Ok(records)
 }
 
 fn ensure_regular_required(path: &Path, label: &str) -> Result<()> {

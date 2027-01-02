@@ -1,6 +1,6 @@
 ---
 name: crewmoor-team-flow
-description: 使用 crewmoor team start/bind 与 message send，在用户直接面对的团队 dispatcher 和 worker 之间主动派工、交接、回报；处理原生 Hook 通知与会话变更，适用于 Herdr TUI 和 Herdr App/core。
+description: 使用 crewmoor team start/bind 与 message send/resend、escalation 与零写入 team status，在用户直接面对的团队 dispatcher 和 worker 之间主动派工、交接、回报与异常升级；处理原生 Hook 通知与会话变更，适用于 Herdr TUI、Herdr App/core 与 Orca。
 ---
 
 # CrewMoor 团队协作
@@ -59,10 +59,11 @@ Agent 实际收到、guard 调用及配置生效；不能确认的事实报 unkn
 }
 ```
 
-- `id`：本批唯一的新消息 ID；传输层不提供自动去重保证。
+- `id`：本批唯一的新消息 ID；`at_most_once` 通道无接收端去重，严禁自动重发；仅 `receiver_dedup` 通道在原投递 `unconfirmed` 后允许人工/调度显式执行 CMRA 门控的 `crewmoor message resend`。
 - `from` / `to`：该 binding 已登记且互不相同的角色名；dispatcher 不必命名为 `lead`。
 - `reply_to`：回复所针对的原消息 ID；新请求可省略或为 null，不填写角色名。
 - `content`：非空、至多 16384 字节的 UTF-8 文本。
+- `reply_by` / `sla_hint`（可选，向后兼容）：无轮询活性元数据——`reply_by` 为正整数 UTC 毫秒时间戳（CLI 可用 `--reply-by EPOCH_MS` 或 `--reply-by-secs SECS` 传入），`sla_hint` 为简短单行预期提示（CLI 用 `--sla-hint TEXT`）。仅作为客观时钟参考，绝不推断 Agent 空闲、卡死或业务完成。
 
 所有角色（`dispatcher`、`dev`、`audit`、`release`）日常派工与交接**默认优先通过 `stdin` 管道直传**（`MESSAGE` 参数写 `-`，单次命令直接完成发送与回执，省去先写消息文件的额外工具往返；纯内存读取、不创建消息输入文件或 stdin/TUI 输出捕获临时文件；投递回执仍自动记入同级 `<binding>.receipts.jsonl`，Antigravity 通道既有注册表票据机制不变）；仅当正文较长或确需在 `messages/` 留存草稿原文时改用文件模式。使用任务给定的准确 CLI / binding 路径发送（**每条消息仅执行一次**，在 `--compact` 与默认/`--json` 之间二选一，勿连续执行两条命令导致重复发送）：
 
@@ -148,9 +149,12 @@ dispatcher 是唯一派工者。worker 等待有效任务后执行，只按已�
 验证日志（设有 CRAP 门禁的项目，开发交接须包含本次改动范围的 CRAP 校验命令与达标结果，未验或未过 CRAP 不得送审）、真实验收与剩余限制。区分传输受理、本人实际收件、自动测试、独立审计、
 真实原生验收和 CI；不得相互代替。没有可推进事项时结束本轮，等待主动消息。
 
-- **防无声卡死（原生一次性条件看门狗与后台任务超时复查，零 `sleep` 轮询）**：
-  - 当 `dispatcher` 运行在支持原生条件定时器的客户端（如 Antigravity `schedule`）且已向 worker 派单进入等待时，应在结束本轮前挂一次性 `schedule(DurationSeconds=600~1200, TimerCondition="any", Prompt=...)`（禁 `CronExpression`/`IsDaemon`，禁 shell `sleep`）。**注意：`schedule(TimerCondition="any")` 仅会被子 agent 或后台任务消息自动取消，不会被终端注入的用户消息（含 `CM-` 票据）自动取消**；滞留看门狗会使最新 `Stop` 持续为 `fully_idle=false` 并阻塞外部 `crewmoor team compact`。因此 `dispatcher` 收到 worker 交接回复后，以及进入卡点、压缩或解散待命前，**必须显式调用 `manage_task(kill)` 取消该轮看门狗**。仅当超时未收到交接被看门狗唤醒时，执行一次零写入 `crewmoor team status TEAM_DIR --json` 与 `crewmoor message query`：对未停派但长时间挂在后台任务或已 `Stop` 漏发交接的 worker 发送一条新 `id` 的简短核查消息敲醒（原发送 `unconfirmed` 时绝不原样盲重发业务请求；`halted` 或连续敲醒无响应时立即向上游配置方/用户告警）。
-  - Antigravity 角色调用 `run_command` 执行可能转后台的构建/测试/门禁命令时，**必须显式设置 `NotificationTimeoutSeconds`** 并对非交互命令加 `< /dev/null` 防子进程卡在等 `stdin`；收到一次性 `Background command is still running` 提醒后用 `manage_task(status)` 核查输出——停滞或卡交互立即 `manage_task(kill)`，确认仍在正常推进需继续等待时，**结束本轮前必挂 `schedule(DurationSeconds=300, TimerCondition="any")` 复查**。
+- **平台无关无轮询活性元数据与异常升级出口（#155，零轮询、零看门狗耦合、零状态猜测）**：
+  - **解除对单一客户端定时器的硬耦合**：不再依赖 Antigravity 专属 `schedule(TimerCondition="any")` + `manage_task(kill)` 看门狗（避免滞留定时器反噬 `Stop.fully_idle` 或 `team compact`，且换用 Codex / Claude / OpenCode / Orca / Alma 作为调度时同样可用）。
+  - **派单附带可选活性提示**：派单时按需传入 `--reply-by-secs <秒>`（或 `--reply-by <UTC毫秒>`）与 `--sla-hint "<说明>"`，仅客观记录在消息与回执中，不启动任何后台守护进程或自动轮询。
+  - **统一只读快照核查**：任何外部平台（Herdr / Orca / Alma）或调度可通过严格零写入的 `crewmoor team status TEAM_DIR --compact` / `--json` 客观查看每个角色的 `liveness`（距最近派发已过时长 `elapsed_ms`、对应 `reply_to` 状态 `awaiting_reply`/`replied`/`unconfirmed`/`revoked`、是否超过 `reply_by` 的纯时钟事实 `reply_by_overdue`、最后原生事件、Antigravity 待领票据与待审升级数 `pending_escalations`）；`reply_by_overdue == true` 仅代表时钟已过期望时间，绝不推断 Agent 为 `idle`、`stuck` 或业务完成。
+  - **平台无关异常升级出口（Operator Escalation Sink）**：`session-rejected` 停派、`unconfirmed` 投递、OpenCode 阻塞类 `permission.*`/`form.*`、Orca `agent_prompt_blocked` 及人工交付卡点均按 `dedup_key` 去重追加到 `TEAM_DIR/escalations.jsonl`（若在 Schema v2 `team.toml` 声明了 `[escalation_sink]` 单次外部命令，如 `examples/alma-escalation-sink.py` 对接 `alma send text --file -` / `alma thread notify`，则在首次触发时有界超时单次外发、失败隔离不反噬主流程）。使用零写入 `crewmoor escalation list TEAM_DIR --pending --compact` 查看待审项，人工处理后执行 `crewmoor escalation ack TEAM_DIR ESCALATION_ID --compact` 追加确认，亦可在 `crewmoor trace TEAM_DIR` 查看全链路升级事件。
+  - **显式 CMRA 门控安全重投**：原投递返回 `unconfirmed` 时仍**严禁自动重发**。先用 `crewmoor message query` 与 `crewmoor team status` 核对；仅当通道能力矩阵诚实声明 `intake_idempotency = receiver_dedup`（Antigravity `agy-tickets/` + `PreInvocation` 原子幂等账本，或现代 Orca 已记录真实 `requestId` + `incarnationId`；普通 PTY Codex/Claude、OpenCode v2 及 Orca `old-host` 严格保持 `at_most_once`）且无冲突、未在接收端账本已接纳时，方可由人工/调度显式执行一次 `crewmoor message resend --compact "$BINDING" "$MESSAGE_FILE"`（每次执行前经 CMRA v4 `0x61` 裁决）。
 - **幻觉/伪造红线**：一旦观测到任何角色出现模型幻觉或伪造迹象（例如回复末尾异常空行续写、伪造 `CM-...` 票据、虚构交接正文或未实测的回执），**立即停派并按原请求消息 ID 执行只读 `crewmoor message query` 核账**；自动或手动上下文压缩绝不替代事实核验。
 
 ### 上下文情况报告与调度受控换班（#73）
@@ -246,8 +250,8 @@ crewmoor team stop TEAM_DIR
 
 | 场景 | 只读诊断命令 | 关键事实与边界 | 人工决策步骤 |
 | --- | --- | --- | --- |
-| Agent 长时间无响应、Hooks 无状态输出或 `team compact` 被拒 | `crewmoor team status TEAM_DIR --compact`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 查看最后原生事件及 `Stop.fully_idle` 三态（`true`/`false`/`null`，排查是否有滞留 `schedule` 看门狗）、Antigravity 待领票据与零枚举只读有界尾读 `context`（单步原生请求字段：仅 Antigravity 确定性单路径 `ctx=step(...)`/`ctx=compacted(...)`，拒绝 symlink/FIFO；Codex/Claude/OpenCode 及缺失/超窗诚实报 `ctx=unknown`）；保持 `agent_state: unknown`，严禁抓终端画面或按进程存活猜状态 | 区分未启动、待审批、运行中、看门狗滞留（显式 `manage_task(kill)`）或静默异常；观测到幻觉/伪造迹象时立即停派并用 `crewmoor message query` 按原请求 ID 核账（压缩绝不替代核验）；仅在用户/调度确认后人工介入 |
-| `message send` 返回 `unconfirmed` | `crewmoor message query --compact -- BINDING MESSAGE_ID` | 核对同一绑定下的投递回执（`channel_accepted`/`unconfirmed`/`ticket_revoked`/`rejected_before_submit`/`no_record`）与反向关联回复；`business_completion` 恒为 `unknown` | **严禁自动重发**；保存原请求与回执并报告一次，待人工核实是否已收件再决策；若确认 Antigravity 残留孤儿 `.pending` 票据且已过 `draft_wait`（Core ≥ 65s）、目标终端非 `working` 且无在途 `PreInvocation`，可显式执行 `crewmoor message reconcile --compact -- BINDING MESSAGE_ID` 安全原子撤票并落审计回执（无需整角色 `team rotate`） |
+| Agent 长时间无响应、Hooks 无状态输出或 `team compact` 被拒 | `crewmoor team status TEAM_DIR --compact`、`crewmoor escalation list TEAM_DIR --pending --compact`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 查看 `liveness`（已过时长、`reply_to` 状态、`reply_by_overdue` 纯时钟事实、待审升级数）、最后原生事件及 `Stop.fully_idle` 三态（`true`/`false`/`null`）、Antigravity 待领票据与零枚举只读有界尾读 `context`；保持 `agent_state: unknown`，严禁抓终端画面或按时钟/进程存活猜状态 | 区分未启动、待审批、运行中、升级队列未确认或静默异常；观测到幻觉/伪造迹象时立即停派并用 `crewmoor message query` 按原请求 ID 核账（压缩绝不替代核验）；仅在用户/调度确认后人工介入 |
+| `message send` 返回 `unconfirmed` | `crewmoor message query --compact -- BINDING MESSAGE_ID`、`crewmoor escalation list TEAM_DIR --pending --compact` | 核对同一绑定下的投递回执（`channel_accepted`/`unconfirmed`/`ticket_revoked`/`rejected_before_submit`/`no_record`）、反向关联回复及自动追加的待审升级；`business_completion` 恒为 `unknown` | **严禁自动重发**；`at_most_once` 通道保持人工核实；`receiver_dedup` 通道确认无冲突且未在接收端账本接纳时可显式执行一次 CMRA 门控的 `crewmoor message resend`；Antigravity 孤儿 `.pending` 票据满足窗口与空闲条件时可显式执行 `crewmoor message reconcile` 原子撤票 |
 | `team bind` 失败或 session 不匹配 | `crewmoor team status TEAM_DIR --json`、`crewmoor feedback show REGISTRY INSTANCE --summary` | 区分尚未注册原生 session、`binding` `partial`/`conflict`、原生 `session-rejected` 停派（`halt.status=halted`）与显式 `feedback report` 拒收 | 未注册时等待原生事件后再手动 `bind`；发生 `session-rejected` 立即停派并报告，不自动 `rebind` 或收养 |
 | core 终端状态与 record 不一致 / `process changed; refusing operation`（#62）/ 已完成日志行损坏（#61） | `crewmoor team status TEAM_DIR --json`、`crewmoor feedback show REGISTRY INSTANCE --summary`、只读核对 `record.json`/`binding.json` 与进程身份 | `#62` 核查报错中的角色/组件与 `expected(pid, start_ticks, dev:ino, exe)` vs `actual(...)`（含旧绑定缺 `dev:ino` 遇包替换 `(deleted)`，或进程/二进制确已变更）；`#61` 核对 `corrupt_line` | 保留原 `binding.json` 与日志，**严禁静默 `rebind` 或自动重发**；日志损坏显式执行 `crewmoor feedback repair REGISTRY INSTANCE`；进程/终端变更由用户或调度在确认边界选择 worker 受控换班（`crewmoor team rotate` + `team bind`）或 `crewmoor team stop` 后换新团队目录重启 |
 

@@ -235,6 +235,8 @@ fn report() -> Message {
         reply_to: None,
         content: "synthetic".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     }
 }
 

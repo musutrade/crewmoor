@@ -45,6 +45,8 @@ pub struct Team {
     pub dispatcher: String,
     /// Nested host-specific team settings (Schema v2).
     pub host_spec: Option<HostTeamConfig>,
+    /// Optional one-shot external operator escalation sink (Schema v2).
+    pub escalation_sink: Option<crate::escalation::EscalationSinkConfig>,
     pub roles: Vec<Role>,
 }
 
@@ -170,6 +172,8 @@ struct TeamV2 {
     dispatcher: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_spec: Option<HostTeamConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    escalation_sink: Option<crate::escalation::EscalationSinkConfig>,
     roles: Vec<Role>,
 }
 
@@ -237,6 +241,7 @@ fn team_from_v1(v1: TeamV1) -> std::result::Result<Team, String> {
         evidence: v1.evidence,
         dispatcher: v1.dispatcher,
         host_spec,
+        escalation_sink: None,
         roles,
     })
 }
@@ -253,6 +258,7 @@ fn team_from_v2(v2: TeamV2) -> std::result::Result<Team, String> {
         evidence: v2.evidence,
         dispatcher: v2.dispatcher,
         host_spec: v2.host_spec,
+        escalation_sink: v2.escalation_sink,
         roles: v2.roles,
     })
 }
@@ -270,6 +276,7 @@ impl Serialize for Team {
             evidence: self.evidence.clone(),
             dispatcher: self.dispatcher.clone(),
             host_spec: self.host_spec.clone(),
+            escalation_sink: self.escalation_sink.clone(),
             roles: self.roles.clone(),
         };
         wire.serialize(serializer)
@@ -347,6 +354,9 @@ impl Team {
         model::identifier(&self.task)?;
         crate::config::absolute(&self.feedback_registry)?;
         self.adapter().validate_team(self)?;
+        if let Some(sink) = &self.escalation_sink {
+            sink.validate()?;
+        }
         self.validate_role_schemas()?;
         self.validate_labels()?;
         self.role(&self.dispatcher).map(|_| ())
