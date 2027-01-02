@@ -1264,11 +1264,8 @@ fn build_one_direction(
         .cloned()
         .map(ReceiptEntry::from)
         .collect();
-    let from_session_ref = receipts
-        .iter()
-        .rev()
-        .find_map(|r| r.from_session_ref.clone());
-    let to_session_ref = receipts.iter().rev().find_map(|r| r.to_session_ref.clone());
+    let from_session_ref = select_origin_session_ref(&receipts, |r| r.from_session_ref.as_deref());
+    let to_session_ref = select_origin_session_ref(&receipts, |r| r.to_session_ref.as_deref());
     let replies = collect_direction_replies(
         bound_direction,
         message_id,
@@ -1511,16 +1508,36 @@ fn is_opposite_direction(record: &ReceiptRecord, orig: &DirectionKey) -> bool {
     orig_from != orig_to && rec_from == orig_to && rec_to == orig_from
 }
 
+fn select_origin_session_ref(
+    receipts: &[ReceiptEntry],
+    field: impl Fn(&ReceiptEntry) -> Option<&str>,
+) -> Option<String> {
+    let preferred = receipts
+        .iter()
+        .rev()
+        .filter(|r| {
+            matches!(
+                r.delivery,
+                DeliveryStatus::ChannelAccepted | DeliveryStatus::Unconfirmed
+            )
+        })
+        .find_map(|r| field(r).map(str::to_owned));
+    preferred.or_else(|| {
+        receipts
+            .iter()
+            .rev()
+            .find_map(|r| field(r).map(str::to_owned))
+    })
+}
+
 fn reply_session_matches_origin(
     record: &ReceiptRecord,
     origin_target_session: Option<&str>,
 ) -> bool {
-    let (Some(expected), Some(actual)) =
-        (origin_target_session, record.from_session_ref.as_deref())
-    else {
-        return true;
-    };
-    actual == expected
+    match origin_target_session {
+        None => true,
+        Some(expected) => record.from_session_ref.as_deref() == Some(expected),
+    }
 }
 
 fn is_reply_id_match(record: &ReceiptRecord, message_id: &str) -> bool {

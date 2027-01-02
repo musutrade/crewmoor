@@ -63,8 +63,15 @@ impl EndpointUri {
         self.validate()?;
         let timeout_secs = connect_timeout_secs.clamp(1, 60);
         let mut args = vec![
+            "-T".into(),
             "-o".into(),
             "BatchMode=yes".into(),
+            "-o".into(),
+            "ClearAllForwardings=yes".into(),
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "ControlPersist=no".into(),
             "-o".into(),
             format!("ConnectTimeout={timeout_secs}"),
             "-o".into(),
@@ -438,7 +445,7 @@ fn validate_remote_path(path: &str, label: &str) -> Result<()> {
 }
 
 fn validate_remote_bin(bin: &str) -> Result<()> {
-    if bin.is_empty() || bin.starts_with('-') || path_has_parent_segment(bin) {
+    if bin.is_empty() || bin == "." || bin.starts_with('-') || path_has_parent_segment(bin) {
         return Err("ssh:// bin must be a safe binary name or absolute path".into());
     }
     if bin.contains('/') && !bin.starts_with('/') {
@@ -477,7 +484,14 @@ mod tests {
             "ssh://ops@build-b.example.net:2222/srv/crewmoor/receive.json?bin=/usr/local/bin/crewmoor"
         );
         let argv = ssh_ep.ssh_argv(8).unwrap();
+        assert!(argv.iter().any(|a| a == "-T"));
         assert!(argv.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "ClearAllForwardings=yes"])
+        );
+        assert!(argv.windows(2).any(|w| w == ["-o", "ControlMaster=no"]));
+        assert!(argv.windows(2).any(|w| w == ["-o", "ControlPersist=no"]));
         assert!(argv.windows(2).any(|w| w == ["-p", "2222"]));
         let sep = argv.iter().position(|a| a == "--").unwrap();
         assert_eq!(argv[sep + 1], "ops@build-b.example.net");
@@ -510,6 +524,7 @@ mod tests {
             "ssh://user@host:0/srv/r.json",
             "ssh://user@host:abc/srv/r.json",
             "ssh://user@host/srv/r.json?bin=-evil",
+            "ssh://user@host/srv/r.json?bin=.",
             "ssh://user@host/srv/r.json?bin=rel/crewmoor",
             "ssh://user@host/srv/r.json?other=1",
             "ssh://user@host/srv/r.json#frag",

@@ -390,6 +390,7 @@ const REMOTE_REFUSAL_KINDS: &[&str] = &[
     "auth_failed",
     "payload_tampered",
     "payload_conflict",
+    "receive_lock_busy",
     "endpoint_invalid",
     "session_changed",
     "agent_blocked",
@@ -424,6 +425,7 @@ const REMOTE_UNCONFIRMED_KINDS: &[&str] = &[
     "remote_receipt_lost",
     "remote_unconfirmed",
     "submission_unconfirmed",
+    "payload_conflict_after_submit",
 ];
 
 fn static_unconfirmed_kind(raw: Option<&str>) -> &'static str {

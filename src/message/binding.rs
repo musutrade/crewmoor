@@ -386,16 +386,19 @@ fn binding_from_v2(v2: BindingV2) -> std::result::Result<Binding, String> {
         &v2.dispatcher.host_member,
         &v2.worker.host_member,
     )?;
+    let dispatcher = member_from_v2(v2.dispatcher);
+    let worker = member_from_v2(v2.worker);
     if let Some(ref remote) = v2.remote {
         remote.validate().map_err(|e| e.to_string())?;
+        validate_remote_roles(remote, &dispatcher, &worker).map_err(|e| e.to_string())?;
     }
     Ok(Binding {
         schema_version: v2.schema_version,
         config,
         team: v2.team,
         host_binding: v2.host_binding,
-        dispatcher: member_from_v2(v2.dispatcher),
-        worker: member_from_v2(v2.worker),
+        dispatcher,
+        worker,
         remote: v2.remote,
     })
 }
@@ -657,6 +660,14 @@ impl Binding {
         }
     }
 
+    pub fn remote_member(&self) -> Option<&Member> {
+        let remote = self.remote.as_ref()?;
+        Some(match remote.local_side {
+            crate::remote::RemoteLocalSide::Dispatcher => &self.worker,
+            crate::remote::RemoteLocalSide::Worker => &self.dispatcher,
+        })
+    }
+
     pub fn member(&self, role: &str) -> Result<&Member> {
         [&self.dispatcher, &self.worker]
             .into_iter()
@@ -668,6 +679,7 @@ impl Binding {
         validate_schema_version(self.schema_version, "binding")?;
         if let Some(ref remote) = self.remote {
             remote.validate()?;
+            validate_remote_roles(remote, &self.dispatcher, &self.worker)?;
         }
         self.adapter().guard_binding_socket(self)
     }
@@ -684,6 +696,24 @@ impl Binding {
     pub fn verify(&self, member: &Member, value: &serde_json::Value) -> Result<()> {
         self.adapter().verify_member_snapshot(member, value)
     }
+}
+
+fn validate_remote_roles(
+    remote: &crate::remote::RemotePeerBinding,
+    dispatcher: &Member,
+    worker: &Member,
+) -> Result<()> {
+    let (local_member, remote_member) = match remote.local_side {
+        crate::remote::RemoteLocalSide::Dispatcher => (dispatcher, worker),
+        crate::remote::RemoteLocalSide::Worker => (worker, dispatcher),
+    };
+    if remote.local_address.role != local_member.context.registration.role {
+        return Err("remote.local_address.role does not match local bound member role".into());
+    }
+    if remote.remote_address.role != remote_member.context.registration.role {
+        return Err("remote.remote_address.role does not match remote bound member role".into());
+    }
+    Ok(())
 }
 
 fn same_team(dispatcher: &Context, worker: &Context) -> Result<()> {

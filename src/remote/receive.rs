@@ -14,13 +14,17 @@ use crate::{
     decisions::message_protocol::ReceiptCategory,
     escalation::{self, EscalationKind, RaiseInput},
     feedback::model,
+    fs_util,
     message::{
         self, Binding, CommitOutcome, DeliveryStatus, IntakeLedgerEntry, Member, Message, Receipt,
-        Transport, dedup, receipt,
+        Transport, antigravity, dedup, receipt,
     },
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{path::Path, time::Duration};
+
+const RECEIVE_LOCK_FILENAME: &str = "intake-receive.lock";
+const RECEIVE_LOCK_WAIT: Duration = Duration::from_secs(15);
 
 /// Structured intake request read on stdin by `crewmoor receive` (or passed in-process via `file://`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -185,6 +189,37 @@ fn handle_target_intake(
     req: &RemoteIntakeRequest,
     local_transport: &impl Transport,
 ) -> Result<ReceiveReceipt> {
+    let lock_path =
+        model::instance_dir(&binding.config.feedback_registry, &target.context.instance)?
+            .join(RECEIVE_LOCK_FILENAME);
+    let _receive_lock = match fs_util::acquire_advisory_lock(
+        &lock_path,
+        RECEIVE_LOCK_WAIT,
+        "remote receive lock",
+    ) {
+        Ok(lock) => lock,
+        Err(err) => {
+            return Ok(refused_receipt(
+                req,
+                target.native_session.as_deref(),
+                "receive_lock_busy",
+                format!("could not acquire remote receive lock before submit: {err}"),
+            ));
+        }
+    };
+    handle_locked_target_intake(peer, binding, target, req, local_transport)
+}
+
+fn handle_locked_target_intake(
+    peer: &AuthorizedPeer,
+    binding: &Binding,
+    target: &Member,
+    req: &RemoteIntakeRequest,
+    local_transport: &impl Transport,
+) -> Result<ReceiveReceipt> {
+    if let Some(pending_reply) = check_existing_pending_ticket(binding, target, req)? {
+        return Ok(pending_reply);
+    }
     if let Some(dedup_reply) = check_existing_ledger(binding, target, req)? {
         return Ok(dedup_reply);
     }
@@ -198,6 +233,27 @@ fn handle_target_intake(
         ));
     }
     deliver_verified_local(peer, binding, target, req, local_transport)
+}
+
+fn check_existing_pending_ticket(
+    binding: &Binding,
+    target: &Member,
+    req: &RemoteIntakeRequest,
+) -> Result<Option<ReceiveReceipt>> {
+    let Some((session_id, pending_hash)) = antigravity::find_pending_intake(
+        &binding.config.feedback_registry,
+        &target.context.instance,
+        &req.binding_id,
+        &req.message.id,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(evaluate_existing_intake(
+        req,
+        &session_id,
+        pending_hash.as_deref().unwrap_or(""),
+    )))
 }
 
 fn check_existing_ledger(
@@ -214,31 +270,39 @@ fn check_existing_ledger(
     let Some(entry) = existing else {
         return Ok(None);
     };
-    if !super::auth::ct_eq(
-        entry.payload_sha256.as_bytes(),
-        req.payload_sha256.as_bytes(),
-    ) {
-        return Ok(Some(refused_receipt(
+    Ok(Some(evaluate_existing_intake(
+        req,
+        &entry.session_id,
+        &entry.payload_sha256,
+    )))
+}
+
+fn evaluate_existing_intake(
+    req: &RemoteIntakeRequest,
+    existing_session: &str,
+    existing_hash: &str,
+) -> ReceiveReceipt {
+    if !super::auth::ct_eq(existing_hash.as_bytes(), req.payload_sha256.as_bytes()) {
+        return refused_receipt(
             req,
-            Some(&entry.session_id),
+            Some(existing_session),
             "payload_conflict",
             "duplicate (binding_id, message_id) has conflicting payload_sha256".into(),
-        )));
+        );
     }
     if let Some(expected) = req.expected_session_ref.as_deref()
-        && entry.session_id != expected
+        && existing_session != expected
     {
-        return Ok(Some(refused_receipt(
+        return refused_receipt(
             req,
-            Some(&entry.session_id),
+            Some(existing_session),
             "session_changed",
             format!(
-                "already accepted by session {} which differs from expected_session_ref {expected}",
-                entry.session_id
+                "already accepted by session {existing_session} which differs from expected_session_ref {expected}"
             ),
-        )));
+        );
     }
-    Ok(Some(already_accepted_receipt(req, &entry.session_id)))
+    already_accepted_receipt(req, existing_session)
 }
 
 fn check_pinned_target_session(
@@ -332,6 +396,13 @@ fn commit_and_record_accepted(
     local_receipt: Receipt<'_>,
 ) -> Result<ReceiveReceipt> {
     let session_id = target_session_label(target);
+    if local_receipt.transport == "ticket-queued" {
+        // Antigravity PreInvocation hook performs the sole atomic ledger commit when it claims
+        // the queued .pending ticket; duplicate remote receives while queued are caught by
+        // check_existing_pending_ticket under intake-receive.lock.
+        record_accepted_incoming(peer, binding, enriched, req, local_receipt.transport);
+        return Ok(accepted_receipt(req, &session_id, local_receipt.transport));
+    }
     let entry = IntakeLedgerEntry {
         recorded_ms: dedup::now_ms()?,
         binding_id: req.binding_id.clone(),
@@ -347,34 +418,89 @@ fn commit_and_record_accepted(
         entry,
     )?;
     if let CommitOutcome::AlreadyAccepted(existing) = outcome {
-        return Ok(handle_commit_race(req, &existing));
+        return Ok(handle_post_delivery_existing(
+            peer,
+            binding,
+            enriched,
+            req,
+            &existing,
+            local_receipt.transport,
+        ));
     }
+    record_accepted_incoming(peer, binding, enriched, req, local_receipt.transport);
+    Ok(accepted_receipt(req, &session_id, local_receipt.transport))
+}
+
+fn record_accepted_incoming(
+    peer: &AuthorizedPeer,
+    binding: &Binding,
+    enriched: &Message,
+    req: &RemoteIntakeRequest,
+    transport: &'static str,
+) {
     let _ = receipt::record_incoming_outcome(
         &peer.target_binding,
         binding,
         enriched,
         DeliveryStatus::ChannelAccepted,
-        Some(local_receipt.transport),
+        Some(transport),
         None,
         Some(&req.binding_id),
     );
-    Ok(accepted_receipt(req, &session_id, local_receipt.transport))
 }
 
-fn handle_commit_race(req: &RemoteIntakeRequest, existing: &IntakeLedgerEntry) -> ReceiveReceipt {
+fn handle_post_delivery_existing(
+    peer: &AuthorizedPeer,
+    binding: &Binding,
+    enriched: &Message,
+    req: &RemoteIntakeRequest,
+    existing: &IntakeLedgerEntry,
+    transport: &'static str,
+) -> ReceiveReceipt {
+    let receipt = resolve_post_delivery_existing(req, existing, transport);
+    if receipt.status == ReceiveStatus::Accepted {
+        record_accepted_incoming(peer, binding, enriched, req, transport);
+    } else if receipt.status == ReceiveStatus::Unconfirmed {
+        let _ = receipt::record_incoming_outcome(
+            &peer.target_binding,
+            binding,
+            enriched,
+            DeliveryStatus::Unconfirmed,
+            None,
+            receipt.failure_kind.as_deref(),
+            Some(&req.binding_id),
+        );
+    }
+    receipt
+}
+
+fn resolve_post_delivery_existing(
+    req: &RemoteIntakeRequest,
+    existing: &IntakeLedgerEntry,
+    transport: &'static str,
+) -> ReceiveReceipt {
     if super::auth::ct_eq(
         existing.payload_sha256.as_bytes(),
         req.payload_sha256.as_bytes(),
     ) {
-        already_accepted_receipt(req, &existing.session_id)
-    } else {
-        refused_receipt(
-            req,
-            Some(&existing.session_id),
-            "payload_conflict",
-            "concurrent duplicate (binding_id, message_id) has conflicting payload_sha256".into(),
-        )
+        if is_local_channel_commit(&existing.channel) {
+            return accepted_receipt(req, &existing.session_id, transport);
+        }
+        return already_accepted_receipt(req, &existing.session_id);
     }
+    build_receipt(
+        req,
+        Some(&existing.session_id),
+        ReceiveStatus::Unconfirmed,
+        false,
+        None,
+        Some("payload_conflict_after_submit".into()),
+        Some("concurrent conflicting payload observed after local delivery submit".into()),
+    )
+}
+
+fn is_local_channel_commit(channel: &str) -> bool {
+    matches!(channel, "antigravity_hook" | "opencode_api" | "orca_retry")
 }
 
 fn handle_delivery_error(
@@ -496,16 +622,11 @@ fn enrich_message_addresses(req: &RemoteIntakeRequest, target: &Member) -> Messa
     let mut msg = req.message.clone();
     msg.from_host = Some(req.sender.host_id.clone());
     msg.to_host = Some(req.target.host_id.clone());
-    msg.from_session_ref = req
-        .sender
-        .session_ref
-        .clone()
-        .or_else(|| msg.from_session_ref.clone());
+    msg.from_session_ref = req.sender.session_ref.clone();
     msg.to_session_ref = target
         .native_session
         .clone()
-        .or_else(|| req.target.session_ref.clone())
-        .or_else(|| msg.to_session_ref.clone());
+        .or_else(|| req.target.session_ref.clone());
     msg
 }
 
@@ -644,15 +765,25 @@ mod tests {
             payload_sha256: hash,
             native_id: None,
         };
-        let dup = handle_commit_race(&req, &same);
+        let dup = resolve_post_delivery_existing(&req, &same, "agent-prompt");
         assert_eq!(dup.status, ReceiveStatus::AlreadyAccepted);
         assert!(dup.deduplicated);
 
+        let mut local_sync = same.clone();
+        local_sync.channel = "antigravity_hook".into();
+        let accepted = resolve_post_delivery_existing(&req, &local_sync, "hook-injected");
+        assert_eq!(accepted.status, ReceiveStatus::Accepted);
+        assert!(!accepted.deduplicated);
+        assert_eq!(accepted.transport.as_deref(), Some("hook-injected"));
+
         let mut conflict = same;
         conflict.payload_sha256 = "b".repeat(64);
-        let rej = handle_commit_race(&req, &conflict);
-        assert_eq!(rej.status, ReceiveStatus::RejectedBeforeSubmit);
-        assert_eq!(rej.failure_kind.as_deref(), Some("payload_conflict"));
+        let unc = resolve_post_delivery_existing(&req, &conflict, "agent-prompt");
+        assert_eq!(unc.status, ReceiveStatus::Unconfirmed);
+        assert_eq!(
+            unc.failure_kind.as_deref(),
+            Some("payload_conflict_after_submit")
+        );
 
         assert!(check_session_pin("req", Some("s-1"), Some("s-1")).is_none());
         assert!(check_session_pin("req", Some("s-1"), Some("s-2")).is_some());

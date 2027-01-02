@@ -219,6 +219,13 @@ pub fn compute_intake_mac(secret: &[u8], req: &RemoteIntakeRequest) -> Result<St
         "target": req.target,
         "expected_session_ref": req.expected_session_ref,
         "message_id": req.message.id,
+        "message_from": req.message.from,
+        "message_to": req.message.to,
+        "message_from_host": req.message.from_host,
+        "message_to_host": req.message.to_host,
+        "message_from_session_ref": req.message.from_session_ref,
+        "message_to_session_ref": req.message.to_session_ref,
+        "message_reply_to": req.message.reply_to,
         "reply_by": req.message.reply_by,
         "sla_hint": req.message.sla_hint,
         "payload_sha256": req.payload_sha256,
@@ -288,6 +295,32 @@ fn verify_message_address_consistency(
             "binding_mismatch",
             "message from_host/to_host disagree with intake sender/target host_id".into(),
         ));
+    }
+    verify_message_session_consistency(req)
+}
+
+fn verify_message_session_consistency(
+    req: &RemoteIntakeRequest,
+) -> std::result::Result<(), (&'static str, String)> {
+    if let Some(msg_from_sess) = req.message.from_session_ref.as_deref()
+        && req.sender.session_ref.as_deref() != Some(msg_from_sess)
+    {
+        return Err((
+            "binding_mismatch",
+            "message from_session_ref disagrees with intake sender.session_ref".into(),
+        ));
+    }
+    if let Some(msg_to_sess) = req.message.to_session_ref.as_deref() {
+        let expected = req
+            .expected_session_ref
+            .as_deref()
+            .or(req.target.session_ref.as_deref());
+        if expected != Some(msg_to_sess) {
+            return Err((
+                "binding_mismatch",
+                "message to_session_ref disagrees with intake target/expected session_ref".into(),
+            ));
+        }
     }
     Ok(())
 }

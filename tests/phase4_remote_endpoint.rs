@@ -898,7 +898,14 @@ fn scenario_2_cross_machine_ssh_bidirectional_handoff_via_real_crewmoor_receive_
         .collect();
     assert_eq!(calls.len(), 2);
     for argv in &calls {
+        assert!(argv.iter().any(|a| a == "-T"));
         assert!(argv.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "ClearAllForwardings=yes"])
+        );
+        assert!(argv.windows(2).any(|w| w == ["-o", "ControlMaster=no"]));
+        assert!(argv.windows(2).any(|w| w == ["-o", "ControlPersist=no"]));
         assert!(argv.windows(2).any(|w| w == ["-p", "2222"]));
         assert!(argv.iter().any(|a| a == "--"));
     }
@@ -1476,4 +1483,785 @@ fn ssh_timeout_kills_process_group_spawn_error_is_pre_submit_and_schema_v2_enfor
         serde_json::from_slice(&fs::read(&env.policy_b_path).unwrap()).unwrap();
     bad_policy["invented"] = json!(1);
     assert!(serde_json::from_value::<ReceivePolicy>(bad_policy).is_err());
+
+    // 4. Remote binding role mismatch fails closed on load.
+    let mut bad_role_bind: Value =
+        serde_json::from_slice(&fs::read(&env.bind_a_path).unwrap()).unwrap();
+    bad_role_bind["remote"]["remote_address"]["role"] = json!("wrong-role");
+    assert!(serde_json::from_value::<Binding>(bad_role_bind).is_err());
+}
+
+fn make_mock_herdr_antigravity(
+    path: &Path,
+    prompt_log: &Path,
+    pane: &str,
+    status: &str,
+) -> PathBuf {
+    let body = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+args = [a for a in sys.argv[1:] if a != "--json"]
+if len(args) >= 2 and args[0] == "--socket":
+    args = args[2:]
+agent_obj = {{
+    "agent": "agy",
+    "pane_id": "{pane}",
+    "terminal_id": "term-{pane}",
+    "workspace_id": "w1",
+    "agent_status": "{status}",
+    "screen_detection_skipped": True
+}}
+if args[:2] == ["agent", "get"]:
+    print(json.dumps({{"agent": agent_obj}}))
+elif args[:2] == ["agent", "prompt"]:
+    with open("{log}", "a", encoding="utf-8") as fh:
+        fh.write(args[-1] + "\n")
+    print(json.dumps({{"type": "agent_prompted", "agent": agent_obj}}))
+else:
+    sys.stderr.write(f"unexpected herdr args: {{args}}\n")
+    sys.exit(1)
+"#,
+        log = prompt_log.display()
+    );
+    make_exec(path, &body)
+}
+
+fn make_mock_orca_slow(
+    path: &Path,
+    prompt_log: &Path,
+    handle: &str,
+    incarnation: &str,
+    sleep_secs: &str,
+) -> PathBuf {
+    let body = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, time
+args = sys.argv[1:]
+if args and args[0] == "status":
+    print(json.dumps({{
+        "ok": True,
+        "_meta": {{"runtimeId": "rt-orca-b"}},
+        "result": {{
+            "runtime": {{
+                "reachable": True,
+                "state": "ready",
+                "runtimeId": "rt-orca-b",
+                "appVersion": "1.4.329",
+                "capabilities": ["terminal.prompt-delivery.v1"]
+            }}
+        }}
+    }}))
+elif args[:2] == ["terminal", "show"]:
+    print(json.dumps({{
+        "ok": True,
+        "_meta": {{"runtimeId": "rt-orca-b"}},
+        "result": {{
+            "terminal": {{
+                "handle": "{handle}",
+                "connected": True,
+                "orphaned": False,
+                "writable": True,
+                "incarnationId": "{incarnation}",
+                "worktreeId": "wt-b",
+                "ptyId": "pty-b",
+                "executionHostId": "host-b"
+            }}
+        }}
+    }}))
+elif args[:2] == ["terminal", "send"]:
+    time.sleep({sleep_secs})
+    text = args[args.index("--text") + 1]
+    with open("{log}", "a", encoding="utf-8") as fh:
+        fh.write(text + "\n---\n")
+    print(json.dumps({{
+        "ok": True,
+        "meta": {{"runtimeId": "rt-orca-b"}},
+        "result": {{
+            "send": {{
+                "handle": "{handle}",
+                "accepted": True,
+                "submitted": True,
+                "requestId": "11111111-2222-4333-8444-555555555555",
+                "provider": "orca-host"
+            }}
+        }}
+    }}))
+else:
+    sys.stderr.write(f"unexpected orca args: {{args}}\n")
+    sys.exit(1)
+"#,
+        log = prompt_log.display()
+    );
+    make_exec(path, &body)
+}
+
+fn invoke_agy_pre_invocation(reg: &Path, instance: &str, conv: &str, prompt: &str) -> Output {
+    let payload = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv,
+        "lastUserInput": prompt
+    })
+    .to_string();
+    let mut child = Command::new(CREWMOOR_BIN)
+        .args(["feedback", "hook", "antigravity"])
+        .arg(reg)
+        .arg("--deliver")
+        .env(feedback::INSTANCE_ENV, instance)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+struct AgyReceiveEnv {
+    _tmp: tempfile::TempDir,
+    reg_b: PathBuf,
+    bind_b_path: PathBuf,
+    policy_b_path: PathBuf,
+    prompt_log: PathBuf,
+    instance_b: String,
+    _sock_b: UnixListener,
+}
+
+fn setup_antigravity_receiver(status: &str) -> AgyReceiveEnv {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().to_path_buf();
+    let reg_b = base.join("reg-b");
+    let team_b = base.join("team-b");
+    let cwd_b = base.join("cwd-b");
+    fs::create_dir_all(&reg_b).unwrap();
+    fs::create_dir_all(&team_b).unwrap();
+    fs::create_dir_all(&cwd_b).unwrap();
+
+    let sock_path = base.join("b.sock");
+    let sock_b = UnixListener::bind(&sock_path).unwrap();
+    let prompt_log = base.join("agy-prompts.log");
+    let herdr_b = make_mock_herdr_antigravity(&base.join("herdr-b"), &prompt_log, "w1:p2", status);
+    let agy_bin = make_exec(&base.join("agy"), "#!/bin/sh\nexit 0\n");
+
+    let ctx_b = feedback::register(
+        &reg_b,
+        Registration {
+            team: "xteam".into(),
+            role: "reviewer".into(),
+            task: "issue-156".into(),
+            cwd: cwd_b.clone(),
+            agent: AgentKind::Antigravity,
+            agent_version: None,
+            evidence: Evidence::Synthetic,
+            native_session_id: Some("conv-b1".into()),
+        },
+    )
+    .unwrap();
+    if status == "working" {
+        let out = invoke_agy_pre_invocation(&reg_b, &ctx_b.instance, "conv-b1", "busy");
+        assert!(out.status.success());
+    }
+
+    let mut role_b = make_role("reviewer", &cwd_b, &agy_bin);
+    role_b.agent = AgentKind::Antigravity;
+    write_team_json(
+        &team_b,
+        Runtime::Tui,
+        &herdr_b,
+        Some(&sock_path),
+        &reg_b,
+        "reviewer",
+        vec![role_b],
+    );
+
+    let fake_a = feedback::Context {
+        registration: Registration {
+            team: "xteam".into(),
+            role: "lead".into(),
+            task: "issue-156".into(),
+            cwd: cwd_b,
+            agent: AgentKind::Codex,
+            agent_version: None,
+            evidence: Evidence::Synthetic,
+            native_session_id: Some("sess-a1".into()),
+        },
+        instance: "remote-a".into(),
+    };
+    let remote_b = RemotePeerBinding {
+        binding_id: "bind-agy".into(),
+        local_side: RemoteLocalSide::Dispatcher,
+        local_address: LogicalAddress {
+            host_id: "host-b".into(),
+            role: "reviewer".into(),
+            session_ref: Some("conv-b1".into()),
+        },
+        remote_address: LogicalAddress {
+            host_id: "host-a".into(),
+            role: "lead".into(),
+            session_ref: Some("sess-a1".into()),
+        },
+        endpoint: EndpointUri::File {
+            path: base.join("unused.json"),
+        },
+        intake_idempotency: IntakeIdempotency::ReceiverDedup,
+        auth_secret: Some("agy-secret".into()),
+        auth_secret_file: None,
+        timeout_ms: 5_000,
+    };
+    let (bind_b_path, _) = write_herdr_remote_binding(HerdrRemoteBindingSpec {
+        team_dir: &team_b,
+        team_name: "xteam",
+        bin: &herdr_b,
+        sock: &sock_path,
+        reg: &reg_b,
+        local_ctx: ctx_b.clone(),
+        remote_ctx: fake_a,
+        pane: "w1:p2",
+        local_session: "conv-b1",
+        remote: remote_b,
+    });
+
+    let policy = ReceivePolicy {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        host_id: "host-b".into(),
+        peers: vec![AuthorizedPeer {
+            binding_id: "bind-agy".into(),
+            sender_host_id: "host-a".into(),
+            sender_role: "lead".into(),
+            target_host_id: "host-b".into(),
+            target_role: "reviewer".into(),
+            target_binding: bind_b_path.clone(),
+            expected_sender_session_ref: Some("sess-a1".into()),
+            expected_target_session_ref: Some("conv-b1".into()),
+            auth_secret: Some("agy-secret".into()),
+            auth_secret_file: None,
+        }],
+    };
+    let policy_b_path = base.join("policy-b.json");
+    fs::write(&policy_b_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+
+    AgyReceiveEnv {
+        _tmp: tmp,
+        reg_b,
+        bind_b_path,
+        policy_b_path,
+        prompt_log,
+        instance_b: ctx_b.instance,
+        _sock_b: sock_b,
+    }
+}
+
+fn signed_agy_req(id: &str, content: &str) -> RemoteIntakeRequest {
+    let mut msg = make_business_msg(
+        id,
+        "lead",
+        "reviewer",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        content,
+    );
+    msg.from_session_ref = Some("sess-a1".into());
+    msg.to_session_ref = Some("conv-b1".into());
+    let hash = message::payload_sha256(&msg).unwrap();
+    let mut req = RemoteIntakeRequest {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        binding_id: "bind-agy".into(),
+        team: "xteam".into(),
+        sender: LogicalAddress {
+            host_id: "host-a".into(),
+            role: "lead".into(),
+            session_ref: Some("sess-a1".into()),
+        },
+        target: LogicalAddress {
+            host_id: "host-b".into(),
+            role: "reviewer".into(),
+            session_ref: Some("conv-b1".into()),
+        },
+        expected_session_ref: Some("conv-b1".into()),
+        payload_sha256: hash,
+        auth_mac: None,
+        message: msg,
+    };
+    req.auth_mac = Some(compute_intake_mac(b"agy-secret", &req).unwrap());
+    req
+}
+
+#[test]
+fn audit_1_antigravity_queued_and_sync_hook_injected_and_orca_effective_binding_id() {
+    // Part A: Busy local Antigravity target -> ticket-queued, NOT pre-committed; duplicate while
+    // queued deduplicates; real PreInvocation hook claims & injects & commits to intake-ledger.
+    let queued_env = setup_antigravity_receiver("working");
+    let req_q = signed_agy_req("m-agy-q1", "Queued task for busy Antigravity");
+    let rec1 = handle_intake_path(&queued_env.policy_b_path, &req_q, &message::Native).unwrap();
+    assert_eq!(rec1.status, ReceiveStatus::Accepted, "{rec1:?}");
+    assert_eq!(rec1.transport.as_deref(), Some("ticket-queued"));
+    assert!(
+        message::dedup::is_accepted(
+            &queued_env.reg_b,
+            &queued_env.instance_b,
+            "bind-agy",
+            "m-agy-q1"
+        )
+        .unwrap()
+        .is_none(),
+        "ticket-queued must NOT pre-commit intake-ledger before hook claim"
+    );
+
+    // Duplicate while still queued returns AlreadyAccepted without queuing a second ticket.
+    let rec_dup = handle_intake_path(&queued_env.policy_b_path, &req_q, &message::Native).unwrap();
+    assert_eq!(rec_dup.status, ReceiveStatus::AlreadyAccepted);
+    assert!(rec_dup.deduplicated);
+    let prompt_lines: Vec<_> = fs::read_to_string(&queued_env.prompt_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(prompt_lines.len(), 1);
+    let ticket_line = prompt_lines[0].clone();
+
+    // Conflicting payload while still queued is rejected before submit.
+    let conflict_q = signed_agy_req("m-agy-q1", "Tampered conflicting task");
+    let rec_conf =
+        handle_intake_path(&queued_env.policy_b_path, &conflict_q, &message::Native).unwrap();
+    assert_eq!(rec_conf.status, ReceiveStatus::RejectedBeforeSubmit);
+    assert_eq!(rec_conf.failure_kind.as_deref(), Some("payload_conflict"));
+
+    // Real PreInvocation hook claims the queued ticket -> must inject (NOT refuse!) and commit.
+    let hook_out = invoke_agy_pre_invocation(
+        &queued_env.reg_b,
+        &queued_env.instance_b,
+        "conv-b1",
+        &ticket_line,
+    );
+    assert!(
+        hook_out.status.success(),
+        "hook stderr: {}",
+        String::from_utf8_lossy(&hook_out.stderr)
+    );
+    let hook_stdout = String::from_utf8_lossy(&hook_out.stdout);
+    assert!(
+        hook_stdout.contains("Queued task for busy Antigravity"),
+        "hook must inject queued remote task, got: {hook_stdout}"
+    );
+    let ledger = message::dedup::is_accepted(
+        &queued_env.reg_b,
+        &queued_env.instance_b,
+        "bind-agy",
+        "m-agy-q1",
+    )
+    .unwrap()
+    .expect("hook claim must commit intake-ledger");
+    assert_eq!(ledger.channel, "antigravity_hook");
+
+    // Duplicate after hook claim returns AlreadyAccepted from intake-ledger.
+    let rec_after =
+        handle_intake_path(&queued_env.policy_b_path, &req_q, &message::Native).unwrap();
+    assert_eq!(rec_after.status, ReceiveStatus::AlreadyAccepted);
+
+    // Part B: Synchronous hook-injected Antigravity delivery returns Accepted (not AlreadyAccepted)
+    // and records incoming receipt in receipts.jsonl.
+    let sync_env = setup_antigravity_receiver("idle");
+    let prompt_log_bg = sync_env.prompt_log.clone();
+    let reg_bg = sync_env.reg_b.clone();
+    let inst_bg = sync_env.instance_b.clone();
+    let hook_thread = std::thread::spawn(move || {
+        claim_first_agy_ticket(&prompt_log_bg, &reg_bg, &inst_bg);
+    });
+
+    let req_sync = signed_agy_req("m-agy-sync-1", "Synchronous Antigravity task");
+    let rec_sync =
+        handle_intake_path(&sync_env.policy_b_path, &req_sync, &message::Native).unwrap();
+    hook_thread.join().unwrap();
+    assert_eq!(rec_sync.status, ReceiveStatus::Accepted, "{rec_sync:?}");
+    assert!(!rec_sync.deduplicated);
+    assert_eq!(rec_sync.transport.as_deref(), Some("hook-injected"));
+    let q_sync = run_cli(
+        &[
+            "message",
+            "query",
+            sync_env.bind_b_path.to_str().unwrap(),
+            "m-agy-sync-1",
+        ],
+        &[],
+    );
+    assert!(q_sync.status.success());
+    let q_sync_doc: Value = serde_json::from_slice(&q_sync.stdout).unwrap();
+    assert_eq!(q_sync_doc["delivery"]["status"], "channel_accepted");
+
+    // Part C: Orca local intake ledger uses binding.effective_binding_id() ("pair-ab-1").
+    let orca_env = setup_dual_host("lead", "reviewer", false, true);
+    let orca_msg = make_business_msg(
+        "m-orca-key-1",
+        "lead",
+        "reviewer",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        "Verify Orca ledger key",
+    );
+    let out = send_via_cli(&orca_env.bind_a_path, &orca_msg, &[]);
+    assert!(out.status.success());
+    let bind_b = message::receipt::load_binding_readonly(&orca_env.bind_b_path).unwrap();
+    let ledger_path = message::dedup::ledger_path(
+        &bind_b.config.feedback_registry,
+        &bind_b.dispatcher.context.instance,
+    )
+    .unwrap();
+    let ledger_lines: Vec<Value> = fs::read_to_string(&ledger_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(ledger_lines.len(), 1);
+    assert_eq!(ledger_lines[0]["binding_id"], "pair-ab-1");
+}
+
+fn claim_first_agy_ticket(prompt_log: &Path, reg: &Path, instance: &str) {
+    for _ in 0..150 {
+        let maybe_line = fs::read_to_string(prompt_log)
+            .ok()
+            .and_then(|t| t.lines().next().map(str::to_owned));
+        if let Some(line) = maybe_line
+            && line.starts_with("CM-")
+        {
+            let out = invoke_agy_pre_invocation(reg, instance, "conv-b1", &line);
+            assert!(out.status.success());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("Antigravity trigger ticket never appeared");
+}
+
+#[test]
+fn audit_2_concurrent_receive_serializes_at_most_once_and_blocks_conflicting_injection() {
+    let env = setup_dual_host("lead", "reviewer", false, false);
+    // Replace Host B's mock orca with a slow mock (150ms) so concurrent calls overlap without lock.
+    let bind_b = message::receipt::load_binding_readonly(&env.bind_b_path).unwrap();
+    make_mock_orca_slow(
+        &bind_b.config.runtime_binary,
+        &env.log_b,
+        "term_b",
+        "inc-b1",
+        "0.15",
+    );
+
+    let msg = make_business_msg(
+        "m-conc-1",
+        "lead",
+        "reviewer",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        "Concurrent identical payload",
+    );
+    let bind_a = message::receipt::load_binding_readonly(&env.bind_a_path).unwrap();
+    let req = crewmoor::remote::build_intake_request(
+        &bind_a,
+        bind_a.remote.as_ref().unwrap(),
+        &bind_a.dispatcher,
+        &msg,
+    )
+    .unwrap();
+
+    let p1 = env.policy_b_path.clone();
+    let p2 = env.policy_b_path.clone();
+    let r1 = req.clone();
+    let r2 = req;
+    let t1 = std::thread::spawn(move || handle_intake_path(&p1, &r1, &message::Native).unwrap());
+    let t2 = std::thread::spawn(move || handle_intake_path(&p2, &r2, &message::Native).unwrap());
+    let res1 = t1.join().unwrap();
+    let res2 = t2.join().unwrap();
+    let statuses = [res1.status, res2.status];
+    assert!(statuses.contains(&ReceiveStatus::Accepted));
+    assert!(statuses.contains(&ReceiveStatus::AlreadyAccepted));
+    let injected_count = fs::read_to_string(&env.log_b)
+        .unwrap()
+        .matches("---")
+        .count();
+    assert_eq!(
+        injected_count, 1,
+        "must inject at most once under concurrency"
+    );
+
+    // Concurrent conflicting payload on a new message_id must inject only ONE payload.
+    let msg_a = make_business_msg(
+        "m-conc-2",
+        "lead",
+        "reviewer",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        "Payload alpha",
+    );
+    let msg_b = make_business_msg(
+        "m-conc-2",
+        "lead",
+        "reviewer",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        "Payload beta conflict",
+    );
+    let req_a = crewmoor::remote::build_intake_request(
+        &bind_a,
+        bind_a.remote.as_ref().unwrap(),
+        &bind_a.dispatcher,
+        &msg_a,
+    )
+    .unwrap();
+    let req_b = crewmoor::remote::build_intake_request(
+        &bind_a,
+        bind_a.remote.as_ref().unwrap(),
+        &bind_a.dispatcher,
+        &msg_b,
+    )
+    .unwrap();
+    let p3 = env.policy_b_path.clone();
+    let p4 = env.policy_b_path.clone();
+    let t3 = std::thread::spawn(move || handle_intake_path(&p3, &req_a, &message::Native).unwrap());
+    let t4 = std::thread::spawn(move || handle_intake_path(&p4, &req_b, &message::Native).unwrap());
+    let res3 = t3.join().unwrap();
+    let res4 = t4.join().unwrap();
+    let s2 = [res3.status, res4.status];
+    assert!(s2.contains(&ReceiveStatus::Accepted));
+    assert!(s2.contains(&ReceiveStatus::RejectedBeforeSubmit));
+    let total_injected = fs::read_to_string(&env.log_b)
+        .unwrap()
+        .matches("---")
+        .count();
+    assert_eq!(
+        total_injected, 2,
+        "conflicting concurrent call must never inject into target"
+    );
+}
+
+#[test]
+fn audit_3_4_6_session_ref_mac_tampering_late_reply_gaps_and_same_role_escalation() {
+    // Finding #3: unsigned / mismatched inner message.from_session_ref & to_session_ref rejected.
+    let env = setup_dual_host("lead", "reviewer", false, true);
+    let bind_a = message::receipt::load_binding_readonly(&env.bind_a_path).unwrap();
+    let base_msg = make_business_msg(
+        "m-sess-spoof",
+        "lead",
+        "reviewer",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        "Session integrity check",
+    );
+    let valid_req = crewmoor::remote::build_intake_request(
+        &bind_a,
+        bind_a.remote.as_ref().unwrap(),
+        &bind_a.dispatcher,
+        &base_msg,
+    )
+    .unwrap();
+
+    // 3a. Tampering inner message.from_session_ref without updating MAC fails closed.
+    let mut bad_from_sess = valid_req.clone();
+    bad_from_sess.message.from_session_ref = Some("spoofed-sess".into());
+    let r1 = handle_intake_path(&env.policy_b_path, &bad_from_sess, &message::Native).unwrap();
+    assert_eq!(r1.status, ReceiveStatus::RejectedBeforeSubmit);
+    assert_eq!(r1.failure_kind.as_deref(), Some("binding_mismatch"));
+
+    // 3b. Clearing sender.session_ref while leaving inner message.from_session_ref fails closed.
+    let mut bad_null_sender = valid_req.clone();
+    bad_null_sender.sender.session_ref = None;
+    let r2 = handle_intake_path(&env.policy_b_path, &bad_null_sender, &message::Native).unwrap();
+    assert_eq!(r2.status, ReceiveStatus::RejectedBeforeSubmit);
+
+    // 3c. Tampering inner message.to_session_ref fails closed.
+    let mut bad_to_sess = valid_req.clone();
+    bad_to_sess.message.to_session_ref = Some("spoofed-target".into());
+    let r3 = handle_intake_path(&env.policy_b_path, &bad_to_sess, &message::Native).unwrap();
+    assert_eq!(r3.status, ReceiveStatus::RejectedBeforeSubmit);
+    assert_eq!(r3.failure_kind.as_deref(), Some("binding_mismatch"));
+
+    // 3d. Removing inner from_session_ref while keeping outer sender.session_ref breaks auth_mac.
+    let mut mac_tamper = valid_req;
+    mac_tamper.message.from_session_ref = None;
+    let r4 = handle_intake_path(&env.policy_b_path, &mac_tamper, &message::Native).unwrap();
+    assert_eq!(r4.status, ReceiveStatus::RejectedBeforeSubmit);
+    assert_eq!(r4.failure_kind.as_deref(), Some("auth_failed"));
+    assert!(!env.log_b.exists());
+
+    // Finding #4: Later RejectedBeforeSubmit targeting sess-b2 must NOT overwrite sess-b1 origin,
+    // and session-less reply (from_session_ref = None) must NOT attach to session-pinned origin.
+    let mut orig_msg = make_business_msg(
+        "m-attr-1",
+        "lead",
+        "reviewer",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        "Origin to sess-b1",
+    );
+    orig_msg.from_session_ref = Some("sess-a1".into());
+    orig_msg.to_session_ref = Some("sess-b1".into());
+    let unconfirmed_err: crewmoor::Result<message::Receipt<'_>> =
+        Err(Box::new(crewmoor::remote::RemoteUnconfirmedError {
+            kind: "remote_receipt_lost",
+            detail: "transport dropped after submit".into(),
+        }));
+    message::receipt::record_outcome(&env.bind_a_path, &bind_a, &orig_msg, &unconfirmed_err)
+        .unwrap();
+
+    let mut later_rejected = orig_msg;
+    later_rejected.to_session_ref = Some("sess-b2".into());
+    let refused_err: crewmoor::Result<message::Receipt<'_>> =
+        Err(Box::new(crewmoor::remote::RemoteRefusalError {
+            kind: "session_changed",
+            detail: "target session replaced".into(),
+        }));
+    message::receipt::record_outcome(&env.bind_a_path, &bind_a, &later_rejected, &refused_err)
+        .unwrap();
+
+    // Allow session-less sender in Host A's policy to verify receipt attribution rejects None.
+    let mut pol_a: ReceivePolicy =
+        serde_json::from_slice(&fs::read(&env.policy_a_path).unwrap()).unwrap();
+    pol_a.peers[0].expected_sender_session_ref = None;
+    fs::write(
+        &env.policy_a_path,
+        serde_json::to_vec_pretty(&pol_a).unwrap(),
+    )
+    .unwrap();
+
+    let sessionless_reply = make_business_msg(
+        "m-attr-reply-none",
+        "reviewer",
+        "lead",
+        Some("host-b"),
+        Some("host-a"),
+        Some("m-attr-1"),
+        "Unattributed reply without session_ref",
+    );
+    let mut req_none = RemoteIntakeRequest {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        binding_id: "pair-ab-1".into(),
+        team: "xteam".into(),
+        sender: LogicalAddress {
+            host_id: "host-b".into(),
+            role: "reviewer".into(),
+            session_ref: None,
+        },
+        target: LogicalAddress {
+            host_id: "host-a".into(),
+            role: "lead".into(),
+            session_ref: Some("sess-a1".into()),
+        },
+        expected_session_ref: Some("sess-a1".into()),
+        payload_sha256: message::payload_sha256(&sessionless_reply).unwrap(),
+        auth_mac: None,
+        message: sessionless_reply,
+    };
+    req_none.auth_mac =
+        Some(compute_intake_mac(b"shared-cross-host-hmac-secret-v1", &req_none).unwrap());
+    let rec_none = handle_intake_path(&env.policy_a_path, &req_none, &message::Native).unwrap();
+    assert_eq!(rec_none.status, ReceiveStatus::Accepted, "{rec_none:?}");
+
+    // Legitimate late reply from old session sess-b1 MUST attach to m-attr-1.
+    let mut old_session_reply = make_business_msg(
+        "m-attr-reply-b1",
+        "reviewer",
+        "lead",
+        Some("host-b"),
+        Some("host-a"),
+        Some("m-attr-1"),
+        "Late reply from sess-b1",
+    );
+    old_session_reply.from_session_ref = Some("sess-b1".into());
+    old_session_reply.to_session_ref = Some("sess-a1".into());
+    let mut req_b1 = RemoteIntakeRequest {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        binding_id: "pair-ab-1".into(),
+        team: "xteam".into(),
+        sender: LogicalAddress {
+            host_id: "host-b".into(),
+            role: "reviewer".into(),
+            session_ref: Some("sess-b1".into()),
+        },
+        target: LogicalAddress {
+            host_id: "host-a".into(),
+            role: "lead".into(),
+            session_ref: Some("sess-a1".into()),
+        },
+        expected_session_ref: Some("sess-a1".into()),
+        payload_sha256: message::payload_sha256(&old_session_reply).unwrap(),
+        auth_mac: None,
+        message: old_session_reply,
+    };
+    req_b1.auth_mac =
+        Some(compute_intake_mac(b"shared-cross-host-hmac-secret-v1", &req_b1).unwrap());
+    let rec_b1 = handle_intake_path(&env.policy_a_path, &req_b1, &message::Native).unwrap();
+    assert_eq!(rec_b1.status, ReceiveStatus::Accepted, "{rec_b1:?}");
+
+    let q_attr = run_cli(
+        &[
+            "message",
+            "query",
+            env.bind_a_path.to_str().unwrap(),
+            "m-attr-1",
+        ],
+        &[],
+    );
+    assert!(q_attr.status.success());
+    let q_attr_doc: Value = serde_json::from_slice(&q_attr.stdout).unwrap();
+    assert_eq!(q_attr_doc["to_session_ref"], "sess-b1");
+    assert_eq!(q_attr_doc["reply"]["count"], 1);
+    assert_eq!(q_attr_doc["reply"]["replies"][0]["id"], "m-attr-reply-b1");
+    assert_eq!(
+        q_attr_doc["reply"]["replies"][0]["from_session_ref"],
+        "sess-b1"
+    );
+
+    // Finding #6: Same-role cross-host escalation attributes remote target instance + hosts.
+    let same_env = setup_dual_host("worker", "worker", false, false);
+    let same_bind_a = message::receipt::load_binding_readonly(&same_env.bind_a_path).unwrap();
+    let mut same_policy_b: ReceivePolicy =
+        serde_json::from_slice(&fs::read(&same_env.policy_b_path).unwrap()).unwrap();
+    same_policy_b.peers[0].expected_target_session_ref = Some("sess-b-changed".into());
+    fs::write(
+        &same_env.policy_b_path,
+        serde_json::to_vec_pretty(&same_policy_b).unwrap(),
+    )
+    .unwrap();
+
+    let same_msg = make_business_msg(
+        "m-same-esc",
+        "worker",
+        "worker",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        "Trigger same-role session_changed escalation",
+    );
+    let esc_out = send_via_cli(&same_env.bind_a_path, &same_msg, &[]);
+    assert!(!esc_out.status.success());
+
+    let escs = escalation::list(&same_env.team_a, true).unwrap();
+    let rec = escs
+        .escalations
+        .iter()
+        .find(|e| e.message_id.as_deref() == Some("m-same-esc"))
+        .expect("session_changed escalation must be recorded");
+    assert_eq!(rec.kind, EscalationKind::SessionRejected);
+    assert_eq!(
+        rec.instance.as_deref(),
+        Some(same_bind_a.worker.context.instance.as_str()),
+        "must attribute remote worker instance, not local dispatcher instance"
+    );
+    assert_ne!(
+        rec.instance.as_deref(),
+        Some(same_bind_a.dispatcher.context.instance.as_str())
+    );
+    assert!(rec.summary.contains("host-a/worker -> host-b/worker"));
+    assert_eq!(rec.detail["from_host"], "host-a");
+    assert_eq!(rec.detail["to_host"], "host-b");
 }

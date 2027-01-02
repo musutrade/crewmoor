@@ -274,13 +274,19 @@ fn build_send_escalation(
     category: crate::decisions::message_protocol::ReceiptCategory,
     failure_kind: &str,
 ) -> Option<crate::escalation::RaiseInput> {
-    let (kind, prefix, summary) =
-        classify_send_escalation(binding, message, category, failure_kind)?;
+    let (from_host, to_host) = escalation_hosts(binding, message);
+    let from_label = crate::remote::format_endpoint(from_host, &message.from);
+    let to_label = crate::remote::format_endpoint(to_host, &message.to);
+    let (kind, prefix, summary) = classify_send_escalation(
+        binding,
+        message,
+        &from_label,
+        &to_label,
+        category,
+        failure_kind,
+    )?;
     let bid = binding.effective_binding_id();
-    let instance = binding
-        .member(&message.to)
-        .ok()
-        .map(|m| m.context.instance.clone());
+    let instance = escalation_target_instance(binding, message);
     Some(crate::escalation::RaiseInput {
         team: binding.team.clone(),
         kind,
@@ -289,18 +295,65 @@ fn build_send_escalation(
         instance,
         message_id: Some(message.id.clone()),
         summary,
-        detail: serde_json::json!({
-            "from": message.from,
-            "to": message.to,
-            "message_id": message.id,
-            "failure_kind": failure_kind,
-        }),
+        detail: escalation_detail(message, from_host, to_host, failure_kind),
     })
+}
+
+fn escalation_hosts<'a>(
+    binding: &'a Binding,
+    message: &'a Message,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let from_host = message.from_host.as_deref().or_else(|| {
+        binding
+            .remote
+            .as_ref()
+            .map(|r| r.local_address.host_id.as_str())
+    });
+    let to_host = message.to_host.as_deref().or_else(|| {
+        binding
+            .remote
+            .as_ref()
+            .map(|r| r.remote_address.host_id.as_str())
+    });
+    (from_host, to_host)
+}
+
+fn escalation_target_instance(binding: &Binding, message: &Message) -> Option<String> {
+    let target = match binding.remote_member() {
+        Some(remote_target) => Some(remote_target),
+        None => binding.member(&message.to).ok(),
+    };
+    target.map(|m| m.context.instance.clone())
+}
+
+fn escalation_detail(
+    message: &Message,
+    from_host: Option<&str>,
+    to_host: Option<&str>,
+    failure_kind: &str,
+) -> serde_json::Value {
+    let mut detail = serde_json::json!({
+        "from": message.from,
+        "to": message.to,
+        "message_id": message.id,
+        "failure_kind": failure_kind,
+    });
+    if let Some(map) = detail.as_object_mut() {
+        if let Some(host) = from_host {
+            map.insert("from_host".into(), serde_json::Value::String(host.into()));
+        }
+        if let Some(host) = to_host {
+            map.insert("to_host".into(), serde_json::Value::String(host.into()));
+        }
+    }
+    detail
 }
 
 fn classify_send_escalation(
     binding: &Binding,
     message: &Message,
+    from_label: &str,
+    to_label: &str,
     category: crate::decisions::message_protocol::ReceiptCategory,
     failure_kind: &str,
 ) -> Option<(crate::escalation::EscalationKind, &'static str, String)> {
@@ -310,18 +363,17 @@ fn classify_send_escalation(
         return Some((
             EscalationKind::UnconfirmedDelivery,
             "unconfirmed",
-            format!(
-                "unconfirmed delivery {} -> {} ({failure_kind})",
-                message.from, message.to
-            ),
+            format!("unconfirmed delivery {from_label} -> {to_label} ({failure_kind})"),
         ));
     }
-    classify_pre_submit_escalation(binding, message, failure_kind)
+    classify_pre_submit_escalation(binding, message, from_label, to_label, failure_kind)
 }
 
 fn classify_pre_submit_escalation(
     binding: &Binding,
     message: &Message,
+    from_label: &str,
+    to_label: &str,
     failure_kind: &str,
 ) -> Option<(crate::escalation::EscalationKind, &'static str, String)> {
     use crate::escalation::EscalationKind;
@@ -330,8 +382,8 @@ fn classify_pre_submit_escalation(
             EscalationKind::SessionRejected,
             "remote_session_rejected",
             format!(
-                "remote target session changed for {} -> {} (id={})",
-                message.from, message.to, message.id
+                "remote target session changed for {from_label} -> {to_label} (id={})",
+                message.id
             ),
         ));
     }
@@ -340,8 +392,8 @@ fn classify_pre_submit_escalation(
             EscalationKind::OrcaPromptBlocked,
             "orca_prompt_blocked",
             format!(
-                "Orca prompt blocked for {} -> {} (id={})",
-                message.from, message.to, message.id
+                "Orca prompt blocked for {from_label} -> {to_label} (id={})",
+                message.id
             ),
         ));
     }
@@ -627,12 +679,13 @@ fn record_orca_intake(
     };
     let entry = dedup::IntakeLedgerEntry {
         recorded_ms,
-        binding_id: dedup::binding_id(binding),
+        binding_id: binding.effective_binding_id(),
         message_id: message.id.clone(),
         channel: "orca_retry".into(),
         session_id: recipient
-            .orca_incarnation_id()
-            .or(recipient.native_session.as_deref())
+            .native_session
+            .as_deref()
+            .or_else(|| recipient.orca_incarnation_id())
             .unwrap_or("unknown")
             .to_owned(),
         payload_sha256: hash,
@@ -653,7 +706,7 @@ fn send_opencode<'a>(
     is_halt: bool,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
-    let bid = dedup::binding_id(binding);
+    let bid = binding.effective_binding_id();
     if dedup::is_accepted(
         &binding.config.feedback_registry,
         &recipient.context.instance,
@@ -709,7 +762,7 @@ fn commit_opencode_intake(
     };
     let entry = dedup::IntakeLedgerEntry {
         recorded_ms,
-        binding_id: dedup::binding_id(binding),
+        binding_id: binding.effective_binding_id(),
         message_id: message.id.clone(),
         channel: "opencode_api".into(),
         session_id: receipt.session_id.clone(),

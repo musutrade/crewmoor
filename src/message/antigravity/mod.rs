@@ -18,8 +18,8 @@ use wake::Wake;
 
 pub(crate) use hook::hook;
 pub use reconcile::{ReconcileReport, format_reconcile_compact, reconcile};
-pub(crate) use ticket::has_pending_tickets;
 pub use ticket::{TICKET_DIRECTORY, revoke_instance};
+pub(crate) use ticket::{find_pending_intake, has_pending_tickets};
 
 const INPUT_LIMIT: u64 = 1_048_576;
 /// Written by the native PreInvocation Hook when a model turn starts.

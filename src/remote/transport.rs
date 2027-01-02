@@ -236,11 +236,33 @@ fn validate_returned_receipt(
 }
 
 fn receipt_matches_request(req: &RemoteIntakeRequest, receipt: &ReceiveReceipt) -> bool {
+    receipt_header_matches(req, receipt)
+        && receipt_endpoints_match(req, receipt)
+        && receipt_session_matches(req, receipt)
+}
+
+fn receipt_header_matches(req: &RemoteIntakeRequest, receipt: &ReceiveReceipt) -> bool {
     receipt.schema_version == CURRENT_SCHEMA_VERSION
         && receipt.binding_id == req.binding_id
         && receipt.message_id == req.message.id
-        && receipt.sender.host_id == req.sender.host_id
+        && receipt.business_completion == "unknown"
+}
+
+fn receipt_endpoints_match(req: &RemoteIntakeRequest, receipt: &ReceiveReceipt) -> bool {
+    receipt.sender.host_id == req.sender.host_id
+        && receipt.sender.role == req.sender.role
         && receipt.target.host_id == req.target.host_id
+        && receipt.target.role == req.target.role
+}
+
+fn receipt_session_matches(req: &RemoteIntakeRequest, receipt: &ReceiveReceipt) -> bool {
+    if !receipt.is_accepted() {
+        return true;
+    }
+    match req.expected_session_ref.as_deref() {
+        Some(expected) => receipt.target.session_ref.as_deref() == Some(expected),
+        None => true,
+    }
 }
 
 fn format_missing_receipt_detail(
@@ -341,5 +363,41 @@ mod tests {
             business_completion: "unknown".into(),
         };
         assert!(validate_returned_receipt(&req, mismatched).is_err());
+
+        let mut wrong_role = ReceiveReceipt {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            recorded_ms: 1,
+            binding_id: req.binding_id.clone(),
+            message_id: req.message.id.clone(),
+            sender: req.sender.clone(),
+            target: req.target.clone(),
+            status: ReceiveStatus::Accepted,
+            deduplicated: false,
+            transport: Some("accepted".into()),
+            failure_kind: None,
+            detail: None,
+            business_completion: "unknown".into(),
+        };
+        wrong_role.target.role = "other".into();
+        assert!(validate_returned_receipt(&req, wrong_role).is_err());
+
+        let mut wrong_completion = ReceiveReceipt {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            recorded_ms: 1,
+            binding_id: req.binding_id.clone(),
+            message_id: req.message.id.clone(),
+            sender: req.sender.clone(),
+            target: req.target.clone(),
+            status: ReceiveStatus::Accepted,
+            deduplicated: false,
+            transport: Some("accepted".into()),
+            failure_kind: None,
+            detail: None,
+            business_completion: "done".into(),
+        };
+        assert!(validate_returned_receipt(&req, wrong_completion.clone()).is_err());
+        wrong_completion.business_completion = "unknown".into();
+        wrong_completion.target.session_ref = Some("s-other".into());
+        assert!(validate_returned_receipt(&req, wrong_completion).is_err());
     }
 }
