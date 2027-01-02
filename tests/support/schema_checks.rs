@@ -38,7 +38,7 @@ fn real_terminal_shape_without_holder_supports_inspect_and_complete_stop() {
     assert!(field_contract(&status["core"], &fields["CoreInfo"]));
     assert!(field_contract(&status["holder"], &fields["HolderInfo"]));
     engine::inspect(&mut r, &fake).unwrap();
-    let holder = r.core_holders.as_ref().unwrap()[0].process.clone();
+    let holder = r.core_holders().unwrap()[0].process.clone();
     engine::stop(&mut r, &fake).unwrap();
     assert!(process::exited(&holder).unwrap());
     assert!(r.binding().is_err());

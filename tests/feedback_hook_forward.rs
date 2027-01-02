@@ -84,8 +84,7 @@ impl Fixture {
             register_agent(dir.path(), "worker", worker_agent.clone(), "worker-session");
         let mut config = Config {
             runtime: Runtime::Tui,
-            core_id: None,
-            core_version: None,
+            host_spec: None,
             runtime_binary: env!("CARGO_BIN_EXE_transport-fixture").into(),
             socket: socket.clone(),
             feedback_registry: dir.path().into(),
@@ -1193,8 +1192,10 @@ impl CoreAgyPair {
         );
         let mut config = Config {
             runtime: Runtime::Core,
-            core_id: Some("test-core".into()),
-            core_version: Some("0.1.15".into()),
+            host_spec: Some(crewmoor::host::spec::HostMessageConfig::HerdrCore {
+                core_id: Some("test-core".into()),
+                core_version: Some("0.1.15".into()),
+            }),
             runtime_binary: "/bin/false".into(),
             socket: socket.clone(),
             feedback_registry: dir.path().into(),

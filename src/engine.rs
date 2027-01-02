@@ -1,11 +1,9 @@
 use crate::{
     Result,
-    config::{Config, Runtime},
-    core,
+    config::Config,
     native::{Native, Runner},
     process,
     record::{Phase, Record},
-    tui,
 };
 use std::{fs, path::Path};
 
@@ -70,7 +68,7 @@ fn connect_instance(record: &mut Record, runner: &impl Runner) -> Result<()> {
     };
     record.save()?;
     // An external TUI host is located by its socket only; CrewMoor never boots or owns it.
-    if record.config.host.is_none() {
+    if record.config.tui_host().is_none() {
         record.server = Some(runner.boot(record)?);
         record.save()?;
     }
@@ -89,23 +87,11 @@ fn capture_endpoint(record: &mut Record) -> Result<()> {
     record.capture_socket()
 }
 fn create(r: &mut Record, runner: &impl Runner) -> Result<()> {
-    match r.config.runtime {
-        Runtime::Core => core::create(r, runner),
-        Runtime::Tui => tui::create(r, runner),
-    }
+    r.config.adapter().spawn(r, runner)
 }
 pub fn inspect(record: &mut Record, runner: &impl Runner) -> Result<()> {
     record.guard()?;
-    match record.config.runtime {
-        Runtime::Core => {
-            let value = core::inspect_target(record, runner)?;
-            core::observe(record, value)?;
-        }
-        Runtime::Tui => {
-            tui::target(record, runner)?;
-            tui::observe(record, runner)?;
-        }
-    }
+    record.config.adapter().inspect(record, runner)?;
     record.phase = Phase::Observed;
     record.agent_status = "unknown".into();
     record.save()
@@ -128,10 +114,7 @@ fn stop_started(record: &mut Record, runner: &impl Runner) -> Result<()> {
     record.guard()?;
     record.phase = Phase::StopIntent;
     record.save()?;
-    let empty = match record.config.runtime {
-        Runtime::Core => core::stop(record, runner)?,
-        Runtime::Tui => tui::stop(record, runner)?,
-    };
+    let empty = record.config.adapter().terminate(record, runner)?;
     finish_stop(record, empty)
 }
 fn stop_unstarted(record: &mut Record) -> Result<()> {
@@ -179,8 +162,8 @@ fn confirm_exit(record: &Record) -> Result<()> {
     .flatten()
     .chain(
         record
-            .core_holders
-            .iter()
+            .core_holders()
+            .into_iter()
             .flatten()
             .map(|holder| &holder.process),
     ) {

@@ -258,7 +258,7 @@ fn team_bind_needs_registered_sessions_then_binds_launched_resources_and_message
     }
     let binding: Binding =
         serde_json::from_slice(&fs::read(dir.join("roles/worker/binding.json")).unwrap()).unwrap();
-    assert!(binding.worker.process.is_some());
+    assert!(binding.worker.tui_process().is_some());
     // Only the worker references this binding for Hook forwarding.
     let registry = setup.base().join("registry");
     let reference = feedback::load_binding_ref(&registry, &setup.instance("worker"))
@@ -286,9 +286,13 @@ fn team_bind_needs_registered_sessions_then_binds_launched_resources_and_message
     );
     // A changed pane process is refused even though Codex has no container session.
     let mut moved = binding;
-    let mut process = moved.worker.process.take().unwrap();
+    let mut process = moved.worker.tui_process().cloned().unwrap();
     process.pid = std::process::id();
-    moved.worker.process = Some(process);
+    if let crewmoor::host::spec::HostMemberState::HerdrTui { process: slot, .. } =
+        &mut moved.worker.host_member
+    {
+        *slot = Some(process);
+    }
     let error = message::send(&moved, &report, &Native)
         .unwrap_err()
         .to_string();
@@ -659,23 +663,29 @@ fn team_configuration_declares_runtime_once_and_needs_an_existing_tui_host() {
     let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/team-tui.toml");
     team::read(&example).unwrap().validate().unwrap();
     let mut team = setup.team();
-    team.host = None;
+    team.host_spec = None;
     assert!(team.validate().is_err());
     // Core needs app_target instead of host; mixing either way is refused.
     let mut team = setup.team();
     team.runtime = Runtime::Core;
     assert!(team.validate().is_err());
-    team.app_target = Some(setup.dir.path().join("app-target.toml"));
-    assert!(team.validate().is_err());
-    team.host = None;
+    team.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+        app_target: Some(setup.dir.path().join("app-target.toml")),
+    });
     team.validate().unwrap();
-    team.app_target = Some("relative/app-target.toml".into());
+    team.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+        app_target: Some("relative/app-target.toml".into()),
+    });
     assert!(team.validate().is_err());
     let mut team = setup.team();
-    team.app_target = Some(setup.dir.path().join("app-target.toml"));
+    team.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+        app_target: Some(setup.dir.path().join("app-target.toml")),
+    });
     assert!(team.validate().is_err());
     let mut team = setup.team();
-    team.roles[0].tab_id = Some("tb-worker".into());
+    team.roles[0].host_placement = Some(crewmoor::host::spec::RoleHostPlacement::HerdrCore {
+        tab_id: Some("tb-worker".into()),
+    });
     let error = team.validate().unwrap_err().to_string();
     assert!(error.contains("tab_id needs runtime=core"));
     let mut team = setup.team();
@@ -725,10 +735,14 @@ fn crewmoor_cli(args: &[&str]) -> std::process::Output {
 fn host_mode_never_stops_the_server_while_private_tui_is_unchanged() {
     let setup = Setup::new();
     let (dir, mut cfg, fake) = common::setup(Runtime::Tui);
-    cfg.host = Some(Host {
-        socket: setup.socket.clone(),
-        server_version: "0.9.4".into(),
-        workspace_id: None,
+    cfg.host_spec = Some(crewmoor::host::spec::HostConfig::HerdrTui {
+        host: Some(Host {
+            socket: setup.socket.clone(),
+            server_version: "0.9.4".into(),
+            workspace_id: None,
+        }),
+        workspace_label: None,
+        team_workspace: None,
     });
     let root = dir
         .path()
@@ -739,10 +753,14 @@ fn host_mode_never_stops_the_server_while_private_tui_is_unchanged() {
     assert_eq!(r.phase, crewmoor::record::Phase::TargetStoppedHostRetained);
     assert!(!*fake.stopped.borrow());
     let mut wrong = cfg.clone();
-    wrong.host = Some(Host {
-        socket: dir.path().join("other.sock"),
-        server_version: "0.9.4".into(),
-        workspace_id: None,
+    wrong.host_spec = Some(crewmoor::host::spec::HostConfig::HerdrTui {
+        host: Some(Host {
+            socket: dir.path().join("other.sock"),
+            server_version: "0.9.4".into(),
+            workspace_id: None,
+        }),
+        workspace_label: None,
+        team_workspace: None,
     });
     let other = UnixListener::bind(dir.path().join("other.sock")).unwrap();
     let fake = common::Fake::default();
@@ -911,13 +929,17 @@ fn core_markers_need_an_app_target_and_travel_in_the_terminal_env_field() {
     let (dir, mut cfg, fake) = common::setup(Runtime::Core);
     cfg.feedback_instance = Some(uuid());
     assert!(cfg.validate().is_err());
-    cfg.app = Some(crewmoor::app::Binding {
-        session: "app-stable".into(),
-        socket: dir.path().join("existing.sock"),
-        core_id: "own-core".into(),
-        machine: "user-machine".into(),
-        space_id: Some("user-machine/sp-existing".into()),
-        tab_id: Some("tb-existing".into()),
+    cfg.host_spec = Some(crewmoor::host::spec::HostConfig::HerdrCore {
+        app: Some(crewmoor::app::Binding {
+            session: "app-stable".into(),
+            socket: dir.path().join("existing.sock"),
+            core_id: "own-core".into(),
+            machine: "user-machine".into(),
+            space_id: Some("user-machine/sp-existing".into()),
+            tab_id: Some("tb-existing".into()),
+        }),
+        app_target: None,
+        team_project: None,
     });
     cfg.validate().unwrap();
     cfg.feedback_instance = Some("not-a-uuid".into());
@@ -1578,7 +1600,10 @@ fn team_preflight_and_start_reject_invalid_worker_static_config_before_any_write
         "role worker",
         "tab_id needs runtime=core",
         |_, team| {
-            team.roles[0].tab_id = Some("tb-worker".into());
+            team.roles[0].host_placement =
+                Some(crewmoor::host::spec::RoleHostPlacement::HerdrCore {
+                    tab_id: Some("tb-worker".into()),
+                });
         },
     );
     assert_static_rejection(
@@ -1594,7 +1619,11 @@ fn team_preflight_and_start_reject_invalid_worker_static_config_before_any_write
         "workspace_label invalid",
         "control",
         |_, team| {
-            team.workspace_label = Some("bad\nws".into());
+            let host = team.tui_host().cloned();
+            team.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+                host,
+                workspace_label: Some("bad\nws".into()),
+            });
         },
     );
 

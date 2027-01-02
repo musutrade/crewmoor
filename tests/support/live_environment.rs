@@ -40,7 +40,7 @@ fn secondary(r: &Record) -> Result<Value> {
                 .ok_or("terminal process unknown")?,
         ),
         Runtime::Core => {
-            let list = r.core_holders.as_ref().ok_or("holder inventory unknown")?;
+            let list = r.core_holders().ok_or("holder inventory unknown")?;
             if list.len() != 1 {
                 return Err("single owned holder required".into());
             }

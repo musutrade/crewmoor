@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub session: String,
@@ -77,7 +77,7 @@ pub fn local_id<'a>(machine: &str, value: &'a str) -> Result<&'a str> {
 }
 pub fn connect(r: &Record) -> Result<process::Identity> {
     let value = call(r, &strings(&["server", "status"]))?;
-    let app = r.config.app.as_ref().ok_or("missing App binding")?;
+    let app = r.config.core_app().ok_or("missing App binding")?;
     if value["core"]["id"].as_str() != Some(&app.core_id) {
         return Err("configured App core identity differs".into());
     }
@@ -111,11 +111,11 @@ fn terminal_request(action: &str, terminal: &str) -> Result<(&'static str, Value
     Ok((method, json!({"terminal":terminal})))
 }
 fn run_params(r: &Record) -> Result<Value> {
-    let app = r.config.app.as_ref().ok_or("missing App binding")?;
+    let app = r.config.core_app().ok_or("missing App binding")?;
     let (space, tab) = app.local_ids()?;
     let mut labels = json!({"crewmoor-owner":r.owner,"crewmoor-team":r.config.team,
         "crewmoor-role":r.config.role,"herdr.space":space,"herdr.tab":tab});
-    if let Some(project) = &r.project {
+    if let Some(project) = r.core_project() {
         labels["crewmoor-project"] = json!(project.id);
     }
     let mut env = json!({});
@@ -468,7 +468,7 @@ pub fn child_prefix(feedback: bool) -> Vec<String> {
     argv
 }
 pub fn check_host(r: &Record, status: &Value) -> Result<()> {
-    let Some(app) = &r.config.app else {
+    let Some(app) = r.config.core_app() else {
         return Ok(());
     };
     if status["core"]["id"].as_str() != Some(&app.core_id) {
@@ -486,7 +486,7 @@ pub(crate) fn check_host_processes(server: &process::Identity, status: &Value) -
     process::same_as("host-server", server)
 }
 pub fn check_layout(r: &mut Record, runner: &impl crate::native::Runner) -> Result<()> {
-    let Some(app) = r.config.app.clone() else {
+    let Some(app) = r.config.core_app().cloned() else {
         return Ok(());
     };
     let doc = runner.call(r, &strings(&["app-document"]))?;

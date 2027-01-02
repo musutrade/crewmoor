@@ -288,13 +288,17 @@ fn auto_compact_override_validates_format_and_injects_isolated_env_for_antigravi
 
     agy_core.auto_compact_override = None;
     agy_core.store = dir.path().join("bindings-without");
-    agy_core.app = Some(crewmoor::app::Binding {
-        session: "s".into(),
-        socket: dir.path().join("s.sock"),
-        core_id: "c1".into(),
-        machine: "m1".into(),
-        space_id: Some("sp".into()),
-        tab_id: Some("tb".into()),
+    agy_core.host_spec = Some(crewmoor::host::spec::HostConfig::HerdrCore {
+        app: Some(crewmoor::app::Binding {
+            session: "s".into(),
+            socket: dir.path().join("s.sock"),
+            core_id: "c1".into(),
+            machine: "m1".into(),
+            space_id: Some("sp".into()),
+            tab_id: Some("tb".into()),
+        }),
+        app_target: None,
+        team_project: None,
     });
     let record_without = Record::prepare(agy_core, &dir.path().join("without-override")).unwrap();
     let argv_without = crewmoor::core::launch_argv(&record_without);
@@ -489,7 +493,7 @@ fn record_binding_server_socket_and_operation_lock_protect_instance_identity() {
     assert!(r.lock().is_err());
     drop(lock);
     assert!(Record::prepare(r.config.clone(), &dir.path().join("other")).is_err());
-    r.socket_inode = Some(0);
+    r.set_socket_inode(Some(0));
     assert!(r.guard().is_err());
     r.server.as_mut().unwrap().start_ticks = "changed".into();
     assert!(r.guard().is_err());

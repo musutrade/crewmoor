@@ -8,6 +8,29 @@ Herdr 0.9.5 and hc 0.1.17. Its recorded OSC/Herdr reports keep their native scop
 they are not process-derived Agent state. The Issue #2 version table below is the
 historical baseline, not a claim that core remains installed at 0.1.15.
 
+## HostAdapter boundary, CapabilityMatrix & Schema v2 (Issue #153)
+
+All Herdr TUI and Herdr Core execution differences are consolidated behind the static
+zero-overhead `HostAdapter` enum (`src/host/mod.rs`, `src/host/herdr_tui.rs`,
+`src/host/herdr_core.rs`) without introducing a dynamic plugin framework. Each
+`(HostAdapter, AgentKind)` pair exposes an explicit `CapabilityMatrix`
+(`src/decisions/capability_matrix.rs`, formally verified in `CMRA` v4 /
+`rattle-authority/capability_matrix`, opcodes `0x60..=0x65`) declaring:
+
+- `session_integrity`: `pre_invocation_atomic` (Antigravity ticket + PreInvocation Hook) vs `pre_submit_check`
+- `idle_gate`: `native_if_idle` (Herdr Core `--if idle`) vs `hook_only` (Herdr TUI) vs `none` (OpenCode)
+- `tool_policy_host`: `fail_closed`
+- `context_meter`: `native_step_tokens` (Antigravity transcript) vs `unknown`
+- `intake_idempotency`: `at_most_once` (until receiver-side dedup ledger in Phase 3)
+- `endpoint_identity`: `unix_socket_inode`
+- `has_delivery_hold_window`, `supports_native_working_report`, and `supports_interactive_compact`
+
+Read-only `crewmoor team status --json` exposes each role's resolved `capabilities` matrix
+without mutating any files. Persisted `Config`, `Team`, `Record`, and `message::Binding`
+documents use `schema_version = 2` with nested host envelopes (`host_spec`, `host_placement`,
+`host_state`, `host_binding`, `host_member`) and strict `#[serde(deny_unknown_fields)]` v1
+read-adapters; see [schema-evolution.md](schema-evolution.md).
+
 ## Official interfaces first
 
 The [official TUI LLM index](https://herdr.dev/llms.txt) currently pins stable 0.9.5. Installed help/skill/schema and versioned [automation documentation](https://github.com/herdrdev/herdr/blob/v0.9.5/docs/next/website/src/content/docs/agent-automation.mdx) were checked before this simplification. The historical Issue #2 inspection used `hc 0.1.15`; #59 checked installed `hc 0.1.17`, including its own `--skill` and schema. The table below retains the historical paths/versions. Online defaults may be newer than installed software.

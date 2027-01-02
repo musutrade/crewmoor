@@ -29,12 +29,13 @@ pub fn capture(
     let member = Member {
         context,
         handle,
-        terminal_id: Some(text(agent, "/terminal_id")?),
-        workspace_id: Some(text(agent, "/workspace_id")?),
-        core: None,
         native_session: Some(session),
-        process,
         opencode: None,
+        host_member: crate::host::spec::HostMemberState::HerdrTui {
+            terminal_id: Some(text(agent, "/terminal_id")?),
+            workspace_id: Some(text(agent, "/workspace_id")?),
+            process,
+        },
     };
     session_matches(&member, agent)?;
     Ok(member)
@@ -84,8 +85,7 @@ pub fn session_matches(member: &Member, value: &Value) -> Result<()> {
     let container = value.get("agent_session").filter(|v| !v.is_null());
     let Some(container) = container else {
         return member
-            .process
-            .as_ref()
+            .tui_process()
             .map(|_| ())
             .ok_or_else(|| "no container session and no bound Agent process identity".into());
     };
@@ -101,7 +101,7 @@ pub fn session_matches(member: &Member, value: &Value) -> Result<()> {
 }
 /// Re-observe the pane's Agent process; any replacement, re-exec or cwd change is refused.
 pub fn check_process(config: &Config, member: &Member, transport: &impl Transport) -> Result<()> {
-    let Some(expected) = &member.process else {
+    let Some(expected) = member.tui_process() else {
         return Ok(());
     };
     let pid = locate(config, &member.context, &member.handle, transport)?;

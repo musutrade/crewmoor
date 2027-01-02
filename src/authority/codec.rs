@@ -1,6 +1,12 @@
 //! `CMRA` v1 little-endian framed binary wire codec and validation helpers.
 
 use super::{PROTOCOL_VERSION, REQUIRED_CAPABILITIES, RattleAuthorityError};
+use crate::decisions::capability_matrix::{
+    CapabilityMatrix, CapsCompactAdmission, CapsCompactAdmissionFacts, CapsReconcileFacts,
+    CapsReconcileVerdict, DeliveryGuardFacts, DeliveryGuardVerdict, ResendAdmission,
+    ResendAdmissionFacts, UniversalConfigError, UniversalConfigFacts, UniversalTeamError,
+    UniversalTeamFacts,
+};
 use crate::decisions::journal_repair::{
     BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
 };
@@ -975,4 +981,126 @@ pub fn dec_blocked_quarantine_action(
     d: &mut Decoder<'_>,
 ) -> Result<BlockedQuarantineAction, RattleAuthorityError> {
     d.take_enum(BlockedQuarantineAction::from_tag, "BlockedQuarantineAction")
+}
+
+// ── //capability_matrix encoders & decoders (`0x60..=0x65`) ──────────────────
+
+fn push_capability_matrix(out: &mut Vec<u8>, c: CapabilityMatrix) {
+    out.extend_from_slice(&[
+        c.session_integrity as u8,
+        c.idle_gate as u8,
+        c.tool_policy_host as u8,
+        c.context_meter as u8,
+        c.intake_idempotency as u8,
+        c.endpoint_identity as u8,
+        u8::from(c.has_delivery_hold_window),
+        u8::from(c.supports_native_working_report),
+        u8::from(c.supports_interactive_compact),
+    ]);
+}
+
+pub fn enc_decide_compact_admission_by_caps(out: &mut Vec<u8>, f: CapsCompactAdmissionFacts) {
+    out.push(0x60);
+    push_capability_matrix(out, f.caps);
+    out.extend_from_slice(&[
+        u8::from(f.container_busy),
+        u8::from(f.hook_reports_idle),
+        u8::from(f.native_reported),
+        u8::from(f.native_reports_idle),
+        u8::from(f.native_reports_done),
+    ]);
+}
+
+pub fn enc_decide_resend_admission_by_caps(out: &mut Vec<u8>, f: ResendAdmissionFacts) {
+    out.push(0x61);
+    push_capability_matrix(out, f.caps);
+    out.extend_from_slice(&[
+        u8::from(f.explicit_operator_request),
+        u8::from(f.has_receipt_idempotency_key),
+        u8::from(f.previous_delivery_unconfirmed),
+    ]);
+}
+
+pub fn enc_decide_reconcile_by_caps(out: &mut Vec<u8>, f: CapsReconcileFacts) {
+    out.push(0x62);
+    push_capability_matrix(out, f.caps);
+    push_u64(out, f.now_ms);
+    push_u64(out, f.created_ms);
+    push_u64(out, f.expires_ms);
+    push_u64(out, f.required_wait_ms);
+    out.extend_from_slice(&[
+        u8::from(f.native_reports_idle_or_done),
+        u8::from(f.hook_reports_idle),
+        u8::from(f.has_active_invocation),
+    ]);
+    push_u64(out, f.invocation_received_ms);
+    out.push(u8::from(f.latest_stop_non_idle));
+}
+
+pub fn enc_decide_delivery_guard_by_caps(out: &mut Vec<u8>, f: DeliveryGuardFacts) {
+    out.push(0x63);
+    push_capability_matrix(out, f.caps);
+    out.extend_from_slice(&[
+        u8::from(f.pre_submit_verified),
+        u8::from(f.session_unchanged),
+        u8::from(f.endpoint_verified),
+    ]);
+}
+
+pub fn enc_validate_universal_config_facts(out: &mut Vec<u8>, f: UniversalConfigFacts) {
+    out.extend_from_slice(&[
+        0x64,
+        f.agent as u8,
+        u8::from(f.has_opencode_options),
+        u8::from(f.trust_cwd),
+        u8::from(f.has_explicit_settings_arg),
+        u8::from(f.has_auto_compact_override),
+        u8::from(f.has_host_spec),
+        u8::from(f.host_spec_matches_runtime),
+    ]);
+}
+
+pub fn enc_validate_universal_team_facts(out: &mut Vec<u8>, f: UniversalTeamFacts) {
+    out.push(0x65);
+    push_u64(out, f.total_role_count);
+    push_u64(out, f.distinct_role_count);
+    out.extend_from_slice(&[
+        u8::from(f.dispatcher_in_roles),
+        u8::from(f.host_spec_matches_runtime),
+        u8::from(f.all_roles_host_placement_match_runtime),
+    ]);
+}
+
+pub fn dec_caps_compact_admission(
+    d: &mut Decoder<'_>,
+) -> Result<CapsCompactAdmission, RattleAuthorityError> {
+    d.take_enum(CapsCompactAdmission::from_tag, "CapsCompactAdmission")
+}
+
+pub fn dec_resend_admission(d: &mut Decoder<'_>) -> Result<ResendAdmission, RattleAuthorityError> {
+    d.take_enum(ResendAdmission::from_tag, "ResendAdmission")
+}
+
+pub fn dec_caps_reconcile_verdict(
+    d: &mut Decoder<'_>,
+) -> Result<CapsReconcileVerdict, RattleAuthorityError> {
+    d.take_enum(CapsReconcileVerdict::from_tag, "CapsReconcileVerdict")
+}
+
+pub fn dec_delivery_guard_verdict(
+    d: &mut Decoder<'_>,
+) -> Result<DeliveryGuardVerdict, RattleAuthorityError> {
+    d.take_enum(DeliveryGuardVerdict::from_tag, "DeliveryGuardVerdict")
+}
+
+pub fn dec_universal_config_error(
+    d: &mut Decoder<'_>,
+) -> Result<UniversalConfigError, RattleAuthorityError> {
+    d.take_enum(UniversalConfigError::from_tag, "UniversalConfigError")
+}
+
+pub fn dec_universal_team_error(
+    d: &mut Decoder<'_>,
+) -> Result<UniversalTeamError, RattleAuthorityError> {
+    d.take_enum(UniversalTeamError::from_tag, "UniversalTeamError")
 }

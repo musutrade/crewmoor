@@ -30,8 +30,7 @@ impl Fixture {
         let worker = register(dir.path(), "worker", AgentKind::Claude, Some("claude-1"));
         let mut config = Config {
             runtime: Runtime::Tui,
-            core_id: None,
-            core_version: None,
+            host_spec: None,
             runtime_binary: env!("CARGO_BIN_EXE_transport-fixture").into(),
             socket,
             feedback_registry: dir.path().into(),
@@ -370,7 +369,10 @@ fn saved_pre_issue15_bindings_stay_readable_and_container_session_is_only_additi
     for role in ["dispatcher", "worker"] {
         let member = saved[role].as_object_mut().unwrap();
         member.remove("native_session");
-        member.remove("process");
+        member["host_member"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process");
     }
     let legacy: Binding = serde_json::from_value(saved.clone()).unwrap();
     assert_eq!(legacy.worker.native_session, None);
@@ -428,7 +430,7 @@ fn tui_process_location_rejects_missing_duplicate_or_moved_panes() {
     state["processes"]["w1:p2"] = json!([{"name":"claude","pid":child.id()}]);
     fixture.state(&state);
     let binding = Binding::bind(serde_json::from_value(config).unwrap(), &Native).unwrap();
-    assert_eq!(binding.worker.process.as_ref().unwrap().pid, child.id());
+    assert_eq!(binding.worker.tui_process().unwrap().pid, child.id());
     message::send(&binding, &request(), &Native).unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
@@ -438,8 +440,8 @@ fn tui_process_location_rejects_missing_duplicate_or_moved_panes() {
 fn a_new_tui_binding_always_locates_processes_even_with_container_sessions() {
     let fixture = Fixture::new();
     let saved = fixture.binding();
-    assert!(saved.dispatcher.process.is_some());
-    assert!(saved.worker.process.is_some());
+    assert!(saved.dispatcher.tui_process().is_some());
+    assert!(saved.worker.tui_process().is_some());
     for role in ["dispatcher", "worker"] {
         let mut config = serde_json::to_value(&fixture.config).unwrap();
         config[role]["agent_executable"] = Value::Null;
@@ -457,13 +459,16 @@ fn a_new_tui_binding_always_locates_processes_even_with_container_sessions() {
     // A saved pre-#15 binding without process identity is still read and checked.
     let mut legacy = serde_json::to_value(&saved).unwrap();
     for role in ["dispatcher", "worker"] {
-        legacy[role].as_object_mut().unwrap().remove("process");
+        legacy[role]["host_member"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process");
     }
     let legacy: Binding = serde_json::from_value(legacy).unwrap();
     state["processes"] = fixture.agents.processes();
     fixture.state(&state);
     message::send(&legacy, &request(), &Native).unwrap();
-    let pid = saved.worker.process.unwrap().pid;
+    let pid = saved.worker.tui_process().unwrap().pid;
     assert_eq!(fixture.agents.processes()["w1:p2"][0]["pid"], json!(pid));
 }
 

@@ -2,13 +2,11 @@
 use super::{Role, Team, bind, context, launch_root, load};
 use crate::{
     Result,
-    config::{AgentKind, Runtime},
+    config::AgentKind,
     feedback::{self, journal::Event},
     message::{
         Config, Member, NotStarted, Peer, SUBMISSION_UNCONFIRMED, Transport, antigravity, binding,
-        core, tui,
     },
-    native::strings,
     record::Record,
 };
 use serde_json::{Value, json};
@@ -50,7 +48,7 @@ fn prepare_target(
     transport: &impl Transport,
 ) -> Result<Target> {
     let spec = team.role(role)?;
-    require_supported(&spec.agent)?;
+    require_supported(team, &spec.agent)?;
     let record = load_live_record(dir, role)?;
     let context = context(dir, role)?;
     verify_role_consistency(team, spec, &record, &context)?;
@@ -59,14 +57,18 @@ fn prepare_target(
     Ok(target)
 }
 
-fn require_supported(agent: &AgentKind) -> Result<()> {
-    match agent {
-        AgentKind::Antigravity | AgentKind::Claude | AgentKind::Codex => Ok(()),
-        AgentKind::OpenCode => Err(
-            "team compact does not support opencode; no interactive terminal /compact protocol is verified"
-                .into(),
-        ),
+fn require_supported(team: &Team, agent: &AgentKind) -> Result<()> {
+    if team
+        .adapter()
+        .capabilities(agent)
+        .supports_interactive_compact
+    {
+        return Ok(());
     }
+    Err(
+        "team compact does not support opencode; no interactive terminal /compact protocol is verified"
+            .into(),
+    )
 }
 
 fn load_live_record(dir: &Path, role: &str) -> Result<Record> {
@@ -170,10 +172,20 @@ fn resolve_member(
     peer: &Peer,
     transport: &impl Transport,
 ) -> Result<(Member, String, Value)> {
-    core::instance(config, transport)?;
+    config.adapter().verify_instance(config, transport)?;
     let session = capture_session(team, &context)?;
     let snapshot = binding::get(config, &peer.handle, transport)?;
-    let member = capture_member(config, context, &session, peer, &snapshot, transport)?;
+    let member = config.adapter().bind_member(
+        config,
+        crate::host::BindMemberInput {
+            context,
+            session: session.clone(),
+            peer,
+            snapshot: &snapshot,
+            opencode: None,
+        },
+        transport,
+    )?;
     verify_session_still_unchanged(&config.feedback_registry, &member.context, &session)?;
     Ok((member, session, snapshot))
 }
@@ -184,24 +196,23 @@ fn build_config(
     record: &Record,
     peer: &Peer,
 ) -> Result<(Config, u64, u64)> {
-    let (socket, core_id, core_version) = bind::endpoint(team)?;
-    let socket = socket.canonicalize()?;
+    let ep = bind::endpoint(team)?;
+    let socket = ep.socket.canonicalize()?;
     if socket != record.socket().canonicalize()? {
         return Err("team endpoint socket differs from launched record; refusing /compact".into());
     }
     let metadata = fs::metadata(&socket)?;
-    if Some(metadata.ino()) != record.socket_inode {
+    if Some(metadata.ino()) != record.socket_inode() {
         return Err("container socket instance changed; refusing /compact".into());
     }
     let config = Config {
         runtime: team.runtime.clone(),
-        core_id,
-        core_version,
         runtime_binary: team.runtime_binary.clone(),
         socket,
         feedback_registry: team.feedback_registry.clone(),
         team_config: Some(dir.join("team.json")),
         worker_constraint: None,
+        host_spec: ep.host_spec,
         dispatcher: peer.clone(),
         worker: peer.clone(),
     };
@@ -228,32 +239,12 @@ fn verify_session_still_unchanged(
     Ok(())
 }
 
-fn capture_member(
-    config: &Config,
-    context: feedback::Context,
-    session: &str,
-    peer: &Peer,
-    snapshot: &Value,
-    transport: &impl Transport,
-) -> Result<Member> {
-    if config.runtime == Runtime::Core {
-        let mut member = core::capture(context, peer, snapshot, None)?;
-        member.native_session = Some(session.into());
-        return Ok(member);
-    }
-    tui::capture(
-        config,
-        context,
-        session.into(),
-        peer,
-        snapshot,
-        None,
-        transport,
-    )
-}
-
 fn require_native_idle(team: &Team, target: &Target) -> Result<()> {
-    require_container_not_busy(&target.config.runtime, &target.snapshot)?;
+    if target.config.adapter().is_container_busy(&target.snapshot) {
+        return Err(
+            "native container status reports agent is busy or blocked; refusing /compact".into(),
+        );
+    }
     let event = feedback::journal::latest_native_event(
         &team.feedback_registry,
         &target.member.context.instance,
@@ -265,34 +256,6 @@ fn require_native_idle(team: &Team, target: &Target) -> Result<()> {
         require_antigravity_idle(team, target, event.received_ms)?;
     }
     Ok(())
-}
-
-fn require_container_not_busy(runtime: &Runtime, snapshot: &Value) -> Result<()> {
-    if is_container_busy(runtime, snapshot) {
-        return Err(
-            "native container status reports agent is busy or blocked; refusing /compact".into(),
-        );
-    }
-    Ok(())
-}
-
-fn is_container_busy(runtime: &Runtime, snapshot: &Value) -> bool {
-    match runtime {
-        Runtime::Core => {
-            snapshot["reported"] == true
-                && matches!(
-                    snapshot["status"]["state"].as_str(),
-                    Some("working" | "blocked")
-                )
-        }
-        Runtime::Tui => {
-            snapshot["screen_detection_skipped"] == true
-                && matches!(
-                    snapshot["agent_status"].as_str(),
-                    Some("working" | "blocked")
-                )
-        }
-    }
 }
 
 fn require_stop_event(agent: &AgentKind, event: &Event) -> Result<()> {
@@ -363,51 +326,16 @@ fn submit_compact(target: &Target, transport: &impl Transport) -> Result<Option<
         &target.member.context,
         &target.session,
     )?;
-    let args = compact_args(target)?;
-    let result = transport.call(&target.config, &args);
+    let args =
+        target
+            .config
+            .adapter()
+            .plan_compact(&target.member, &target.snapshot, &target.agent)?;
+    let result = target
+        .config
+        .adapter()
+        .deliver_compact(&target.config, &args, transport);
     confirm_submission(target, result, transport)
-}
-
-fn core_reports_idle(snapshot: &Value) -> bool {
-    snapshot["reported"] == true && snapshot["status"]["state"].as_str() == Some("idle")
-}
-
-fn core_reports_done(snapshot: &Value) -> bool {
-    snapshot["reported"] == true && snapshot["status"]["state"].as_str() == Some("done")
-}
-
-fn compact_args(target: &Target) -> Result<Vec<String>> {
-    use crate::decisions::lifecycle::CompactAdmissionFacts;
-    let facts = CompactAdmissionFacts {
-        runtime: target.config.runtime.as_decision(),
-        agent: target.agent.as_decision(),
-        container_busy: is_container_busy(&target.config.runtime, &target.snapshot),
-        hook_reports_idle: true,
-        core_reported: target.snapshot["reported"] == true,
-        core_reports_idle: core_reports_idle(&target.snapshot),
-        core_reports_done: core_reports_done(&target.snapshot),
-    };
-    let admission = crate::authority::runtime::decide_compact_admission(facts)?;
-    compact_args_for_admission(admission, &target.member.handle)
-}
-
-fn compact_args_for_admission(
-    admission: crate::decisions::lifecycle::CompactAdmission,
-    handle: &str,
-) -> Result<Vec<String>> {
-    use crate::decisions::lifecycle::CompactAdmission;
-    match admission {
-        CompactAdmission::AllowTuiPrompt => {
-            Ok(strings(&["agent", "prompt", handle, COMPACT_COMMAND]))
-        }
-        CompactAdmission::AllowCoreSendIfIdle => {
-            Ok(strings(&["send", handle, COMPACT_COMMAND, "--if", "idle"]))
-        }
-        CompactAdmission::AllowCoreSendHookVerified => {
-            Ok(strings(&["send", handle, COMPACT_COMMAND]))
-        }
-        _ => Err("native container does not report idle or done; refusing /compact".into()),
-    }
 }
 
 fn classify_compact_error_kind(
@@ -477,71 +405,36 @@ fn verify_submission(
     value: &Value,
     transport: &impl Transport,
 ) -> Result<Option<u64>> {
-    let turn = verify_acceptance(target, value)?;
+    let turn = target
+        .config
+        .adapter()
+        .verify_compact_acceptance(&target.member, value)?;
     recheck_target(target, transport)?;
     Ok(turn)
 }
 
-fn verify_acceptance(target: &Target, value: &Value) -> Result<Option<u64>> {
-    if target.config.runtime == Runtime::Core {
-        let turn = value["turn"]
-            .as_u64()
-            .ok_or("missing core /compact acceptance turn")?;
-        return Ok(Some(turn));
-    }
-    if value["type"] != "agent_prompted" {
-        return Err("missing native /compact prompt acceptance".into());
-    }
-    verify_tui_member(&target.member, &value["agent"])?;
-    Ok(None)
-}
-
 fn recheck_target(target: &Target, transport: &impl Transport) -> Result<()> {
     guard_ownership(target)?;
-    core::instance(&target.config, transport)?;
+    target
+        .config
+        .adapter()
+        .verify_instance(&target.config, transport)?;
     verify_session_still_unchanged(
         &target.config.feedback_registry,
         &target.member.context,
         &target.session,
     )?;
     let snapshot = binding::get(&target.config, &target.member.handle, transport)?;
-    verify_member_snapshot(&target.config, &target.member, &snapshot, transport)?;
+    target
+        .config
+        .adapter()
+        .verify_member(&target.config, &target.member, &snapshot, transport)?;
     verify_session_still_unchanged(
         &target.config.feedback_registry,
         &target.member.context,
         &target.session,
     )?;
     guard_ownership(target)
-}
-
-fn verify_member_snapshot(
-    config: &Config,
-    member: &Member,
-    snapshot: &Value,
-    transport: &impl Transport,
-) -> Result<()> {
-    if config.runtime == Runtime::Core {
-        return core::verify(member, snapshot);
-    }
-    verify_tui_member(member, snapshot)?;
-    tui::check_process(config, member, transport)
-}
-
-fn verify_tui_member(member: &Member, value: &Value) -> Result<()> {
-    if member.terminal_id.is_none() || member.workspace_id.is_none() {
-        return Err("missing bound TUI location".into());
-    }
-    tui::session_matches(member, value)?;
-    if !tui_location_matches(member, value) {
-        return Err("bound Agent location changed".into());
-    }
-    Ok(())
-}
-
-fn tui_location_matches(member: &Member, value: &Value) -> bool {
-    value["pane_id"].as_str() == Some(member.handle.as_str())
-        && value["terminal_id"].as_str() == member.terminal_id.as_deref()
-        && value["workspace_id"].as_str() == member.workspace_id.as_deref()
 }
 
 fn guard_ownership(target: &Target) -> Result<()> {

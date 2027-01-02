@@ -22,14 +22,16 @@ pub struct Project {
     pub tab_id: String,
 }
 pub fn prepare(r: &mut Record, app: &Binding, doc: &Value) -> Result<()> {
-    let project = match &r.config.team_project {
+    let project = match r.config.core_team_project() {
         Some(shared) => team_tab(shared, &app.core_id, &r.config.cwd, doc)?,
         None => resolve(&r.config.store, &app.core_id, &r.config.cwd, doc)?,
     };
-    let binding = r.config.app.as_mut().ok_or("missing App target")?;
+    let binding = r.config.core_app_mut().ok_or("missing App target")?;
     binding.space_id = Some(project.space_id.clone());
     binding.tab_id = Some(project.tab_id.clone());
-    r.project = Some(project);
+    if let crate::host::spec::HostRecordState::HerdrCore { project: slot, .. } = &mut r.host_state {
+        *slot = Some(project);
+    }
     r.save()
 }
 /// A later team role: the dispatcher's project and space, with a new tab for this role.

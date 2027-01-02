@@ -1,5 +1,10 @@
-use crate::{Result, config::Config, process::Identity};
-use serde::{Deserialize, Serialize};
+use crate::{
+    Result,
+    config::{Config, deserialize_versioned, serialize_schema_version},
+    host::spec::HostRecordState,
+    process::Identity,
+};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     fs,
     os::unix::{
@@ -38,9 +43,9 @@ impl Phase {
         crate::decisions::lifecycle::phase_is_stopped(self.as_decision())
     }
 }
-#[derive(Debug, Deserialize, Serialize)]
+
+#[derive(Debug)]
 pub struct Record {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<u32>,
     pub crewmoor_version: String,
     pub config: Config,
@@ -50,46 +55,245 @@ pub struct Record {
     pub phase: Phase,
     pub container_id: Option<String>,
     pub server: Option<Identity>,
-    pub socket_inode: Option<u64>,
     pub handle: Option<String>,
-    pub terminal_id: Option<String>,
-    pub workspace_id: Option<String>,
-    /// TUI tab returned with this role's pane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tab_id: Option<String>,
-    /// TUI: whether CrewMoor created this workspace; absent in older records,
-    /// which always created their own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_owned: Option<bool>,
     pub created_ms: Option<u64>,
     pub agent_process: Option<Identity>,
     /// Executable image selected at launch; absent in records saved before #78.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_image: Option<crate::process::Executable>,
     /// Native Agent executable image when distinct from `agent_image` (OpenCode).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_image: Option<crate::process::Executable>,
     /// Pre-launch read-only CLI `--version` observation (not a running-process self-report).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_agent_cli_version: Option<String>,
     pub terminal_process: Option<Identity>,
-    pub core_holders: Option<Vec<crate::holders::Holder>>,
     pub ending_process: Option<Identity>,
     pub accepted: Option<bool>,
-    #[serde(default)]
     pub request_issued: bool,
     pub request_error: Option<String>,
     pub native_name: Option<String>,
-    #[serde(default)]
     pub process_verified: bool,
     pub agent_status: String,
     pub server_owned: bool,
     pub binding_scope: String,
-    pub app_terminal: Option<String>,
-    pub project: Option<crate::project::Project>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_native: Option<serde_json::Value>,
+    /// Nested host-specific launch ownership state (Schema v2).
+    pub host_state: HostRecordState,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordV1 {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    crewmoor_version: String,
+    config: Config,
+    owner: String,
+    session: String,
+    root: PathBuf,
+    phase: Phase,
+    container_id: Option<String>,
+    server: Option<Identity>,
+    socket_inode: Option<u64>,
+    handle: Option<String>,
+    terminal_id: Option<String>,
+    workspace_id: Option<String>,
+    #[serde(default)]
+    tab_id: Option<String>,
+    #[serde(default)]
+    workspace_owned: Option<bool>,
+    created_ms: Option<u64>,
+    agent_process: Option<Identity>,
+    #[serde(default)]
+    agent_image: Option<crate::process::Executable>,
+    #[serde(default)]
+    native_image: Option<crate::process::Executable>,
+    #[serde(default)]
+    observed_agent_cli_version: Option<String>,
+    terminal_process: Option<Identity>,
+    core_holders: Option<Vec<crate::holders::Holder>>,
+    ending_process: Option<Identity>,
+    accepted: Option<bool>,
+    #[serde(default)]
+    request_issued: bool,
+    request_error: Option<String>,
+    native_name: Option<String>,
+    #[serde(default)]
+    process_verified: bool,
+    agent_status: String,
+    server_owned: bool,
+    binding_scope: String,
+    app_terminal: Option<String>,
+    project: Option<crate::project::Project>,
+    #[serde(default)]
+    opencode_native: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecordV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u32>,
+    crewmoor_version: String,
+    config: Config,
+    owner: String,
+    session: String,
+    root: PathBuf,
+    phase: Phase,
+    container_id: Option<String>,
+    server: Option<Identity>,
+    handle: Option<String>,
+    created_ms: Option<u64>,
+    agent_process: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_image: Option<crate::process::Executable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_image: Option<crate::process::Executable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_agent_cli_version: Option<String>,
+    terminal_process: Option<Identity>,
+    ending_process: Option<Identity>,
+    accepted: Option<bool>,
+    #[serde(default)]
+    request_issued: bool,
+    request_error: Option<String>,
+    native_name: Option<String>,
+    #[serde(default)]
+    process_verified: bool,
+    agent_status: String,
+    server_owned: bool,
+    binding_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opencode_native: Option<serde_json::Value>,
+    host_state: HostRecordState,
+}
+
+fn record_from_v1(v1: RecordV1) -> std::result::Result<Record, String> {
+    let host_state = match v1.config.runtime {
+        crate::config::Runtime::Tui => HostRecordState::HerdrTui {
+            socket_inode: v1.socket_inode,
+            terminal_id: v1.terminal_id,
+            workspace_id: v1.workspace_id,
+            tab_id: v1.tab_id,
+            workspace_owned: v1.workspace_owned,
+        },
+        crate::config::Runtime::Core => HostRecordState::HerdrCore {
+            socket_inode: v1.socket_inode,
+            core_holders: v1.core_holders,
+            app_terminal: v1.app_terminal,
+            project: v1.project,
+        },
+    };
+    Ok(Record {
+        schema_version: v1.schema_version,
+        crewmoor_version: v1.crewmoor_version,
+        config: v1.config,
+        owner: v1.owner,
+        session: v1.session,
+        root: v1.root,
+        phase: v1.phase,
+        container_id: v1.container_id,
+        server: v1.server,
+        handle: v1.handle,
+        created_ms: v1.created_ms,
+        agent_process: v1.agent_process,
+        agent_image: v1.agent_image,
+        native_image: v1.native_image,
+        observed_agent_cli_version: v1.observed_agent_cli_version,
+        terminal_process: v1.terminal_process,
+        ending_process: v1.ending_process,
+        accepted: v1.accepted,
+        request_issued: v1.request_issued,
+        request_error: v1.request_error,
+        native_name: v1.native_name,
+        process_verified: v1.process_verified,
+        agent_status: v1.agent_status,
+        server_owned: v1.server_owned,
+        binding_scope: v1.binding_scope,
+        opencode_native: v1.opencode_native,
+        host_state,
+    })
+}
+
+fn record_from_v2(v2: RecordV2) -> std::result::Result<Record, String> {
+    if !v2.host_state.matches_runtime(&v2.config.runtime) {
+        return Err("record host_state does not match config.runtime".into());
+    }
+    if let Some(spec) = &v2.config.host_spec
+        && !spec.matches_runtime(&v2.config.runtime)
+    {
+        return Err("record config.host_spec does not match config.runtime".into());
+    }
+    Ok(Record {
+        schema_version: v2.schema_version,
+        crewmoor_version: v2.crewmoor_version,
+        config: v2.config,
+        owner: v2.owner,
+        session: v2.session,
+        root: v2.root,
+        phase: v2.phase,
+        container_id: v2.container_id,
+        server: v2.server,
+        handle: v2.handle,
+        created_ms: v2.created_ms,
+        agent_process: v2.agent_process,
+        agent_image: v2.agent_image,
+        native_image: v2.native_image,
+        observed_agent_cli_version: v2.observed_agent_cli_version,
+        terminal_process: v2.terminal_process,
+        ending_process: v2.ending_process,
+        accepted: v2.accepted,
+        request_issued: v2.request_issued,
+        request_error: v2.request_error,
+        native_name: v2.native_name,
+        process_verified: v2.process_verified,
+        agent_status: v2.agent_status,
+        server_owned: v2.server_owned,
+        binding_scope: v2.binding_scope,
+        opencode_native: v2.opencode_native,
+        host_state: v2.host_state,
+    })
+}
+
+impl Serialize for Record {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let wire = RecordV2 {
+            schema_version: serialize_schema_version(self.schema_version),
+            crewmoor_version: self.crewmoor_version.clone(),
+            config: self.config.clone(),
+            owner: self.owner.clone(),
+            session: self.session.clone(),
+            root: self.root.clone(),
+            phase: self.phase,
+            container_id: self.container_id.clone(),
+            server: self.server.clone(),
+            handle: self.handle.clone(),
+            created_ms: self.created_ms,
+            agent_process: self.agent_process.clone(),
+            agent_image: self.agent_image.clone(),
+            native_image: self.native_image.clone(),
+            observed_agent_cli_version: self.observed_agent_cli_version.clone(),
+            terminal_process: self.terminal_process.clone(),
+            ending_process: self.ending_process.clone(),
+            accepted: self.accepted,
+            request_issued: self.request_issued,
+            request_error: self.request_error.clone(),
+            native_name: self.native_name.clone(),
+            process_verified: self.process_verified,
+            agent_status: self.agent_status.clone(),
+            server_owned: self.server_owned,
+            binding_scope: self.binding_scope.clone(),
+            opencode_native: self.opencode_native.clone(),
+            host_state: self.host_state.clone(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Record {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserialize_versioned(deserializer, "record", record_from_v1, record_from_v2)
+    }
+}
+
 impl Record {
     pub fn prepare(mut config: Config, root: &Path) -> Result<Self> {
         config.validate()?;
@@ -97,9 +301,10 @@ impl Record {
         root_length(&config, root)?;
         fs::DirBuilder::new().mode(0o700).create(root)?;
         let owner = uuid::Uuid::new_v4().simple().to_string();
-        let server_owned = config.app.is_none() && config.host.is_none();
+        let server_owned = !config.is_external_host();
         let session = session(&config, &owner);
         let binding_scope = scope(&config, server_owned).into();
+        let host_state = HostRecordState::default_for(&config.runtime);
         let result = Self {
             schema_version: Some(crate::config::CURRENT_SCHEMA_VERSION),
             crewmoor_version: env!("CARGO_PKG_VERSION").into(),
@@ -110,19 +315,13 @@ impl Record {
             phase: Phase::Prepared,
             container_id: None,
             server: None,
-            socket_inode: None,
             handle: None,
-            terminal_id: None,
-            workspace_id: None,
-            tab_id: None,
-            workspace_owned: None,
             created_ms: None,
             agent_process: None,
             agent_image: None,
             native_image: None,
             observed_agent_cli_version: None,
             terminal_process: None,
-            core_holders: None,
             ending_process: None,
             accepted: None,
             request_issued: false,
@@ -132,9 +331,8 @@ impl Record {
             agent_status: "unknown".into(),
             server_owned,
             binding_scope,
-            app_terminal: None,
-            project: None,
             opencode_native: None,
+            host_state,
         };
         if let Err(error) = result.save().and_then(|()| result.bind()) {
             let _ = fs::remove_dir_all(root);
@@ -142,6 +340,66 @@ impl Record {
         }
         Ok(result)
     }
+
+    pub fn socket_inode(&self) -> Option<u64> {
+        self.host_state.socket_inode()
+    }
+
+    pub fn set_socket_inode(&mut self, ino: Option<u64>) {
+        self.host_state.set_socket_inode(ino);
+    }
+
+    pub fn tui_terminal_id(&self) -> Option<&str> {
+        match &self.host_state {
+            HostRecordState::HerdrTui { terminal_id, .. } => terminal_id.as_deref(),
+            HostRecordState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn tui_workspace_id(&self) -> Option<&str> {
+        match &self.host_state {
+            HostRecordState::HerdrTui { workspace_id, .. } => workspace_id.as_deref(),
+            HostRecordState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn tui_tab_id(&self) -> Option<&str> {
+        match &self.host_state {
+            HostRecordState::HerdrTui { tab_id, .. } => tab_id.as_deref(),
+            HostRecordState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn tui_workspace_owned(&self) -> Option<bool> {
+        match &self.host_state {
+            HostRecordState::HerdrTui {
+                workspace_owned, ..
+            } => *workspace_owned,
+            HostRecordState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn core_holders(&self) -> Option<&[crate::holders::Holder]> {
+        match &self.host_state {
+            HostRecordState::HerdrCore { core_holders, .. } => core_holders.as_deref(),
+            HostRecordState::HerdrTui { .. } => None,
+        }
+    }
+
+    pub fn core_app_terminal(&self) -> Option<&str> {
+        match &self.host_state {
+            HostRecordState::HerdrCore { app_terminal, .. } => app_terminal.as_deref(),
+            HostRecordState::HerdrTui { .. } => None,
+        }
+    }
+
+    pub fn core_project(&self) -> Option<&crate::project::Project> {
+        match &self.host_state {
+            HostRecordState::HerdrCore { project, .. } => project.as_ref(),
+            HostRecordState::HerdrTui { .. } => None,
+        }
+    }
+
     pub fn save(&self) -> Result<()> {
         crate::fs_util::replace_atomic(
             &self.root,
@@ -150,6 +408,7 @@ impl Record {
             true,
         )
     }
+
     pub fn load(root: &Path) -> Result<Self> {
         let record: Self = serde_json::from_slice(&fs::read(root.join("record.json"))?)?;
         crate::config::validate_schema_version(record.schema_version, "record")?;
@@ -158,46 +417,24 @@ impl Record {
         }
         Ok(record)
     }
+
     pub fn socket(&self) -> PathBuf {
-        if let Some(app) = &self.config.app {
-            return app.socket.clone();
-        }
-        if let Some(host) = &self.config.host {
-            return host.socket.clone();
-        }
-        match self.config.runtime {
-            crate::config::Runtime::Core => self
-                .config
-                .endpoint_dir
-                .as_ref()
-                .map(|dir| dir.join(format!("{}.sock", self.session)))
-                .unwrap_or_else(|| self.root.join("runtime.sock")),
-            crate::config::Runtime::Tui => self
-                .root
-                .join("config/herdr/sessions")
-                .join(&self.session)
-                .join("herdr.sock"),
-        }
+        self.config.adapter().record_socket(self)
     }
+
     pub fn capture_socket(&mut self) -> Result<()> {
         UnixStream::connect(self.socket())?;
-        self.socket_inode = Some(fs::metadata(self.socket())?.ino());
+        self.set_socket_inode(Some(fs::metadata(self.socket())?.ino()));
         Ok(())
     }
+
     pub fn guard(&self) -> Result<()> {
-        if self.server_owned != (self.config.app.is_none() && self.config.host.is_none()) {
-            return Err("server ownership disagrees with launch mode".into());
-        }
-        self.binding()?;
-        self.same_server()?;
-        if Some(fs::metadata(self.socket())?.ino()) != self.socket_inode {
-            return Err("socket instance changed".into());
-        }
-        Ok(())
+        self.config.adapter().guard_record(self)
     }
+
     /// An external TUI host has no recorded process; its socket inode is the identity.
-    fn same_server(&self) -> Result<()> {
-        if self.config.host.is_some() {
+    pub(crate) fn same_server(&self) -> Result<()> {
+        if self.config.tui_host().is_some() {
             return Ok(());
         }
         crate::process::same_as(
@@ -205,12 +442,14 @@ impl Record {
             self.server.as_ref().ok_or("missing server identity")?,
         )
     }
+
     pub fn lock(&self) -> Result<Lock> {
         Lock::take(&self.root)
     }
+
     /// Host mode shares one server per team, so the binding is per role inside the team's store.
     pub(crate) fn binding_path(&self) -> PathBuf {
-        if self.config.host.is_some() {
+        if self.config.tui_host().is_some() {
             return self
                 .config
                 .store
@@ -218,19 +457,23 @@ impl Record {
         }
         self.config.store.join(format!("{}.json", self.config.team))
     }
+
     fn binding_bytes(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(&self.owner, &self.root))?)
     }
+
     fn bind(&self) -> Result<()> {
         fs::create_dir_all(&self.config.store)?;
         crate::fs_util::write_new_atomic_synced(&self.binding_path(), &self.binding_bytes()?)
     }
+
     pub fn binding(&self) -> Result<()> {
         if fs::read(self.binding_path())? != self.binding_bytes()? {
             return Err("team is bound to another container".into());
         }
         Ok(())
     }
+
     /// Non-blocking, sanitized read-only check of the launch ownership binding file.
     pub(crate) fn verify_binding_readonly(&self) -> std::result::Result<(), &'static str> {
         let path = self.binding_path();
@@ -244,6 +487,7 @@ impl Record {
         }
         Ok(())
     }
+
     pub fn release(&self) -> Result<()> {
         self.binding()?;
         fs::remove_file(self.binding_path())?;
@@ -268,16 +512,16 @@ fn require_binding_file(meta: &fs::Metadata) -> std::result::Result<(), &'static
 /// Private sockets live under the state root; an external host's or App core's socket does not.
 fn root_length(config: &Config, root: &Path) -> Result<()> {
     crate::config::absolute(root)?;
-    if config.host.is_none() && config.app.is_none() && root.as_os_str().len() > 45 {
+    if !config.is_external_host() && root.as_os_str().len() > 45 {
         return Err("state root must be <=45 bytes for native Unix sockets".into());
     }
     Ok(())
 }
 fn session(config: &Config, owner: &str) -> String {
-    if let Some(app) = &config.app {
+    if let Some(app) = config.core_app() {
         return app.session.clone();
     }
-    if config.host.is_some() {
+    if config.tui_host().is_some() {
         return "host".into();
     }
     format!("cm-{}", &owner[..12])
@@ -285,7 +529,7 @@ fn session(config: &Config, owner: &str) -> String {
 fn scope(config: &Config, server_owned: bool) -> &'static str {
     if server_owned {
         "instance"
-    } else if config.host.is_some() {
+    } else if config.tui_host().is_some() {
         "workspace"
     } else {
         "terminal"

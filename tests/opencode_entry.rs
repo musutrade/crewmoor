@@ -59,7 +59,14 @@ fn record(root: &Path) -> Record {
 fn owned_posix_shell_export_precedes_exactly_one_official_start() {
     let root = tempfile::tempdir().unwrap();
     let mut record = record(root.path());
-    record.config.host.as_mut().unwrap().socket = root.path().join("host.sock");
+    record
+        .config
+        .host_spec
+        .as_mut()
+        .unwrap()
+        .tui_host_mut()
+        .unwrap()
+        .socket = root.path().join("host.sock");
     let _listener = std::os::unix::net::UnixListener::bind(record.socket()).unwrap();
     record.capture_socket().unwrap();
     std::fs::create_dir(record.root.join("opencode-bin")).unwrap();

@@ -9,7 +9,7 @@ mod ticket;
 mod wake;
 
 use super::{Binding, Member, NotStarted, Transport};
-use crate::{Result, config::Runtime, feedback, native::strings};
+use crate::{Result, feedback, native::strings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};
@@ -110,7 +110,7 @@ fn expiry(created_ms: u64, lifetime: Duration) -> u64 {
 }
 
 /// Trigger failure phase used to decide whether `.pending` may be revoked safely.
-pub(super) enum TriggerFailure {
+pub(crate) enum TriggerFailure {
     /// Failed before any trigger bytes were written, or the container explicitly refused submission.
     PreWrite(Box<dyn std::error::Error>),
     /// Trigger submission may already be in flight (post-write read timeout, EOF, malformed reply,
@@ -174,11 +174,9 @@ fn receiver_working(
     transport: &impl Transport,
 ) -> Result<bool> {
     let value = verify_receiver(binding, recipient, transport)?;
-    Ok(match binding.config.runtime {
-        Runtime::Tui => tui_working(&binding.config.feedback_registry, recipient, &value),
-        // hc 0.1.17 `terminal.get`: a native OSC 7501 report in status.state.
-        Runtime::Core => value["reported"] == true && value["status"]["state"] == "working",
-    })
+    Ok(binding
+        .adapter()
+        .is_receiver_working(&binding.config.feedback_registry, recipient, &value))
 }
 
 fn verify_receiver(
@@ -189,12 +187,13 @@ fn verify_receiver(
     binding.guard()?;
     feedback::require_unchanged(&binding.config.feedback_registry, &recipient.context)?;
     let value = super::binding::get(&binding.config, &recipient.handle, transport)?;
-    binding.verify(recipient, &value)?;
-    super::tui::check_process(&binding.config, recipient, transport)?;
+    binding
+        .adapter()
+        .verify_member(&binding.config, recipient, &value, transport)?;
     Ok(value)
 }
 
-fn tui_working(registry: &Path, recipient: &Member, agent: &Value) -> bool {
+pub(crate) fn tui_working(registry: &Path, recipient: &Member, agent: &Value) -> bool {
     // Herdr 0.9.5 AgentInfo: agent_status is a native report only with full hook authority.
     // Its Antigravity integration reports no state, so this is otherwise screen detection.
     if agent["screen_detection_skipped"] == true {
@@ -334,13 +333,12 @@ fn trigger(
     ticket: &str,
     transport: &impl Transport,
 ) -> std::result::Result<(), TriggerFailure> {
-    match binding.config.runtime {
-        Runtime::Tui => tui_trigger(binding, recipient, ticket, transport),
-        Runtime::Core => super::core::antigravity_trigger(binding, recipient, ticket, transport),
-    }
+    binding
+        .adapter()
+        .trigger_antigravity(binding, recipient, ticket, transport)
 }
 
-fn tui_trigger(
+pub(crate) fn tui_trigger(
     binding: &Binding,
     recipient: &Member,
     ticket: &str,

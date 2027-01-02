@@ -82,8 +82,7 @@ impl Fixture {
         let worker = register(dir.path(), "worker", AgentKind::Codex, "worker-session");
         let mut config = Config {
             runtime: Runtime::Tui,
-            core_id: None,
-            core_version: None,
+            host_spec: None,
             runtime_binary: env!("CARGO_BIN_EXE_transport-fixture").into(),
             socket: socket.clone(),
             feedback_registry: dir.path().into(),

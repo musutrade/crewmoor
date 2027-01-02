@@ -1,12 +1,15 @@
-use super::role_dir;
 use crate::{
     Result,
-    config::{AgentKind, Config, Host, Runtime},
+    config::{AgentKind, Config, Host, Runtime, deserialize_versioned, serialize_schema_version},
     feedback::{Evidence, Registration, model},
+    host::{
+        HostAdapter,
+        spec::{HostConfig, HostTeamConfig, RoleHostPlacement},
+    },
     message,
     record::Record,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -29,27 +32,22 @@ pub struct Clock<N, P> {
 }
 
 /// Team configuration; `runtime` is declared once and roles cannot override it.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct Team {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<u32>,
     pub team: String,
     pub task: String,
     pub runtime: Runtime,
     pub runtime_binary: PathBuf,
     pub runtime_version: String,
-    pub host: Option<Host>,
-    /// Existing App/core target file (`app::Binding`); core teams only.
-    pub app_target: Option<PathBuf>,
     pub feedback_registry: PathBuf,
     pub evidence: Evidence,
     pub dispatcher: String,
-    /// TUI team workspace label; defaults to the team name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_label: Option<String>,
+    /// Nested host-specific team settings (Schema v2).
+    pub host_spec: Option<HostTeamConfig>,
     pub roles: Vec<Role>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
@@ -61,16 +59,11 @@ pub struct Role {
     pub agent_version: Option<String>,
     #[serde(default)]
     pub agent_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
     /// Original text included in every envelope addressed to this role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_constraint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_policy: Option<crate::tool_policy::Policy>,
-    /// App tab for this role only (core teams); overrides the app_target `tab_id`.
-    pub tab_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opencode: Option<crate::opencode::Options>,
     /// Role tab label (`<role> · <agent>` by default) for TUI tabs/panes and core App tabs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -86,23 +79,239 @@ pub struct Role {
         skip_serializing_if = "crate::config::WorkspaceMode::is_default"
     )]
     pub workspace_mode: crate::config::WorkspaceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<crate::tool_policy::Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode: Option<crate::opencode::Options>,
+    /// Nested host-specific placement for this role (Schema v2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_placement: Option<RoleHostPlacement>,
 }
+
+impl Role {
+    pub fn core_tab_id(&self) -> Option<&str> {
+        self.host_placement
+            .as_ref()
+            .and_then(RoleHostPlacement::core_tab_id)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleV1 {
+    role: String,
+    cwd: PathBuf,
+    agent: AgentKind,
+    agent_executable: PathBuf,
+    #[serde(default)]
+    agent_version: Option<String>,
+    #[serde(default)]
+    agent_args: Vec<String>,
+    #[serde(default)]
+    initial_prompt: Option<String>,
+    #[serde(default)]
+    message_constraint: Option<String>,
+    #[serde(default)]
+    tool_policy: Option<crate::tool_policy::Policy>,
+    #[serde(default)]
+    tab_id: Option<String>,
+    #[serde(default)]
+    opencode: Option<crate::opencode::Options>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    trust_cwd: bool,
+    #[serde(default)]
+    auto_compact_override: Option<String>,
+    #[serde(default)]
+    workspace_mode: crate::config::WorkspaceMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamV1 {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    team: String,
+    task: String,
+    runtime: Runtime,
+    runtime_binary: PathBuf,
+    runtime_version: String,
+    #[serde(default)]
+    host: Option<Host>,
+    #[serde(default)]
+    app_target: Option<PathBuf>,
+    feedback_registry: PathBuf,
+    evidence: Evidence,
+    dispatcher: String,
+    #[serde(default)]
+    workspace_label: Option<String>,
+    roles: Vec<RoleV1>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TeamV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u32>,
+    team: String,
+    task: String,
+    runtime: Runtime,
+    runtime_binary: PathBuf,
+    runtime_version: String,
+    feedback_registry: PathBuf,
+    evidence: Evidence,
+    dispatcher: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_spec: Option<HostTeamConfig>,
+    roles: Vec<Role>,
+}
+
+fn team_host_spec_from_v1(
+    host: Option<Host>,
+    workspace_label: Option<String>,
+    app_target: Option<PathBuf>,
+) -> std::result::Result<Option<HostTeamConfig>, String> {
+    let has_tui = host.is_some() || workspace_label.is_some();
+    let has_core = app_target.is_some();
+    if has_tui && has_core {
+        return Err(
+            "team cannot configure both TUI host/workspace_label and Core app_target".into(),
+        );
+    }
+    if has_tui {
+        return Ok(Some(HostTeamConfig::HerdrTui {
+            host,
+            workspace_label,
+        }));
+    }
+    if has_core {
+        return Ok(Some(HostTeamConfig::HerdrCore { app_target }));
+    }
+    Ok(None)
+}
+
+fn role_from_v1(v1: RoleV1) -> Role {
+    let host_placement = v1.tab_id.map(|tab_id| RoleHostPlacement::HerdrCore {
+        tab_id: Some(tab_id),
+    });
+    Role {
+        role: v1.role,
+        cwd: v1.cwd,
+        agent: v1.agent,
+        agent_executable: v1.agent_executable,
+        agent_version: v1.agent_version,
+        agent_args: v1.agent_args,
+        initial_prompt: v1.initial_prompt,
+        message_constraint: v1.message_constraint,
+        label: v1.label,
+        trust_cwd: v1.trust_cwd,
+        auto_compact_override: v1.auto_compact_override,
+        workspace_mode: v1.workspace_mode,
+        tool_policy: v1.tool_policy,
+        opencode: v1.opencode,
+        host_placement,
+    }
+}
+
+fn team_from_v1(v1: TeamV1) -> std::result::Result<Team, String> {
+    let host_spec = team_host_spec_from_v1(v1.host, v1.workspace_label, v1.app_target)?;
+    let roles = v1.roles.into_iter().map(role_from_v1).collect();
+    Ok(Team {
+        schema_version: v1.schema_version,
+        team: v1.team,
+        task: v1.task,
+        runtime: v1.runtime,
+        runtime_binary: v1.runtime_binary,
+        runtime_version: v1.runtime_version,
+        feedback_registry: v1.feedback_registry,
+        evidence: v1.evidence,
+        dispatcher: v1.dispatcher,
+        host_spec,
+        roles,
+    })
+}
+
+fn team_from_v2(v2: TeamV2) -> std::result::Result<Team, String> {
+    Ok(Team {
+        schema_version: v2.schema_version,
+        team: v2.team,
+        task: v2.task,
+        runtime: v2.runtime,
+        runtime_binary: v2.runtime_binary,
+        runtime_version: v2.runtime_version,
+        feedback_registry: v2.feedback_registry,
+        evidence: v2.evidence,
+        dispatcher: v2.dispatcher,
+        host_spec: v2.host_spec,
+        roles: v2.roles,
+    })
+}
+
+impl Serialize for Team {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let wire = TeamV2 {
+            schema_version: serialize_schema_version(self.schema_version),
+            team: self.team.clone(),
+            task: self.task.clone(),
+            runtime: self.runtime.clone(),
+            runtime_binary: self.runtime_binary.clone(),
+            runtime_version: self.runtime_version.clone(),
+            feedback_registry: self.feedback_registry.clone(),
+            evidence: self.evidence.clone(),
+            dispatcher: self.dispatcher.clone(),
+            host_spec: self.host_spec.clone(),
+            roles: self.roles.clone(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Team {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserialize_versioned(deserializer, "team", team_from_v1, team_from_v2)
+    }
+}
+
 /// Placement the dispatcher's launch returns for the later roles of the same team.
 #[derive(Default)]
-pub(super) struct Shared {
-    pub(super) workspace: Option<String>,
-    pub(super) project: Option<crate::project::Project>,
+pub struct Shared {
+    pub workspace: Option<String>,
+    pub project: Option<crate::project::Project>,
 }
+
 impl Team {
+    pub fn adapter(&self) -> HostAdapter {
+        HostAdapter::for_runtime(&self.runtime)
+    }
+
+    pub fn tui_host(&self) -> Option<&Host> {
+        self.host_spec.as_ref().and_then(HostTeamConfig::tui_host)
+    }
+
+    pub fn tui_workspace_label(&self) -> Option<&str> {
+        self.host_spec
+            .as_ref()
+            .and_then(HostTeamConfig::tui_workspace_label)
+    }
+
+    pub fn core_app_target(&self) -> Option<&PathBuf> {
+        self.host_spec
+            .as_ref()
+            .and_then(HostTeamConfig::core_app_target)
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validate_schema()?;
         self.validate_tool_policies()
     }
+
     /// Full pre-launch static check shared by `team generate`, `team::preflight` and `team::start`.
     pub(super) fn validate_for_launch(&self) -> Result<()> {
         self.validate()?;
         self.validate_launches()
     }
+
     fn validate_launches(&self) -> Result<()> {
         for role in self.ordered() {
             self.validate_role_launch(role)
@@ -110,60 +319,26 @@ impl Team {
         }
         Ok(())
     }
+
     fn validate_role_launch(&self, role: &Role) -> Result<()> {
-        // A validation-only copy: no instance is invented and no store is created.
-        // The future team-start STATE is not a generation input; only absoluteness matters here.
         let mut config =
             self.launch_config(role, &self.feedback_registry, None, &Shared::default())?;
         config.resolve_target()?;
         config.validate()
     }
+
     /// Pure structural validation (no external checker subprocess); safe for `stop`/`bind`.
     pub(crate) fn validate_schema(&self) -> Result<()> {
         crate::config::validate_schema_version(self.schema_version, "team")?;
         crate::config::name(&self.team)?;
         model::identifier(&self.task)?;
         crate::config::absolute(&self.feedback_registry)?;
-        self.validate_team_authority()?;
-        self.validate_target()?;
+        self.adapter().validate_team(self)?;
         self.validate_role_schemas()?;
         self.validate_labels()?;
         self.role(&self.dispatcher).map(|_| ())
     }
-    fn validate_team_authority(&self) -> Result<()> {
-        let reserved = crate::authority::runtime::is_reserved_core_team_name(self.team.as_bytes())?;
-        let mut names: Vec<_> = self.roles.iter().map(|r| r.role.as_str()).collect();
-        names.sort_unstable();
-        names.dedup();
-        let facts = crate::decisions::lifecycle::TeamFacts {
-            runtime: self.runtime.as_decision(),
-            has_host: self.host.is_some(),
-            has_app_target: self.app_target.is_some(),
-            total_role_count: self.roles.len() as u64,
-            distinct_role_count: names.len() as u64,
-            dispatcher_in_roles: self.roles.iter().any(|r| r.role == self.dispatcher),
-            any_role_has_tab_id: self.roles.iter().any(|r| r.tab_id.is_some()),
-            has_workspace_label: self.workspace_label.is_some(),
-            team_name_reserved_for_core: reserved,
-        };
-        let verdict = crate::authority::runtime::validate_team_cross_fields(facts)?;
-        self.team_cross_field_result(verdict)
-    }
-    fn team_cross_field_result(
-        &self,
-        err: crate::decisions::lifecycle::TeamCrossFieldError,
-    ) -> Result<()> {
-        use crate::decisions::lifecycle::TeamCrossFieldError;
-        if err == TeamCrossFieldError::Ok {
-            return Ok(());
-        }
-        if err == TeamCrossFieldError::RoleTabIdRequiresCore
-            && let Some(role) = self.roles.iter().find(|r| r.tab_id.is_some())
-        {
-            return Err(format!("role {} tab_id needs runtime=core", role.role).into());
-        }
-        Err(TEAM_CROSS_FIELD_MESSAGES[err as usize].into())
-    }
+
     fn validate_tool_policies(&self) -> Result<()> {
         for role in &self.roles {
             if let Some(policy) = &role.tool_policy {
@@ -174,18 +349,7 @@ impl Team {
         }
         Ok(())
     }
-    /// Validates host workspace_id / core app_target path shapes after authority cross-field checks.
-    fn validate_target(&self) -> Result<()> {
-        if let Some(host) = &self.host
-            && let Some(id) = host.workspace_id.as_deref()
-        {
-            crate::config::native_id(id)?;
-        }
-        if let Some(path) = &self.app_target {
-            crate::config::absolute(path)?;
-        }
-        Ok(())
-    }
+
     /// Role names become path components; validate names and reminders before any write.
     fn validate_role_schemas(&self) -> Result<()> {
         for role in &self.roles {
@@ -193,6 +357,7 @@ impl Team {
         }
         crate::config::name(&self.dispatcher)
     }
+
     fn validate_labels(&self) -> Result<()> {
         for role in &self.roles {
             if let Some(label) = &role.label {
@@ -200,74 +365,62 @@ impl Team {
                     .map_err(|error| format!("role {} label invalid: {error}", role.role))?;
             }
         }
-        if let Some(label) = &self.workspace_label {
+        if let Some(label) = self.tui_workspace_label() {
             crate::config::label(label)
                 .map_err(|error| format!("workspace_label invalid: {error}"))?;
         }
         Ok(())
     }
+
     /// The App target with this role's tab; the target must name its space.
-    fn role_app(&self, role: &Role) -> Result<Option<crate::app::Binding>> {
-        if role.tab_id.is_none() {
+    pub(crate) fn role_app(&self, role: &Role) -> Result<Option<crate::app::Binding>> {
+        if role.core_tab_id().is_none() {
             return Ok(None);
         }
         let target = self.app()?;
         self.role_app_from(&target, role)
     }
-    fn role_app_from(
+
+    pub(crate) fn role_app_from(
         &self,
         target: &crate::app::Binding,
         role: &Role,
     ) -> Result<Option<crate::app::Binding>> {
-        let Some(tab) = &role.tab_id else {
+        let Some(tab) = role.core_tab_id() else {
             return Ok(None);
         };
         let mut app = target.clone();
         if app.space_id.is_none() {
             return Err("role tab_id needs space_id and tab_id in app_target".into());
         }
-        app.tab_id = Some(tab.clone());
+        app.tab_id = Some(tab.to_owned());
         app.validate(&self.runtime)?;
         Ok(Some(app))
     }
+
     /// Check every effective explicit placement before any write. Tabs may be new;
     /// the selected space must exist. Project placement keeps native adoption.
     pub(super) fn check_placement(
         &self,
         layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
     ) -> Result<()> {
-        if self.runtime != Runtime::Core {
-            return Ok(());
-        }
-        let target = self.app()?;
-        let mut apps = Vec::new();
-        for role in &self.roles {
-            apps.push(
-                self.role_app_from(&target, role)?
-                    .unwrap_or_else(|| target.clone()),
-            );
-        }
-        if target.space_id.is_none() {
-            return Ok(());
-        }
-        let doc = layout(&target)?;
-        for app in &apps {
-            crate::app::existing_layout(app, &doc)?;
-        }
-        Ok(())
+        self.adapter().check_team_placement(self, layout)
     }
+
     pub fn role(&self, name: &str) -> Result<&Role> {
         self.roles
             .iter()
             .find(|r| r.role == name)
             .ok_or_else(|| format!("role {name} is not in this team").into())
     }
+
     /// Dispatcher first, so workers are never launched without it.
     pub(super) fn ordered(&self) -> Vec<&Role> {
         let mut list: Vec<_> = self.roles.iter().collect();
         list.sort_by_key(|r| r.role != self.dispatcher);
         list
     }
+
     /// Workers first, dispatcher last — verified stop order so workers drain before dispatcher exits.
     pub(super) fn stop_ordered(&self) -> Result<Vec<&Role>> {
         let mut keyed: Vec<(u8, &Role)> = Vec::with_capacity(self.roles.len());
@@ -279,20 +432,24 @@ impl Team {
         keyed.sort_by_key(|(prio, _)| *prio);
         Ok(keyed.into_iter().map(|(_, role)| role).collect())
     }
-    pub(super) fn host(&self) -> Result<&Host> {
-        self.host.as_ref().ok_or_else(|| "team host missing".into())
+
+    pub(crate) fn host(&self) -> Result<&Host> {
+        self.tui_host().ok_or_else(|| "team host missing".into())
     }
-    pub(super) fn app(&self) -> Result<crate::app::Binding> {
-        let path = self.app_target.as_ref().ok_or("team app_target missing")?;
+
+    pub(crate) fn app(&self) -> Result<crate::app::Binding> {
+        let path = self.core_app_target().ok_or("team app_target missing")?;
         crate::app::Binding::load(path, &self.runtime)
     }
-    /// An App record binds `<store>/<team>.json`; each role keeps its own store.
+
     fn store(&self, role: &Role, dir: &Path) -> PathBuf {
-        match self.runtime {
-            Runtime::Tui => dir.into(),
-            Runtime::Core => role_dir(dir, &role.role),
-        }
+        self.adapter().role_store_dir(dir, &role.role)
     }
+
+    fn role_host_config(&self, role: &Role, shared: &Shared) -> Result<Option<HostConfig>> {
+        self.adapter().build_role_host_config(self, role, shared)
+    }
+
     pub(super) fn launch_config(
         &self,
         role: &Role,
@@ -300,11 +457,10 @@ impl Team {
         instance: Option<&str>,
         shared: &Shared,
     ) -> Result<Config> {
-        let app = self.role_app(role)?;
-        let app_target = app.is_none().then(|| self.app_target.clone()).flatten();
+        let host_spec = self.role_host_config(role, shared)?;
         let cwd = role.cwd.canonicalize().unwrap_or_else(|_| role.cwd.clone());
         Ok(Config {
-            schema_version: self.schema_version,
+            schema_version: Some(crate::config::CURRENT_SCHEMA_VERSION),
             team: self.team.clone(),
             role: role.role.clone(),
             runtime: self.runtime.clone(),
@@ -317,40 +473,25 @@ impl Team {
             agent_executable: role.agent_executable.clone(),
             agent_version: role.agent_version.clone(),
             agent_args: role.agent_args.clone(),
-            app,
-            app_target,
-            host: self.host.clone(),
             feedback_instance: instance.map(String::from),
             initial_prompt: role.initial_prompt.clone(),
             opencode: role.opencode.clone(),
             feedback_registry: Some(self.feedback_registry.clone()),
             tool_guard: None,
-            workspace_label: self.workspace_label.clone(),
             label: role.label.clone(),
-            team_workspace: shared.workspace.clone(),
-            team_project: shared.project.clone(),
             trust_cwd: role.trust_cwd,
             defer_initial_prompt: false,
             auto_compact_override: role.auto_compact_override.clone(),
+            host_spec,
         })
     }
+
     /// After the dispatcher starts: its new TUI workspace, or its auto-placed core
     /// project, hosts every later role. External or explicit placement needs nothing.
     pub(super) fn shared(&self, record: &Record) -> Result<Shared> {
-        let mut shared = Shared::default();
-        match self.runtime {
-            Runtime::Tui if self.host()?.workspace_id.is_none() => {
-                let id = record.workspace_id.clone();
-                shared.workspace = Some(id.ok_or("dispatcher workspace unknown")?);
-            }
-            Runtime::Core if self.app()?.space_id.is_none() => {
-                let project = record.project.clone();
-                shared.project = Some(project.ok_or("dispatcher project unknown")?);
-            }
-            _ => {}
-        }
-        Ok(shared)
+        self.adapter().shared_placement(self, record)
     }
+
     pub(super) fn registration(
         &self,
         role: &Role,
@@ -368,17 +509,6 @@ impl Team {
         }
     }
 }
-
-const TEAM_CROSS_FIELD_MESSAGES: &[&str] = &[
-    "",
-    "runtime=tui team needs host and no app_target",
-    "runtime=core team needs app_target and no host",
-    "team needs at least two distinct roles",
-    "dispatcher role is not in this team",
-    "role tab_id needs runtime=core",
-    "workspace_label needs runtime=tui",
-    "core team name collides with reserved role artifact filename",
-];
 
 fn validate_role_schema(role: &Role) -> Result<()> {
     crate::config::name(&role.role)

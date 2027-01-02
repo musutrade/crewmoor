@@ -1,8 +1,8 @@
-# CrewMoor Rattle Authority (`CMRA` v3)
+# CrewMoor Rattle Authority (`CMRA` v4)
 
 Standalone Bazel / Open Rattle module providing formally verified `#![total]` decision kernels and a pure Linux x86-64 `-O3` ELF (`//cli:crewmoor-rattle-authority`) with an end-to-end `.verdict` certificate and `0` `.axioms`.
 
-## Kernels (`CMRA` v3)
+## Kernels (`CMRA` v4)
 
 - `//lifecycle` (capability bit 0, `0x0001`, opcodes `0x10..=0x21`):
   - Phase transition & `stop_unstarted` / `operate` non-corruption guards
@@ -28,11 +28,18 @@ Standalone Bazel / Open Rattle module providing formally verified `#![total]` de
   - Complementary unrecovered gap extractor (`compute_unrecovered_gaps`)
   - Single-pass `O(N)` `session-rejected` fragment scanner (`has_rejection_fragment`)
   - Proved zero-loss halt invariant (`decide_repair_verdict` -> `BlockedRejectionFragment`) & repeated blocked quarantine deduplication (`decide_blocked_quarantine_action`)
+- `//capability_matrix` (capability bit 4, `0x0010`, opcodes `0x60..=0x65`):
+  - `0x60` `decide_compact_admission_by_caps`: platform-independent `/compact` admission from `CapabilityMatrix` + observed facts (`!supports_interactive_compact` / `container_busy` / `!hook_reports_idle` / `idle_gate == None` always deny; `idle_gate == HookOnly` never returns `AllowNativeIfIdle`)
+  - `0x61` `decide_resend_admission_by_caps`: `intake_idempotency != ReceiverDedup` always returns `DenyAtMostOnce`; `explicit_operator_request == false` always denies (formally blocking auto-retry)
+  - `0x62` `decide_reconcile_by_caps`: orphan ticket reconciliation driven by `has_delivery_hold_window` and `supports_native_working_report` instead of hardcoded runtime checks
+  - `0x63` `decide_delivery_guard_by_caps`: honest classification into `AtomicPreInvocation` / `NonAtomicPreSubmit` / `UnverifiedRefused` (never promoting `PreSubmitCheck` to atomic)
+  - `0x64` `validate_universal_config_facts`: host-independent config constraints
+  - `0x65` `validate_universal_team_facts`: host-independent team constraints
 
-## Wire Protocol (`CMRA` v3, One-Shot Framed Binary RPC)
+## Wire Protocol (`CMRA` v4, One-Shot Framed Binary RPC)
 
-- Request: `b"CMRA"` + `3u16 LE` + `0u16 LE` + `frame_len: u32 LE` + `op_count: u16 LE` + ops
-- Response: `b"CMRK"` + `3u16 LE` + `0x000Fu16 LE` + `resp_len: u32 LE` + `op_count: u16 LE` + resps
+- Request: `b"CMRA"` + `4u16 LE` + `0u16 LE` + `frame_len: u32 LE` + `op_count: u16 LE` + ops
+- Response: `b"CMRK"` + `4u16 LE` + `0x001Fu16 LE` + `resp_len: u32 LE` + `op_count: u16 LE` + resps
 - Cleanly exits with code `0` immediately after flushing the single batch response (zero daemon).
 
 ## Build & Verify

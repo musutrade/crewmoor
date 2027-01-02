@@ -1,11 +1,17 @@
 use super::Transport;
 use crate::{
     Result,
-    config::Runtime,
+    config::{
+        CURRENT_SCHEMA_VERSION, Runtime, deserialize_versioned, serialize_schema_version,
+        validate_schema_version,
+    },
     feedback::model::{self, Context},
-    native::{strings, text},
+    host::{
+        HostAdapter,
+        spec::{HostBindingState, HostMemberState, HostMessageConfig},
+    },
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -41,54 +47,382 @@ impl Peer {
         self.launch.as_ref()?.argv.as_deref()
     }
 }
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+
+#[derive(Clone, Debug)]
 pub struct Config {
-    #[serde(default = "default_runtime")]
     pub runtime: Runtime,
-    pub core_id: Option<String>,
-    pub core_version: Option<String>,
     pub runtime_binary: PathBuf,
     pub socket: PathBuf,
     pub feedback_registry: PathBuf,
     /// Explicit running TEAM_DIR/team.json; missing in pre-#71 bindings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_config: Option<PathBuf>,
     /// Legacy data only: retained when migrating, never used to compose a message.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_constraint: Option<String>,
+    /// Nested host-specific message channel config (Schema v2).
+    pub host_spec: Option<HostMessageConfig>,
     pub dispatcher: Peer,
     pub worker: Peer,
 }
-#[derive(Debug, Deserialize, Serialize)]
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ConfigV1 {
+    #[serde(default = "default_runtime")]
+    runtime: Runtime,
+    #[serde(default)]
+    core_id: Option<String>,
+    #[serde(default)]
+    core_version: Option<String>,
+    runtime_binary: PathBuf,
+    socket: PathBuf,
+    feedback_registry: PathBuf,
+    #[serde(default)]
+    team_config: Option<PathBuf>,
+    #[serde(default)]
+    worker_constraint: Option<String>,
+    dispatcher: Peer,
+    worker: Peer,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigV2 {
+    #[serde(default = "default_runtime")]
+    runtime: Runtime,
+    runtime_binary: PathBuf,
+    socket: PathBuf,
+    feedback_registry: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    team_config: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_constraint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_spec: Option<HostMessageConfig>,
+    dispatcher: Peer,
+    worker: Peer,
+}
+
+fn msg_config_from_v1(v1: ConfigV1) -> Config {
+    let host_spec = match v1.runtime {
+        Runtime::Core => Some(HostMessageConfig::HerdrCore {
+            core_id: v1.core_id,
+            core_version: v1.core_version,
+        }),
+        Runtime::Tui if v1.core_id.is_some() || v1.core_version.is_some() => {
+            Some(HostMessageConfig::HerdrCore {
+                core_id: v1.core_id,
+                core_version: v1.core_version,
+            })
+        }
+        Runtime::Tui => Some(HostMessageConfig::HerdrTui {}),
+    };
+    Config {
+        runtime: v1.runtime,
+        runtime_binary: v1.runtime_binary,
+        socket: v1.socket,
+        feedback_registry: v1.feedback_registry,
+        team_config: v1.team_config,
+        worker_constraint: v1.worker_constraint,
+        host_spec,
+        dispatcher: v1.dispatcher,
+        worker: v1.worker,
+    }
+}
+
+fn msg_config_from_v2(v2: ConfigV2) -> Config {
+    Config {
+        runtime: v2.runtime,
+        runtime_binary: v2.runtime_binary,
+        socket: v2.socket,
+        feedback_registry: v2.feedback_registry,
+        team_config: v2.team_config,
+        worker_constraint: v2.worker_constraint,
+        host_spec: v2.host_spec,
+        dispatcher: v2.dispatcher,
+        worker: v2.worker,
+    }
+}
+
+impl Serialize for Config {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let wire = ConfigV2 {
+            runtime: self.runtime.clone(),
+            runtime_binary: self.runtime_binary.clone(),
+            socket: self.socket.clone(),
+            feedback_registry: self.feedback_registry.clone(),
+            team_config: self.team_config.clone(),
+            worker_constraint: self.worker_constraint.clone(),
+            host_spec: self.host_spec.clone(),
+            dispatcher: self.dispatcher.clone(),
+            worker: self.worker.clone(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        let is_v2 = raw
+            .as_object()
+            .is_some_and(|map| map.contains_key("host_spec"));
+        if is_v2 {
+            let v2: ConfigV2 = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+            Ok(msg_config_from_v2(v2))
+        } else {
+            let v1: ConfigV1 = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+            Ok(msg_config_from_v1(v1))
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Member {
     pub context: Context,
     pub handle: String,
-    pub terminal_id: Option<String>,
-    pub workspace_id: Option<String>,
-    pub core: Option<super::core::Identity>,
     /// Hook-registered session at bind time; absent in bindings saved before #15.
-    #[serde(default)]
     pub native_session: Option<String>,
-    /// TUI Agent process located at bind time; absent in bindings saved before #15.
-    #[serde(default)]
-    pub process: Option<crate::process::Identity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode: Option<crate::opencode::binding::Bound>,
+    /// Nested host-specific bound member identity (Schema v2).
+    pub host_member: HostMemberState,
 }
-#[derive(Debug, Deserialize, Serialize)]
+
+impl Member {
+    pub fn tui_terminal_id(&self) -> Option<&str> {
+        match &self.host_member {
+            HostMemberState::HerdrTui { terminal_id, .. } => terminal_id.as_deref(),
+            HostMemberState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn tui_workspace_id(&self) -> Option<&str> {
+        match &self.host_member {
+            HostMemberState::HerdrTui { workspace_id, .. } => workspace_id.as_deref(),
+            HostMemberState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn tui_process(&self) -> Option<&crate::process::Identity> {
+        match &self.host_member {
+            HostMemberState::HerdrTui { process, .. } => process.as_ref(),
+            HostMemberState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn core_identity(&self) -> Option<&super::core::Identity> {
+        match &self.host_member {
+            HostMemberState::HerdrCore { core } => core.as_ref(),
+            HostMemberState::HerdrTui { .. } => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct MemberV1 {
+    context: Context,
+    handle: String,
+    #[serde(default)]
+    terminal_id: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    core: Option<super::core::Identity>,
+    #[serde(default)]
+    native_session: Option<String>,
+    #[serde(default)]
+    process: Option<crate::process::Identity>,
+    #[serde(default)]
+    opencode: Option<crate::opencode::binding::Bound>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MemberV2 {
+    context: Context,
+    handle: String,
+    #[serde(default)]
+    native_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opencode: Option<crate::opencode::binding::Bound>,
+    host_member: HostMemberState,
+}
+
+fn member_from_v1(v1: MemberV1, runtime: &Runtime) -> Member {
+    let host_member = match runtime {
+        Runtime::Tui => HostMemberState::HerdrTui {
+            terminal_id: v1.terminal_id,
+            workspace_id: v1.workspace_id,
+            process: v1.process,
+        },
+        Runtime::Core => HostMemberState::HerdrCore { core: v1.core },
+    };
+    Member {
+        context: v1.context,
+        handle: v1.handle,
+        native_session: v1.native_session,
+        opencode: v1.opencode,
+        host_member,
+    }
+}
+
+fn member_from_v2(v2: MemberV2) -> Member {
+    Member {
+        context: v2.context,
+        handle: v2.handle,
+        native_session: v2.native_session,
+        opencode: v2.opencode,
+        host_member: v2.host_member,
+    }
+}
+
+fn member_to_v2(member: &Member) -> MemberV2 {
+    MemberV2 {
+        context: member.context.clone(),
+        handle: member.handle.clone(),
+        native_session: member.native_session.clone(),
+        opencode: member.opencode.clone(),
+        host_member: member.host_member.clone(),
+    }
+}
+
+#[derive(Debug)]
 pub struct Binding {
+    pub schema_version: Option<u32>,
     pub config: Config,
     pub team: String,
-    pub socket_device: u64,
-    pub socket_inode: u64,
+    pub host_binding: HostBindingState,
     pub dispatcher: Member,
     pub worker: Member,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingV1 {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    config: ConfigV1,
+    team: String,
+    socket_device: u64,
+    socket_inode: u64,
+    dispatcher: MemberV1,
+    worker: MemberV1,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BindingV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u32>,
+    config: ConfigV2,
+    team: String,
+    host_binding: HostBindingState,
+    dispatcher: MemberV2,
+    worker: MemberV2,
+}
+
+fn binding_from_v1(v1: BindingV1) -> std::result::Result<Binding, String> {
+    let config = msg_config_from_v1(v1.config);
+    let host_binding =
+        HostBindingState::for_runtime(&config.runtime, v1.socket_device, v1.socket_inode);
+    let dispatcher = member_from_v1(v1.dispatcher, &config.runtime);
+    let worker = member_from_v1(v1.worker, &config.runtime);
+    Ok(Binding {
+        schema_version: v1.schema_version,
+        config,
+        team: v1.team,
+        host_binding,
+        dispatcher,
+        worker,
+    })
+}
+
+fn binding_from_v2(v2: BindingV2) -> std::result::Result<Binding, String> {
+    let config = msg_config_from_v2(v2.config);
+    check_binding_v2_runtime(
+        &config,
+        &v2.host_binding,
+        &v2.dispatcher.host_member,
+        &v2.worker.host_member,
+    )?;
+    Ok(Binding {
+        schema_version: v2.schema_version,
+        config,
+        team: v2.team,
+        host_binding: v2.host_binding,
+        dispatcher: member_from_v2(v2.dispatcher),
+        worker: member_from_v2(v2.worker),
+    })
+}
+
+fn check_binding_v2_runtime(
+    config: &Config,
+    host_binding: &HostBindingState,
+    dispatcher: &HostMemberState,
+    worker: &HostMemberState,
+) -> std::result::Result<(), String> {
+    if !host_binding.matches_runtime(&config.runtime) {
+        return Err("binding host_binding does not match config.runtime".into());
+    }
+    if config
+        .host_spec
+        .as_ref()
+        .is_some_and(|spec| !spec.matches_runtime(&config.runtime))
+    {
+        return Err("binding config.host_spec does not match config.runtime".into());
+    }
+    if !dispatcher.matches_runtime(&config.runtime) || !worker.matches_runtime(&config.runtime) {
+        return Err("binding member host_member does not match config.runtime".into());
+    }
+    Ok(())
+}
+
+impl Serialize for Binding {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let wire = BindingV2 {
+            schema_version: serialize_schema_version(self.schema_version),
+            config: ConfigV2 {
+                runtime: self.config.runtime.clone(),
+                runtime_binary: self.config.runtime_binary.clone(),
+                socket: self.config.socket.clone(),
+                feedback_registry: self.config.feedback_registry.clone(),
+                team_config: self.config.team_config.clone(),
+                worker_constraint: self.config.worker_constraint.clone(),
+                host_spec: self.config.host_spec.clone(),
+                dispatcher: self.config.dispatcher.clone(),
+                worker: self.config.worker.clone(),
+            },
+            team: self.team.clone(),
+            host_binding: self.host_binding.clone(),
+            dispatcher: member_to_v2(&self.dispatcher),
+            worker: member_to_v2(&self.worker),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Binding {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserialize_versioned(deserializer, "binding", binding_from_v1, binding_from_v2)
+    }
+}
+
 impl Config {
-    fn validate(&self) -> Result<()> {
+    pub fn adapter(&self) -> HostAdapter {
+        HostAdapter::for_runtime(&self.runtime)
+    }
+
+    pub fn core_id(&self) -> Option<&str> {
+        self.host_spec.as_ref().and_then(HostMessageConfig::core_id)
+    }
+
+    pub fn core_version(&self) -> Option<&str> {
+        self.host_spec
+            .as_ref()
+            .and_then(HostMessageConfig::core_version)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
         if let Some(path) = &self.team_config {
             crate::config::absolute(path)?;
         }
@@ -104,26 +438,12 @@ impl Config {
         {
             crate::config::absolute(path)?;
         }
-        self.validate_core()?;
-        Ok(())
-    }
-    fn validate_core(&self) -> Result<()> {
-        if self.runtime == Runtime::Core {
-            model::identifier(
-                self.core_version
-                    .as_deref()
-                    .ok_or("core_version required")?,
-            )?;
-            crate::app::component(self.core_id.as_deref().ok_or("core_id required")?)?;
-            for peer in [&self.dispatcher, &self.worker] {
-                peer.validate_core()?;
-            }
-        }
-        Ok(())
+        self.adapter().validate_message_config(self)
     }
 }
+
 impl Peer {
-    fn validate_core(&self) -> Result<()> {
+    pub(crate) fn validate_core(&self) -> Result<()> {
         crate::app::component(&self.handle)?;
         crate::config::absolute(
             self.agent_executable
@@ -132,9 +452,23 @@ impl Peer {
         )
     }
 }
+
 impl Binding {
+    pub fn adapter(&self) -> HostAdapter {
+        self.config.adapter()
+    }
+
+    pub fn socket_device(&self) -> u64 {
+        self.host_binding.socket_id().0
+    }
+
+    pub fn socket_inode(&self) -> u64 {
+        self.host_binding.socket_id().1
+    }
+
     /// Add the missing running-team source without recapturing native sessions or routes.
     pub fn attach_source(&mut self, path: PathBuf) -> Result<()> {
+        validate_schema_version(self.schema_version, "binding")?;
         if self.config.team_config.is_some() {
             return Err("binding already has a running team configuration source".into());
         }
@@ -142,6 +476,7 @@ impl Binding {
         self.config.team_config = Some(path);
         Ok(())
     }
+
     /// Capture and verify one endpoint (dispatcher or worker) for role-attributed preflight.
     pub(crate) fn verify_peer(
         mut config: Config,
@@ -150,7 +485,7 @@ impl Binding {
     ) -> Result<Member> {
         config.validate()?;
         config.socket = config.socket.canonicalize()?;
-        super::core::instance(&config, transport)?;
+        config.adapter().verify_instance(&config, transport)?;
         let peer = if is_dispatcher {
             &config.dispatcher
         } else {
@@ -158,63 +493,55 @@ impl Binding {
         };
         capture(&config, peer, transport)
     }
+
     pub fn bind(mut config: Config, transport: &impl Transport) -> Result<Self> {
         config.validate()?;
         config.socket = config.socket.canonicalize()?;
         let metadata = fs::metadata(&config.socket)?;
-        super::core::instance(&config, transport)?;
+        config.adapter().verify_instance(&config, transport)?;
         let dispatcher = capture(&config, &config.dispatcher, transport)?;
         let worker = capture(&config, &config.worker, transport)?;
         same_team(&dispatcher.context, &worker.context)?;
+        let host_binding =
+            HostBindingState::for_runtime(&config.runtime, metadata.dev(), metadata.ino());
         let result = Self {
+            schema_version: Some(CURRENT_SCHEMA_VERSION),
             team: dispatcher.context.registration.team.clone(),
             config,
-            socket_device: metadata.dev(),
-            socket_inode: metadata.ino(),
+            host_binding,
             dispatcher,
             worker,
         };
         result.guard()?;
         Ok(result)
     }
+
     pub fn member(&self, role: &str) -> Result<&Member> {
         [&self.dispatcher, &self.worker]
             .into_iter()
             .find(|member| member.context.registration.role == role)
             .ok_or_else(|| "role is not in this fixed pair".into())
     }
+
     pub fn guard(&self) -> Result<()> {
-        let metadata = fs::metadata(&self.config.socket)?;
-        if (metadata.dev(), metadata.ino()) != (self.socket_device, self.socket_inode) {
-            return Err("container socket instance changed; refusing message".into());
-        }
-        Ok(())
+        validate_schema_version(self.schema_version, "binding")?;
+        self.adapter().guard_binding_socket(self)
     }
+
     /// The Agent's Hook facts come first; container fields are only an extra check.
     pub fn check(&self, member: &Member, transport: &impl Transport) -> Result<()> {
         crate::feedback::require_unchanged(&self.config.feedback_registry, &member.context)?;
         crate::opencode::binding::check(&self.config, member, transport.remaining())?;
         let value = get(&self.config, &member.handle, transport)?;
-        self.verify(member, &value)?;
-        super::tui::check_process(&self.config, member, transport)
+        self.adapter()
+            .verify_member(&self.config, member, &value, transport)
     }
+
     pub fn verify(&self, member: &Member, value: &serde_json::Value) -> Result<()> {
-        if self.config.runtime == Runtime::Core {
-            return super::core::verify(member, value);
-        }
-        if member.terminal_id.is_none() || member.workspace_id.is_none() {
-            return Err("missing bound TUI location".into());
-        }
-        super::tui::session_matches(member, value)?;
-        if text(value, "/pane_id")? != member.handle
-            || value["terminal_id"].as_str() != member.terminal_id.as_deref()
-            || value["workspace_id"].as_str() != member.workspace_id.as_deref()
-        {
-            return Err("bound Agent location changed".into());
-        }
-        Ok(())
+        self.adapter().verify_member_snapshot(member, value)
     }
 }
+
 fn same_team(dispatcher: &Context, worker: &Context) -> Result<()> {
     if dispatcher.registration.team != worker.registration.team {
         return Err("both roles must belong to the same team".into());
@@ -224,33 +551,24 @@ fn same_team(dispatcher: &Context, worker: &Context) -> Result<()> {
     }
     Ok(())
 }
+
 fn capture(config: &Config, peer: &Peer, transport: &impl Transport) -> Result<Member> {
     let (context, session) = capture_context(config, peer)?;
     let value = get(config, &peer.handle, transport)?;
     let opencode = crate::opencode::binding::capture(config, &context, peer)?;
-    if config.runtime == Runtime::Core {
-        let mut member = super::core::capture(
-            context,
-            peer,
-            &value,
-            opencode.as_ref().map(|e| &e.launcher),
-        )?;
-        member.native_session = Some(session);
-        member.opencode = opencode;
-        return Ok(member);
-    }
-    let mut member = super::tui::capture(
+    config.adapter().bind_member(
         config,
-        context,
-        session,
-        peer,
-        &value,
-        opencode.as_ref().map(|e| &e.launcher),
+        crate::host::BindMemberInput {
+            context,
+            session,
+            peer,
+            snapshot: &value,
+            opencode,
+        },
         transport,
-    )?;
-    member.opencode = opencode;
-    Ok(member)
+    )
 }
+
 fn capture_context(config: &Config, peer: &Peer) -> Result<(Context, String)> {
     let context = model::load(&config.feedback_registry, &peer.instance)?;
     let session = crate::feedback::registered_session(&config.feedback_registry, &context)?
@@ -258,18 +576,17 @@ fn capture_context(config: &Config, peer: &Peer) -> Result<(Context, String)> {
     crate::feedback::require_unchanged(&config.feedback_registry, &context)?;
     Ok((context, session))
 }
+
 fn default_runtime() -> Runtime {
     Runtime::Tui
 }
+
 pub(crate) fn get(
     config: &Config,
     handle: &str,
     transport: &impl Transport,
 ) -> Result<serde_json::Value> {
-    match config.runtime {
-        Runtime::Tui => {
-            Ok(transport.call(config, &strings(&["agent", "get", handle]))?["agent"].clone())
-        }
-        Runtime::Core => transport.call(config, &strings(&["get", handle])),
-    }
+    config
+        .adapter()
+        .get_member_snapshot(config, handle, transport)
 }

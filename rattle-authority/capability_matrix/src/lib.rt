@@ -1,0 +1,743 @@
+//! CrewMoor verified capability-matrix decision kernel (`//capability_matrix`, CMRA v4).
+//!
+//! All production functions are `#![total]` with machine-checked AnTT contracts.
+
+#![total]
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum AgentKind {
+    Codex = 0,
+    Claude = 1,
+    OpenCode = 2,
+    Antigravity = 3,
+}
+
+impl Model for AgentKind {
+    ghost Value = { specs.AgentKind };
+    ghost Codex = { specs.AgentKind.Codex };
+    ghost Claude = { specs.AgentKind.Claude };
+    ghost OpenCode = { specs.AgentKind.OpenCode };
+    ghost Antigravity = { specs.AgentKind.Antigravity };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum SessionIntegrity {
+    None = 0,
+    PreSubmitCheck = 1,
+    PreInvocationAtomic = 2,
+}
+
+impl Model for SessionIntegrity {
+    ghost Value = { specs.SessionIntegrity };
+    ghost None = { specs.SessionIntegrity.None };
+    ghost PreSubmitCheck = { specs.SessionIntegrity.PreSubmitCheck };
+    ghost PreInvocationAtomic = { specs.SessionIntegrity.PreInvocationAtomic };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum IdleGate {
+    None = 0,
+    HookOnly = 1,
+    NativeIfIdle = 2,
+}
+
+impl Model for IdleGate {
+    ghost Value = { specs.IdleGate };
+    ghost None = { specs.IdleGate.None };
+    ghost HookOnly = { specs.IdleGate.HookOnly };
+    ghost NativeIfIdle = { specs.IdleGate.NativeIfIdle };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum ToolPolicyHost {
+    None = 0,
+    FailOpen = 1,
+    FailClosed = 2,
+}
+
+impl Model for ToolPolicyHost {
+    ghost Value = { specs.ToolPolicyHost };
+    ghost None = { specs.ToolPolicyHost.None };
+    ghost FailOpen = { specs.ToolPolicyHost.FailOpen };
+    ghost FailClosed = { specs.ToolPolicyHost.FailClosed };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum ContextMeter {
+    Unknown = 0,
+    NativeStepTokens = 1,
+    NativeWindow = 2,
+}
+
+impl Model for ContextMeter {
+    ghost Value = { specs.ContextMeter };
+    ghost Unknown = { specs.ContextMeter.Unknown };
+    ghost NativeStepTokens = { specs.ContextMeter.NativeStepTokens };
+    ghost NativeWindow = { specs.ContextMeter.NativeWindow };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum IntakeIdempotency {
+    AtMostOnce = 0,
+    ReceiverDedup = 1,
+}
+
+impl Model for IntakeIdempotency {
+    ghost Value = { specs.IntakeIdempotency };
+    ghost AtMostOnce = { specs.IntakeIdempotency.AtMostOnce };
+    ghost ReceiverDedup = { specs.IntakeIdempotency.ReceiverDedup };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum EndpointIdentity {
+    UnixSocketInode = 0,
+    RuntimeHandle = 1,
+    RemoteEndpoint = 2,
+}
+
+impl Model for EndpointIdentity {
+    ghost Value = { specs.EndpointIdentity };
+    ghost UnixSocketInode = { specs.EndpointIdentity.UnixSocketInode };
+    ghost RuntimeHandle = { specs.EndpointIdentity.RuntimeHandle };
+    ghost RemoteEndpoint = { specs.EndpointIdentity.RemoteEndpoint };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct CapabilityMatrix {
+    pub session_integrity: SessionIntegrity,
+    pub idle_gate: IdleGate,
+    pub tool_policy_host: ToolPolicyHost,
+    pub context_meter: ContextMeter,
+    pub intake_idempotency: IntakeIdempotency,
+    pub endpoint_identity: EndpointIdentity,
+    pub has_delivery_hold_window: bool,
+    pub supports_native_working_report: bool,
+    pub supports_interactive_compact: bool,
+}
+
+impl Model for CapabilityMatrix {
+    ghost Value = { specs.CapabilityMatrix };
+    ghost CapabilityMatrix = {
+        λ session_integrity idle_gate tool_policy_host context_meter intake_idempotency endpoint_identity has_delivery_hold_window supports_native_working_report supports_interactive_compact.
+        record {
+            session_integrity = session_integrity;
+            idle_gate = idle_gate;
+            tool_policy_host = tool_policy_host;
+            context_meter = context_meter;
+            intake_idempotency = intake_idempotency;
+            endpoint_identity = endpoint_identity;
+            has_delivery_hold_window = has_delivery_hold_window;
+            supports_native_working_report = supports_native_working_report;
+            supports_interactive_compact = supports_interactive_compact;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum CapsCompactAdmission {
+    DenyUnsupported = 0,
+    DenyContainerBusy = 1,
+    DenyHookNotIdle = 2,
+    DenyNoIdleGate = 3,
+    DenyNativeNotIdle = 4,
+    AllowHookVerified = 5,
+    AllowNativeIfIdle = 6,
+}
+
+impl Model for CapsCompactAdmission {
+    ghost Value = { specs.CapsCompactAdmission };
+    ghost DenyUnsupported = { specs.CapsCompactAdmission.DenyUnsupported };
+    ghost DenyContainerBusy = { specs.CapsCompactAdmission.DenyContainerBusy };
+    ghost DenyHookNotIdle = { specs.CapsCompactAdmission.DenyHookNotIdle };
+    ghost DenyNoIdleGate = { specs.CapsCompactAdmission.DenyNoIdleGate };
+    ghost DenyNativeNotIdle = { specs.CapsCompactAdmission.DenyNativeNotIdle };
+    ghost AllowHookVerified = { specs.CapsCompactAdmission.AllowHookVerified };
+    ghost AllowNativeIfIdle = { specs.CapsCompactAdmission.AllowNativeIfIdle };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct CapsCompactAdmissionFacts {
+    pub caps: CapabilityMatrix,
+    pub container_busy: bool,
+    pub hook_reports_idle: bool,
+    pub native_reported: bool,
+    pub native_reports_idle: bool,
+    pub native_reports_done: bool,
+}
+
+impl Model for CapsCompactAdmissionFacts {
+    ghost Value = { specs.CapsCompactAdmissionFacts };
+    ghost CapsCompactAdmissionFacts = {
+        λ caps container_busy hook_reports_idle native_reported native_reports_idle native_reports_done.
+        record {
+            caps = caps;
+            container_busy = container_busy;
+            hook_reports_idle = hook_reports_idle;
+            native_reported = native_reported;
+            native_reports_idle = native_reports_idle;
+            native_reports_done = native_reports_done;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum ResendAdmission {
+    DenyAtMostOnce = 0,
+    DenyAutoRetryForbidden = 1,
+    DenyMissingIdempotencyKey = 2,
+    DenyNotUnconfirmed = 3,
+    AllowExplicitDedupResend = 4,
+}
+
+impl Model for ResendAdmission {
+    ghost Value = { specs.ResendAdmission };
+    ghost DenyAtMostOnce = { specs.ResendAdmission.DenyAtMostOnce };
+    ghost DenyAutoRetryForbidden = { specs.ResendAdmission.DenyAutoRetryForbidden };
+    ghost DenyMissingIdempotencyKey = { specs.ResendAdmission.DenyMissingIdempotencyKey };
+    ghost DenyNotUnconfirmed = { specs.ResendAdmission.DenyNotUnconfirmed };
+    ghost AllowExplicitDedupResend = { specs.ResendAdmission.AllowExplicitDedupResend };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct ResendAdmissionFacts {
+    pub caps: CapabilityMatrix,
+    pub explicit_operator_request: bool,
+    pub has_receipt_idempotency_key: bool,
+    pub previous_delivery_unconfirmed: bool,
+}
+
+impl Model for ResendAdmissionFacts {
+    ghost Value = { specs.ResendAdmissionFacts };
+    ghost ResendAdmissionFacts = {
+        λ caps explicit_operator_request has_receipt_idempotency_key previous_delivery_unconfirmed.
+        record {
+            caps = caps;
+            explicit_operator_request = explicit_operator_request;
+            has_receipt_idempotency_key = has_receipt_idempotency_key;
+            previous_delivery_unconfirmed = previous_delivery_unconfirmed;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum CapsReconcileVerdict {
+    AllowExpired = 0,
+    DenyWaitWindowNotElapsed = 1,
+    DenyNotIdleOrActiveInvocation = 2,
+    AllowNativeIdle = 3,
+    AllowHookIdle = 4,
+}
+
+impl Model for CapsReconcileVerdict {
+    ghost Value = { specs.CapsReconcileVerdict };
+    ghost AllowExpired = { specs.CapsReconcileVerdict.AllowExpired };
+    ghost DenyWaitWindowNotElapsed = { specs.CapsReconcileVerdict.DenyWaitWindowNotElapsed };
+    ghost DenyNotIdleOrActiveInvocation = { specs.CapsReconcileVerdict.DenyNotIdleOrActiveInvocation };
+    ghost AllowNativeIdle = { specs.CapsReconcileVerdict.AllowNativeIdle };
+    ghost AllowHookIdle = { specs.CapsReconcileVerdict.AllowHookIdle };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct CapsReconcileFacts {
+    pub caps: CapabilityMatrix,
+    pub now_ms: u64,
+    pub created_ms: u64,
+    pub expires_ms: u64,
+    pub required_wait_ms: u64,
+    pub native_reports_idle_or_done: bool,
+    pub hook_reports_idle: bool,
+    pub has_active_invocation: bool,
+    pub invocation_received_ms: u64,
+    pub latest_stop_non_idle: bool,
+}
+
+impl Model for CapsReconcileFacts {
+    ghost Value = { specs.CapsReconcileFacts };
+    ghost CapsReconcileFacts = {
+        λ caps now_ms created_ms expires_ms required_wait_ms native_reports_idle_or_done hook_reports_idle has_active_invocation invocation_received_ms latest_stop_non_idle.
+        record {
+            caps = caps;
+            now_ms = now_ms;
+            created_ms = created_ms;
+            expires_ms = expires_ms;
+            required_wait_ms = required_wait_ms;
+            native_reports_idle_or_done = native_reports_idle_or_done;
+            hook_reports_idle = hook_reports_idle;
+            has_active_invocation = has_active_invocation;
+            invocation_received_ms = invocation_received_ms;
+            latest_stop_non_idle = latest_stop_non_idle;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum DeliveryGuardVerdict {
+    UnverifiedRefused = 0,
+    NonAtomicPreSubmit = 1,
+    AtomicPreInvocation = 2,
+}
+
+impl Model for DeliveryGuardVerdict {
+    ghost Value = { specs.DeliveryGuardVerdict };
+    ghost UnverifiedRefused = { specs.DeliveryGuardVerdict.UnverifiedRefused };
+    ghost NonAtomicPreSubmit = { specs.DeliveryGuardVerdict.NonAtomicPreSubmit };
+    ghost AtomicPreInvocation = { specs.DeliveryGuardVerdict.AtomicPreInvocation };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct DeliveryGuardFacts {
+    pub caps: CapabilityMatrix,
+    pub pre_submit_verified: bool,
+    pub session_unchanged: bool,
+    pub endpoint_verified: bool,
+}
+
+impl Model for DeliveryGuardFacts {
+    ghost Value = { specs.DeliveryGuardFacts };
+    ghost DeliveryGuardFacts = {
+        λ caps pre_submit_verified session_unchanged endpoint_verified.
+        record {
+            caps = caps;
+            pre_submit_verified = pre_submit_verified;
+            session_unchanged = session_unchanged;
+            endpoint_verified = endpoint_verified;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum UniversalConfigError {
+    Ok = 0,
+    HostSpecRuntimeMismatch = 1,
+    OpenCodeOptionsRequireOpenCode = 2,
+    TrustCwdUnsupportedAgent = 3,
+    TrustCwdConflictsWithSettings = 4,
+    AutoCompactRequiresAntigravity = 5,
+}
+
+impl Model for UniversalConfigError {
+    ghost Value = { specs.UniversalConfigError };
+    ghost Ok = { specs.UniversalConfigError.Ok };
+    ghost HostSpecRuntimeMismatch = { specs.UniversalConfigError.HostSpecRuntimeMismatch };
+    ghost OpenCodeOptionsRequireOpenCode = { specs.UniversalConfigError.OpenCodeOptionsRequireOpenCode };
+    ghost TrustCwdUnsupportedAgent = { specs.UniversalConfigError.TrustCwdUnsupportedAgent };
+    ghost TrustCwdConflictsWithSettings = { specs.UniversalConfigError.TrustCwdConflictsWithSettings };
+    ghost AutoCompactRequiresAntigravity = { specs.UniversalConfigError.AutoCompactRequiresAntigravity };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct UniversalConfigFacts {
+    pub agent: AgentKind,
+    pub has_opencode_options: bool,
+    pub trust_cwd: bool,
+    pub has_explicit_settings_arg: bool,
+    pub has_auto_compact_override: bool,
+    pub has_host_spec: bool,
+    pub host_spec_matches_runtime: bool,
+}
+
+impl Model for UniversalConfigFacts {
+    ghost Value = { specs.UniversalConfigFacts };
+    ghost UniversalConfigFacts = {
+        λ agent has_opencode_options trust_cwd has_explicit_settings_arg has_auto_compact_override has_host_spec host_spec_matches_runtime.
+        record {
+            agent = agent;
+            has_opencode_options = has_opencode_options;
+            trust_cwd = trust_cwd;
+            has_explicit_settings_arg = has_explicit_settings_arg;
+            has_auto_compact_override = has_auto_compact_override;
+            has_host_spec = has_host_spec;
+            host_spec_matches_runtime = host_spec_matches_runtime;
+        }
+    };
+}
+
+#[derive(Copy, Clone, Drop)]
+#[repr(u8)]
+pub enum UniversalTeamError {
+    Ok = 0,
+    HostSpecRuntimeMismatch = 1,
+    RoleHostPlacementMismatch = 2,
+    NeedTwoDistinctRoles = 3,
+    DispatcherNotInRoles = 4,
+}
+
+impl Model for UniversalTeamError {
+    ghost Value = { specs.UniversalTeamError };
+    ghost Ok = { specs.UniversalTeamError.Ok };
+    ghost HostSpecRuntimeMismatch = { specs.UniversalTeamError.HostSpecRuntimeMismatch };
+    ghost RoleHostPlacementMismatch = { specs.UniversalTeamError.RoleHostPlacementMismatch };
+    ghost NeedTwoDistinctRoles = { specs.UniversalTeamError.NeedTwoDistinctRoles };
+    ghost DispatcherNotInRoles = { specs.UniversalTeamError.DispatcherNotInRoles };
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct UniversalTeamFacts {
+    pub total_role_count: u64,
+    pub distinct_role_count: u64,
+    pub dispatcher_in_roles: bool,
+    pub host_spec_matches_runtime: bool,
+    pub all_roles_host_placement_match_runtime: bool,
+}
+
+impl Model for UniversalTeamFacts {
+    ghost Value = { specs.UniversalTeamFacts };
+    ghost UniversalTeamFacts = {
+        λ total_role_count distinct_role_count dispatcher_in_roles host_spec_matches_runtime all_roles_host_placement_match_runtime.
+        record {
+            total_role_count = total_role_count;
+            distinct_role_count = distinct_role_count;
+            dispatcher_in_roles = dispatcher_in_roles;
+            host_spec_matches_runtime = host_spec_matches_runtime;
+            all_roles_host_placement_match_runtime = all_roles_host_placement_match_runtime;
+        }
+    };
+}
+
+pub fn decode_agent_kind(tag: u8) -> Option<AgentKind> {
+    match tag {
+        0 => Some(AgentKind::Codex),
+        1 => Some(AgentKind::Claude),
+        2 => Some(AgentKind::OpenCode),
+        3 => Some(AgentKind::Antigravity),
+        _ => None,
+    }
+}
+
+pub fn decode_session_integrity(tag: u8) -> Option<SessionIntegrity> {
+    match tag {
+        0 => Some(SessionIntegrity::None),
+        1 => Some(SessionIntegrity::PreSubmitCheck),
+        2 => Some(SessionIntegrity::PreInvocationAtomic),
+        _ => None,
+    }
+}
+
+pub fn decode_idle_gate(tag: u8) -> Option<IdleGate> {
+    match tag {
+        0 => Some(IdleGate::None),
+        1 => Some(IdleGate::HookOnly),
+        2 => Some(IdleGate::NativeIfIdle),
+        _ => None,
+    }
+}
+
+pub fn decode_tool_policy_host(tag: u8) -> Option<ToolPolicyHost> {
+    match tag {
+        0 => Some(ToolPolicyHost::None),
+        1 => Some(ToolPolicyHost::FailOpen),
+        2 => Some(ToolPolicyHost::FailClosed),
+        _ => None,
+    }
+}
+
+pub fn decode_context_meter(tag: u8) -> Option<ContextMeter> {
+    match tag {
+        0 => Some(ContextMeter::Unknown),
+        1 => Some(ContextMeter::NativeStepTokens),
+        2 => Some(ContextMeter::NativeWindow),
+        _ => None,
+    }
+}
+
+pub fn decode_intake_idempotency(tag: u8) -> Option<IntakeIdempotency> {
+    match tag {
+        0 => Some(IntakeIdempotency::AtMostOnce),
+        1 => Some(IntakeIdempotency::ReceiverDedup),
+        _ => None,
+    }
+}
+
+pub fn decode_endpoint_identity(tag: u8) -> Option<EndpointIdentity> {
+    match tag {
+        0 => Some(EndpointIdentity::UnixSocketInode),
+        1 => Some(EndpointIdentity::RuntimeHandle),
+        2 => Some(EndpointIdentity::RemoteEndpoint),
+        _ => None,
+    }
+}
+
+pub fn decide_compact_admission_by_caps(f: CapsCompactAdmissionFacts) -> CapsCompactAdmission
+    ensures { result ≡ specs.decide-compact-admission-by-caps f }
+{
+    if !f.caps.supports_interactive_compact {
+        return CapsCompactAdmission::DenyUnsupported;
+    }
+    if f.container_busy {
+        return CapsCompactAdmission::DenyContainerBusy;
+    }
+    if !f.hook_reports_idle {
+        return CapsCompactAdmission::DenyHookNotIdle;
+    }
+    match f.caps.idle_gate {
+        IdleGate::None => CapsCompactAdmission::DenyNoIdleGate,
+        IdleGate::HookOnly => CapsCompactAdmission::AllowHookVerified,
+        IdleGate::NativeIfIdle => {
+            if f.native_reports_idle {
+                CapsCompactAdmission::AllowNativeIfIdle
+            } else if f.native_reported && !f.native_reports_done {
+                CapsCompactAdmission::DenyNativeNotIdle
+            } else {
+                CapsCompactAdmission::AllowHookVerified
+            }
+        }
+    }
+}
+
+pub fn decide_resend_admission_by_caps(f: ResendAdmissionFacts) -> ResendAdmission
+    ensures { result ≡ specs.decide-resend-admission-by-caps f }
+{
+    let is_dedup = match f.caps.intake_idempotency {
+        IntakeIdempotency::ReceiverDedup => true,
+        IntakeIdempotency::AtMostOnce => false,
+    };
+    if !is_dedup {
+        return ResendAdmission::DenyAtMostOnce;
+    }
+    if !f.explicit_operator_request {
+        return ResendAdmission::DenyAutoRetryForbidden;
+    }
+    if !f.has_receipt_idempotency_key {
+        return ResendAdmission::DenyMissingIdempotencyKey;
+    }
+    if !f.previous_delivery_unconfirmed {
+        return ResendAdmission::DenyNotUnconfirmed;
+    }
+    ResendAdmission::AllowExplicitDedupResend
+}
+
+fn elapsed_at_least(now: u64, start: u64, required: u64) -> bool
+    ensures { result ≡ specs.elapsed-at-least now start required }
+{
+    now >= start && (now - start) >= required
+}
+
+pub fn decide_reconcile_by_caps(f: CapsReconcileFacts) -> CapsReconcileVerdict
+    ensures { result ≡ specs.decide-reconcile-by-caps f }
+{
+    if f.now_ms >= f.expires_ms {
+        return CapsReconcileVerdict::AllowExpired;
+    }
+    if !elapsed_at_least(f.now_ms, f.created_ms, f.required_wait_ms) {
+        return CapsReconcileVerdict::DenyWaitWindowNotElapsed;
+    }
+    if f.latest_stop_non_idle {
+        return CapsReconcileVerdict::DenyNotIdleOrActiveInvocation;
+    }
+    if f.caps.supports_native_working_report {
+        if !f.native_reports_idle_or_done {
+            return CapsReconcileVerdict::DenyNotIdleOrActiveInvocation;
+        }
+        let cleared_by_hold = f.caps.has_delivery_hold_window
+            && elapsed_at_least(f.now_ms, f.invocation_received_ms, f.required_wait_ms);
+        if !f.has_active_invocation || cleared_by_hold {
+            CapsReconcileVerdict::AllowNativeIdle
+        } else {
+            CapsReconcileVerdict::DenyNotIdleOrActiveInvocation
+        }
+    } else if f.hook_reports_idle && !f.has_active_invocation {
+        CapsReconcileVerdict::AllowHookIdle
+    } else {
+        CapsReconcileVerdict::DenyNotIdleOrActiveInvocation
+    }
+}
+
+pub fn decide_delivery_guard_by_caps(f: DeliveryGuardFacts) -> DeliveryGuardVerdict
+    ensures { result ≡ specs.decide-delivery-guard-by-caps f }
+{
+    if !f.endpoint_verified || !f.session_unchanged || !f.pre_submit_verified {
+        return DeliveryGuardVerdict::UnverifiedRefused;
+    }
+    match f.caps.session_integrity {
+        SessionIntegrity::None => DeliveryGuardVerdict::UnverifiedRefused,
+        SessionIntegrity::PreSubmitCheck => DeliveryGuardVerdict::NonAtomicPreSubmit,
+        SessionIntegrity::PreInvocationAtomic => DeliveryGuardVerdict::AtomicPreInvocation,
+    }
+}
+
+pub fn validate_universal_config_facts(f: UniversalConfigFacts) -> UniversalConfigError
+    ensures { result ≡ specs.validate-universal-config-facts f }
+{
+    if f.has_host_spec && !f.host_spec_matches_runtime {
+        return UniversalConfigError::HostSpecRuntimeMismatch;
+    }
+    let is_opencode = match f.agent {
+        AgentKind::OpenCode => true,
+        _ => false,
+    };
+    if f.has_opencode_options && !is_opencode {
+        return UniversalConfigError::OpenCodeOptionsRequireOpenCode;
+    }
+    let trust_supported = match f.agent {
+        AgentKind::Codex | AgentKind::Antigravity => true,
+        _ => false,
+    };
+    if f.trust_cwd && !trust_supported {
+        return UniversalConfigError::TrustCwdUnsupportedAgent;
+    }
+    let is_antigravity = match f.agent {
+        AgentKind::Antigravity => true,
+        _ => false,
+    };
+    if f.trust_cwd && is_antigravity && f.has_explicit_settings_arg {
+        return UniversalConfigError::TrustCwdConflictsWithSettings;
+    }
+    if f.has_auto_compact_override && !is_antigravity {
+        return UniversalConfigError::AutoCompactRequiresAntigravity;
+    }
+    UniversalConfigError::Ok
+}
+
+pub fn validate_universal_team_facts(f: UniversalTeamFacts) -> UniversalTeamError
+    ensures { result ≡ specs.validate-universal-team-facts f }
+{
+    if !f.host_spec_matches_runtime {
+        return UniversalTeamError::HostSpecRuntimeMismatch;
+    }
+    if !f.all_roles_host_placement_match_runtime {
+        return UniversalTeamError::RoleHostPlacementMismatch;
+    }
+    if f.distinct_role_count != f.total_role_count || f.distinct_role_count < 2 {
+        return UniversalTeamError::NeedTwoDistinctRoles;
+    }
+    if !f.dispatcher_in_roles {
+        return UniversalTeamError::DispatcherNotInRoles;
+    }
+    UniversalTeamError::Ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_resend_reconcile_guard_and_universal_validators_hold() {
+        let core_caps = CapabilityMatrix {
+            session_integrity: SessionIntegrity::PreInvocationAtomic,
+            idle_gate: IdleGate::NativeIfIdle,
+            tool_policy_host: ToolPolicyHost::FailClosed,
+            context_meter: ContextMeter::NativeStepTokens,
+            intake_idempotency: IntakeIdempotency::AtMostOnce,
+            endpoint_identity: EndpointIdentity::UnixSocketInode,
+            has_delivery_hold_window: true,
+            supports_native_working_report: true,
+            supports_interactive_compact: true,
+        };
+        let tui_caps = CapabilityMatrix {
+            session_integrity: SessionIntegrity::PreSubmitCheck,
+            idle_gate: IdleGate::HookOnly,
+            tool_policy_host: ToolPolicyHost::FailClosed,
+            context_meter: ContextMeter::Unknown,
+            intake_idempotency: IntakeIdempotency::AtMostOnce,
+            endpoint_identity: EndpointIdentity::UnixSocketInode,
+            has_delivery_hold_window: false,
+            supports_native_working_report: false,
+            supports_interactive_compact: true,
+        };
+        let c_res = decide_compact_admission_by_caps(CapsCompactAdmissionFacts {
+            caps: core_caps,
+            container_busy: false,
+            hook_reports_idle: true,
+            native_reported: true,
+            native_reports_idle: true,
+            native_reports_done: false,
+        });
+        assert!(match c_res {
+            CapsCompactAdmission::AllowNativeIfIdle => true,
+            _ => false,
+        });
+
+        let t_res = decide_compact_admission_by_caps(CapsCompactAdmissionFacts {
+            caps: tui_caps,
+            container_busy: false,
+            hook_reports_idle: true,
+            native_reported: true,
+            native_reports_idle: true,
+            native_reports_done: false,
+        });
+        assert!(match t_res {
+            CapsCompactAdmission::AllowHookVerified => true,
+            _ => false,
+        });
+
+        let r_res = decide_resend_admission_by_caps(ResendAdmissionFacts {
+            caps: core_caps,
+            explicit_operator_request: true,
+            has_receipt_idempotency_key: true,
+            previous_delivery_unconfirmed: true,
+        });
+        assert!(match r_res {
+            ResendAdmission::DenyAtMostOnce => true,
+            _ => false,
+        });
+
+        let rec = decide_reconcile_by_caps(CapsReconcileFacts {
+            caps: core_caps,
+            now_ms: 100_000,
+            created_ms: 10_000,
+            expires_ms: 500_000,
+            required_wait_ms: 65_000,
+            native_reports_idle_or_done: true,
+            hook_reports_idle: false,
+            has_active_invocation: true,
+            invocation_received_ms: 20_000,
+            latest_stop_non_idle: false,
+        });
+        assert!(match rec {
+            CapsReconcileVerdict::AllowNativeIdle => true,
+            _ => false,
+        });
+
+        let g = decide_delivery_guard_by_caps(DeliveryGuardFacts {
+            caps: tui_caps,
+            pre_submit_verified: true,
+            session_unchanged: true,
+            endpoint_verified: true,
+        });
+        assert!(match g {
+            DeliveryGuardVerdict::NonAtomicPreSubmit => true,
+            _ => false,
+        });
+
+        let cfg = validate_universal_config_facts(UniversalConfigFacts {
+            agent: AgentKind::Codex,
+            has_opencode_options: false,
+            trust_cwd: true,
+            has_explicit_settings_arg: false,
+            has_auto_compact_override: false,
+            has_host_spec: true,
+            host_spec_matches_runtime: true,
+        });
+        assert!(match cfg {
+            UniversalConfigError::Ok => true,
+            _ => false,
+        });
+
+        let team = validate_universal_team_facts(UniversalTeamFacts {
+            total_role_count: 2,
+            distinct_role_count: 2,
+            dispatcher_in_roles: true,
+            host_spec_matches_runtime: true,
+            all_roles_host_placement_match_runtime: true,
+        });
+        assert!(match team {
+            UniversalTeamError::Ok => true,
+            _ => false,
+        });
+    }
+}

@@ -20,6 +20,13 @@ use crewmoor::authority::sha256::Sha256;
 use crewmoor::authority::spawn::{
     MAX_AUTHORITY_BINARY_BYTES, hash_file_sha256, spawn_authority_process,
 };
+use crewmoor::decisions::capability_matrix::{
+    self as dc, CapabilityMatrix, CapsCompactAdmission, CapsCompactAdmissionFacts,
+    CapsReconcileFacts, CapsReconcileVerdict, ContextMeter, DeliveryGuardFacts,
+    DeliveryGuardVerdict, EndpointIdentity, IdleGate, IntakeIdempotency, ResendAdmission,
+    ResendAdmissionFacts, SessionIntegrity, ToolPolicyHost, UniversalConfigError,
+    UniversalConfigFacts, UniversalTeamError, UniversalTeamFacts,
+};
 use crewmoor::decisions::journal_repair::{
     self as dj, BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
 };
@@ -232,7 +239,7 @@ fn check_fifo_oversized_and_elf_checks(dir: &Path) {
 
 #[test]
 fn protocol_validation_errors_and_client_dispatcher_fail_closed() {
-    let good_ack = [b'C', b'M', b'R', b'K', 3, 0, 0x0F, 0x00];
+    let good_ack = [b'C', b'M', b'R', b'K', 4, 0, 0x1F, 0x00];
     assert!(validate_handshake_ack(&good_ack).is_ok());
 
     let mut bad_magic = good_ack;
@@ -462,6 +469,30 @@ fn verify_journal_repair_codec_tags() {
     }
     assert!(dj::compute_unrecovered_gaps(4, &[Span { start: 2, end: 5 }]).is_none());
     assert!(dj::compute_unrecovered_gaps(4, &[Span { start: 2, end: 2 }]).is_none());
+    verify_capability_matrix_codec_tags();
+}
+
+fn verify_capability_matrix_codec_tags() {
+    assert!(codec::dec_caps_compact_admission(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_caps_compact_admission(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_resend_admission(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_resend_admission(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_caps_reconcile_verdict(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_caps_reconcile_verdict(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_delivery_guard_verdict(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_delivery_guard_verdict(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_universal_config_error(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_universal_config_error(&mut Decoder::new(&[99])).is_err());
+    assert!(codec::dec_universal_team_error(&mut Decoder::new(&[0])).is_ok());
+    assert!(codec::dec_universal_team_error(&mut Decoder::new(&[99])).is_err());
+    for tag in 0..=8 {
+        let _ = CapsCompactAdmission::from_tag(tag);
+        let _ = ResendAdmission::from_tag(tag);
+        let _ = CapsReconcileVerdict::from_tag(tag);
+        let _ = DeliveryGuardVerdict::from_tag(tag);
+        let _ = UniversalConfigError::from_tag(tag);
+        let _ = UniversalTeamError::from_tag(tag);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -471,7 +502,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 0. Valid CMRK frame + clean exit -> Ok.
     let ok_child = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\001'",
+        "cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\003\\000\\000\\000\\001\\000\\001'",
     );
     assert_eq!(
         run_child_one_shot(ok_child, &req, 1, Duration::from_secs(2)).unwrap(),
@@ -480,7 +511,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 0b. Valid CMRK frame with brief post-output delay exercises wait_child_deadline loop.
     let slow_exit = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000'; sleep 0.02",
+        "cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\003\\000\\000\\000\\001\\000\\000'; sleep 0.02",
     );
     assert_eq!(
         run_child_one_shot(slow_exit, &req, 1, Duration::from_secs(2)).unwrap(),
@@ -499,14 +530,14 @@ fn one_shot_client_happy_path_and_fault_injection() {
     ));
 
     // 2. Bad handshake magic -> ProtocolViolation.
-    let bad_child = spawn_sh("cat >/dev/null; printf 'BAD!\\003\\000\\017\\000'");
+    let bad_child = spawn_sh("cat >/dev/null; printf 'BAD!\\004\\000\\037\\000'");
     assert!(matches!(
         run_child_one_shot(bad_child, &req, 1, Duration::from_secs(2)),
         Err(RattleAuthorityError::ProtocolViolation(_))
     ));
 
     // 3. Invalid response length (< 2) -> ProtocolViolation.
-    let bad_len = spawn_sh("cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\001\\000\\000\\000'");
+    let bad_len = spawn_sh("cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\001\\000\\000\\000'");
     assert!(matches!(
         run_child_one_shot(bad_len, &req, 1, Duration::from_secs(2)),
         Err(RattleAuthorityError::ProtocolViolation(_))
@@ -521,7 +552,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 5. Trailing bytes after valid frame -> ProtocolViolation.
     let trailing = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\001X'",
+        "cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\003\\000\\000\\000\\001\\000\\001X'",
     );
     assert!(matches!(
         run_child_one_shot(trailing, &req, 1, Duration::from_secs(2)),
@@ -530,7 +561,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 6. Non-zero exit after valid response -> ProtocolViolation.
     let nz_child = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000'; exit 2",
+        "cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\003\\000\\000\\000\\001\\000\\000'; exit 2",
     );
     assert!(matches!(
         run_child_one_shot(nz_child, &req, 1, Duration::from_secs(2)),
@@ -546,7 +577,7 @@ fn one_shot_client_happy_path_and_fault_injection() {
 
     // 8. Hung subprocess after closing stdout -> wait_child_deadline Timeout.
     let hung_exit = spawn_sh(
-        "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000'; exec >/dev/null; sleep 5",
+        "cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\003\\000\\000\\000\\001\\000\\000'; exec >/dev/null; sleep 5",
     );
     assert!(matches!(
         run_child_one_shot(hung_exit, &req, 1, Duration::from_millis(60)),
@@ -623,7 +654,110 @@ fn runtime_live_enforce_and_shadow_entrypoints() {
 
     cover_policy_kernel_runtime_entrypoints();
     cover_journal_repair_runtime_entrypoints();
+    cover_capability_matrix_runtime_entrypoints();
     cover_remaining_decision_branches();
+}
+
+fn sample_caps() -> CapabilityMatrix {
+    CapabilityMatrix {
+        session_integrity: SessionIntegrity::PreInvocationAtomic,
+        idle_gate: IdleGate::NativeIfIdle,
+        tool_policy_host: ToolPolicyHost::FailClosed,
+        context_meter: ContextMeter::NativeStepTokens,
+        intake_idempotency: IntakeIdempotency::ReceiverDedup,
+        endpoint_identity: EndpointIdentity::UnixSocketInode,
+        has_delivery_hold_window: true,
+        supports_native_working_report: true,
+        supports_interactive_compact: true,
+    }
+}
+
+fn cover_capability_matrix_runtime_entrypoints() {
+    let caps = sample_caps();
+    assert_eq!(
+        runtime::decide_compact_admission_by_caps(CapsCompactAdmissionFacts {
+            caps,
+            container_busy: false,
+            hook_reports_idle: true,
+            native_reported: true,
+            native_reports_idle: true,
+            native_reports_done: false,
+        })
+        .unwrap(),
+        CapsCompactAdmission::AllowNativeIfIdle
+    );
+    assert_eq!(
+        runtime::decide_resend_admission_by_caps(ResendAdmissionFacts {
+            caps,
+            explicit_operator_request: true,
+            has_receipt_idempotency_key: true,
+            previous_delivery_unconfirmed: true,
+        })
+        .unwrap(),
+        ResendAdmission::AllowExplicitDedupResend
+    );
+    assert_eq!(
+        runtime::decide_reconcile_by_caps(CapsReconcileFacts {
+            caps,
+            now_ms: 100_000,
+            created_ms: 10_000,
+            expires_ms: 200_000,
+            required_wait_ms: 65_000,
+            native_reports_idle_or_done: true,
+            hook_reports_idle: false,
+            has_active_invocation: true,
+            invocation_received_ms: 20_000,
+            latest_stop_non_idle: false,
+        })
+        .unwrap(),
+        CapsReconcileVerdict::AllowNativeIdle
+    );
+    assert_eq!(
+        runtime::decide_delivery_guard_by_caps(DeliveryGuardFacts {
+            caps,
+            pre_submit_verified: true,
+            session_unchanged: true,
+            endpoint_verified: true,
+        })
+        .unwrap(),
+        DeliveryGuardVerdict::AtomicPreInvocation
+    );
+    assert_eq!(
+        runtime::validate_universal_config_facts(UniversalConfigFacts {
+            agent: AgentKind::Codex,
+            has_opencode_options: false,
+            trust_cwd: true,
+            has_explicit_settings_arg: false,
+            has_auto_compact_override: false,
+            has_host_spec: true,
+            host_spec_matches_runtime: true,
+        })
+        .unwrap(),
+        UniversalConfigError::Ok
+    );
+    assert_eq!(
+        runtime::validate_universal_team_facts(UniversalTeamFacts {
+            total_role_count: 2,
+            distinct_role_count: 2,
+            dispatcher_in_roles: true,
+            host_spec_matches_runtime: true,
+            all_roles_host_placement_match_runtime: true,
+        })
+        .unwrap(),
+        UniversalTeamError::Ok
+    );
+    assert_eq!(
+        dc::decide_resend_admission_by_caps(ResendAdmissionFacts {
+            caps: CapabilityMatrix {
+                intake_idempotency: IntakeIdempotency::AtMostOnce,
+                ..caps
+            },
+            explicit_operator_request: true,
+            has_receipt_idempotency_key: true,
+            previous_delivery_unconfirmed: true,
+        }),
+        ResendAdmission::DenyAtMostOnce
+    );
 }
 
 fn cover_journal_repair_runtime_entrypoints() {
@@ -1162,31 +1296,35 @@ fn write_minimal_binding(
     let d_member = Member {
         context: disp.clone(),
         handle: "p-disp".into(),
-        terminal_id: None,
-        workspace_id: None,
-        core: None,
+        host_member: crewmoor::host::spec::HostMemberState::HerdrTui {
+            terminal_id: None,
+            workspace_id: None,
+            process: None,
+        },
         native_session: Some("s-disp".into()),
-        process: None,
         opencode: None,
     };
     let w_member = Member {
         context: work.clone(),
         handle: "p-work".into(),
-        terminal_id: None,
-        workspace_id: None,
-        core: None,
+        host_member: crewmoor::host::spec::HostMemberState::HerdrTui {
+            terminal_id: None,
+            workspace_id: None,
+            process: None,
+        },
         native_session: Some("s-work".into()),
-        process: None,
         opencode: None,
     };
     let binding = Binding {
+        schema_version: Some(crewmoor::config::CURRENT_SCHEMA_VERSION),
         team: "alpha".into(),
-        socket_device: 0,
-        socket_inode: 0,
+        host_binding: crewmoor::host::spec::HostBindingState::HerdrTui {
+            socket_device: 0,
+            socket_inode: 0,
+        },
         config: message::Config {
             runtime: Runtime::Tui,
-            core_id: None,
-            core_version: None,
+            host_spec: Some(crewmoor::host::spec::HostMessageConfig::HerdrTui {}),
             runtime_binary: base.join("herdr"),
             socket: base.join("sock"),
             feedback_registry: reg.to_path_buf(),

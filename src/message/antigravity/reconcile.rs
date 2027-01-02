@@ -11,16 +11,15 @@ use super::{
 };
 use crate::{
     Result,
-    config::{AgentKind, Runtime},
+    config::AgentKind,
+    decisions::capability_matrix::{CapsReconcileFacts, CapsReconcileVerdict},
     feedback::{self, journal},
-    message::{Binding, Config, Member, Transport, binding, core, receipt, transport, tui},
+    host::HostAdapter,
+    message::{Binding, Member, Transport, binding, receipt},
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::{fs, io, path::Path, time::Duration};
-
-/// Minimum age before reconciling a TUI Antigravity `.pending` ticket (10s CLI timeout + 5s margin).
-const TUI_RECONCILE_WAIT: Duration = Duration::from_secs(15);
+use std::{fs, io, path::Path};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ReconcileReport {
@@ -95,7 +94,7 @@ fn prepare_reconcile<'a>(binding: &'a Binding, message_id: &str) -> Result<Prepa
     feedback::model::identifier(message_id)?;
     let matched = find_unique_pending(binding, message_id)?;
     let (sender, recipient) = resolve_pair(binding, &matched.pending)?;
-    let timing = check_wait_or_expired(&binding.config.runtime, message_id, &matched.pending)?;
+    let timing = check_wait_or_expired(binding.adapter(), message_id, &matched.pending)?;
     Ok(Prepared {
         sender,
         recipient,
@@ -287,9 +286,13 @@ fn verify_antigravity_recipient(recipient: &Member, pending: &Pending) -> Result
     Ok(())
 }
 
-fn check_wait_or_expired(runtime: &Runtime, message_id: &str, pending: &Pending) -> Result<Timing> {
+fn check_wait_or_expired(
+    adapter: HostAdapter,
+    message_id: &str,
+    pending: &Pending,
+) -> Result<Timing> {
     let checked_ms = now_ms()?;
-    let required_wait_ms = wait_window_ms(runtime)?;
+    let required_wait_ms = adapter.reconcile_policy()?.wait_ms;
     if checked_ms >= pending.expires_ms {
         return Ok(Timing {
             checked_ms,
@@ -311,14 +314,6 @@ fn check_wait_or_expired(runtime: &Runtime, message_id: &str, pending: &Pending)
     })
 }
 
-fn wait_window_ms(runtime: &Runtime) -> Result<u64> {
-    let wait = match runtime {
-        Runtime::Core => transport::core_reconcile_wait()?,
-        Runtime::Tui => TUI_RECONCILE_WAIT,
-    };
-    Ok(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
-}
-
 fn verify_idle_target(
     binding: &Binding,
     recipient: &Member,
@@ -338,24 +333,24 @@ fn verify_receiver_admissible(
     pending: &Pending,
     transport_impl: &impl Transport,
 ) -> Result<String> {
-    use crate::decisions::message_protocol::ReconcileVerdict;
     let now = now_ms()?;
-    let required_wait_ms = wait_window_ms(&binding.config.runtime)?;
+    let adapter = binding.adapter();
+    let required_wait_ms = adapter.reconcile_policy()?.wait_ms;
     if now >= pending.expires_ms {
-        return check_expired_admissibility(now, pending, required_wait_ms);
+        return check_expired_admissibility(adapter, now, pending, required_wait_ms);
     }
     let snapshot = verify_terminal_identity(binding, recipient, transport_impl)?;
-    let state = require_not_working(
-        &binding.config,
+    let state = adapter.require_reconcile_not_working(
+        &binding.config.feedback_registry,
         recipient,
         &pending.expected_conversation_id,
         &snapshot,
     )?;
     let verdict = eval_live_reconcile_verdict(binding, recipient, pending, now, required_wait_ms)?;
     match verdict {
-        ReconcileVerdict::AllowCoreIdle
-        | ReconcileVerdict::AllowTuiIdle
-        | ReconcileVerdict::AllowExpired => Ok(state),
+        CapsReconcileVerdict::AllowNativeIdle
+        | CapsReconcileVerdict::AllowHookIdle
+        | CapsReconcileVerdict::AllowExpired => Ok(state),
         _ => Err(
             "Antigravity session has an in-flight PreInvocation; refusing reconciliation".into(),
         ),
@@ -363,24 +358,25 @@ fn verify_receiver_admissible(
 }
 
 fn check_expired_admissibility(
+    adapter: HostAdapter,
     now: u64,
     pending: &Pending,
     required_wait_ms: u64,
 ) -> Result<String> {
-    let facts = crate::decisions::message_protocol::ReconcileFacts {
+    let facts = CapsReconcileFacts {
+        caps: adapter.capabilities(&AgentKind::Antigravity),
         now_ms: now,
         created_ms: pending.created_ms,
         expires_ms: pending.expires_ms,
         required_wait_ms,
-        is_core_runtime: true,
-        core_reports_idle_or_done: false,
-        tui_reports_idle: false,
+        native_reports_idle_or_done: false,
+        hook_reports_idle: false,
         has_active_invocation: true,
         invocation_received_ms: now,
         latest_stop_non_idle: false,
     };
-    let verdict = crate::authority::runtime::decide_reconcile_admissibility(facts)?;
-    if verdict == crate::decisions::message_protocol::ReconcileVerdict::AllowExpired {
+    let verdict = crate::authority::runtime::decide_reconcile_by_caps(facts)?;
+    if verdict == CapsReconcileVerdict::AllowExpired {
         return Ok("expired".into());
     }
     Err("expired ticket reconciliation denied".into())
@@ -392,29 +388,27 @@ fn eval_live_reconcile_verdict(
     pending: &Pending,
     now: u64,
     required_wait_ms: u64,
-) -> Result<crate::decisions::message_protocol::ReconcileVerdict> {
+) -> Result<CapsReconcileVerdict> {
     let registry = &binding.config.feedback_registry;
     let instance = &recipient.context.instance;
     let session = &pending.expected_conversation_id;
     check_latest_stop_idle(registry, instance, session)?;
     let stop_ms = journal::latest_idle_stop(registry, instance, session)?.unwrap_or(0);
     let active_ms = active_invocation_ms(registry, instance, session, stop_ms)?;
-    let is_core = binding.config.runtime == Runtime::Core;
-    let facts = crate::decisions::message_protocol::ReconcileFacts {
+    let caps = binding.adapter().capabilities(&AgentKind::Antigravity);
+    let facts = CapsReconcileFacts {
+        caps,
         now_ms: now,
         created_ms: pending.created_ms,
         expires_ms: pending.expires_ms,
         required_wait_ms,
-        is_core_runtime: is_core,
-        core_reports_idle_or_done: is_core,
-        tui_reports_idle: !is_core,
+        native_reports_idle_or_done: caps.supports_native_working_report,
+        hook_reports_idle: !caps.supports_native_working_report,
         has_active_invocation: active_ms.is_some(),
         invocation_received_ms: active_ms.unwrap_or(0),
         latest_stop_non_idle: false,
     };
-    Ok(crate::authority::runtime::decide_reconcile_admissibility(
-        facts,
-    )?)
+    Ok(crate::authority::runtime::decide_reconcile_by_caps(facts)?)
 }
 
 fn check_binding_guards(
@@ -423,8 +417,7 @@ fn check_binding_guards(
     session: &str,
     transport_impl: &impl Transport,
 ) -> Result<()> {
-    binding.guard()?;
-    core::instance(&binding.config, transport_impl)?;
+    binding.adapter().guard_binding(binding, transport_impl)?;
     verify_session_intact(&binding.config.feedback_registry, recipient, session)
 }
 
@@ -439,8 +432,9 @@ fn verify_terminal_identity(
     transport_impl: &impl Transport,
 ) -> Result<Value> {
     let snapshot = binding::get(&binding.config, &recipient.handle, transport_impl)?;
-    binding.verify(recipient, &snapshot)?;
-    tui::check_process(&binding.config, recipient, transport_impl)?;
+    binding
+        .adapter()
+        .verify_member(&binding.config, recipient, &snapshot, transport_impl)?;
     Ok(snapshot)
 }
 
@@ -454,76 +448,6 @@ fn verify_session_intact(registry: &Path, recipient: &Member, expected: &str) ->
         );
     }
     Ok(())
-}
-
-fn require_not_working(
-    config: &Config,
-    recipient: &Member,
-    session: &str,
-    snapshot: &Value,
-) -> Result<String> {
-    match config.runtime {
-        Runtime::Core => require_core_not_working(snapshot),
-        Runtime::Tui => {
-            require_tui_not_working(&config.feedback_registry, recipient, session, snapshot)
-        }
-    }
-}
-
-fn require_core_not_working(snapshot: &Value) -> Result<String> {
-    if snapshot["state"] != "live" {
-        return Err("bound Antigravity core terminal is not live; refusing reconciliation".into());
-    }
-    if snapshot["reported"] != true {
-        return Err(
-            "bound Antigravity core terminal has no native status report; refusing reconciliation"
-                .into(),
-        );
-    }
-    require_core_reported_state(snapshot["status"]["state"].as_str())
-}
-
-fn require_core_reported_state(state: Option<&str>) -> Result<String> {
-    match state {
-        Some(idle @ ("idle" | "done")) => Ok(idle.into()),
-        Some("working") => {
-            Err("bound Antigravity core terminal reports working; refusing reconciliation".into())
-        }
-        Some("blocked") => {
-            Err("bound Antigravity core terminal reports blocked; refusing reconciliation".into())
-        }
-        _ => {
-            Err("bound Antigravity core terminal state is unknown; refusing reconciliation".into())
-        }
-    }
-}
-
-fn require_tui_not_working(
-    registry: &Path,
-    recipient: &Member,
-    session: &str,
-    snapshot: &Value,
-) -> Result<String> {
-    if snapshot["screen_detection_skipped"] == true {
-        return require_tui_native_state(snapshot);
-    }
-    let event = journal::latest_native_event(registry, &recipient.context.instance, session)?
-        .ok_or(
-            "Antigravity TUI state is unknown (no native Hook event); refusing reconciliation",
-        )?;
-    require_idle_stop_event(&event)?;
-    Ok("hook-idle".into())
-}
-
-fn require_tui_native_state(snapshot: &Value) -> Result<String> {
-    match snapshot["agent_status"].as_str() {
-        Some(state @ ("idle" | "done")) => Ok(state.into()),
-        Some("working" | "blocked") => Err(
-            "bound Antigravity TUI agent reports working or blocked; refusing reconciliation"
-                .into(),
-        ),
-        _ => Err("bound Antigravity TUI agent state is unknown; refusing reconciliation".into()),
-    }
 }
 
 fn require_idle_stop_event(event: &journal::Event) -> Result<()> {

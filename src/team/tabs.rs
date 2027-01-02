@@ -1,6 +1,6 @@
 //! Owned Herdr App tab naming for `runtime = "core"` teams via CAS `doc.set("herdr-app")`.
 use super::{Team, launch_root, load};
-use crate::{Result, config::Runtime, failure::NativeFailure, record::Record};
+use crate::{Result, failure::NativeFailure, record::Record};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
@@ -36,7 +36,7 @@ pub(super) fn rename_selected(
     selected: &[&str],
     rpc: &mut impl FnMut(&str, Value) -> Result<Value>,
 ) -> Result<Value> {
-    if team.runtime != Runtime::Core {
+    if !team.adapter().supports_tab_rename() {
         return Err("team rename-tabs needs runtime=core".into());
     }
     let app = team.app()?;
@@ -52,7 +52,7 @@ pub(super) fn cli(args: &[String]) -> Result<Value> {
     };
     let dir = Path::new(dir);
     let team = load(dir)?;
-    if team.runtime != Runtime::Core {
+    if !team.adapter().supports_tab_rename() {
         return Err("team rename-tabs needs runtime=core".into());
     }
     let app = team.app()?;
@@ -69,7 +69,7 @@ pub(super) fn cli(args: &[String]) -> Result<Value> {
 /// Best-effort owned tab naming after `team bind` on core; never fails the bind itself.
 pub(super) fn best_effort_for_roles(dir: &Path, roles: &[&str]) {
     let Ok(team) = load(dir) else { return };
-    if team.runtime != Runtime::Core {
+    if !team.adapter().supports_tab_rename() {
         return;
     }
     if let Ok(app) = team.app() {
@@ -114,7 +114,7 @@ fn role_target(dir: &Path, role: &str) -> Result<Option<TabTarget>> {
         return Ok(None);
     }
     let record = Record::load(&root)?;
-    let (Some(handle), Some(app)) = (record.handle.as_deref(), record.config.app.as_ref()) else {
+    let (Some(handle), Some(app)) = (record.handle.as_deref(), record.config.core_app()) else {
         return Ok(None);
     };
     if record.phase.is_stopped() {

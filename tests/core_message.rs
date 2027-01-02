@@ -78,7 +78,7 @@ fn native_socket_protocol_delivers_both_directions_without_cli_autostart_or_stat
     let fixture = Fixture::new();
     let binding = fixture.bind();
     assert_eq!(binding.config.runtime, crewmoor::config::Runtime::Core);
-    assert!(binding.worker.terminal_id.is_none());
+    assert!(binding.worker.tui_terminal_id().is_none());
     let original = request();
     let receipt = message::send(&binding, &original, &Native).unwrap();
     assert_eq!(receipt.transport, "accepted");
@@ -376,7 +376,7 @@ fn core_binding_needs_local_address_session_association_and_real_executable() {
     let original = serde_json::to_value(&fixture.config).unwrap();
     for (field, value) in [("core_id", json!(null)), ("core_version", json!(null))] {
         let mut config = original.clone();
-        config[field] = value;
+        config["host_spec"][field] = value;
         assert!(Binding::bind(serde_json::from_value(config).unwrap(), &Native).is_err());
     }
     for (field, value) in [

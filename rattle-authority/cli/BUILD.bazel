@@ -8,6 +8,7 @@ rattle_binary(
     whole_program = True,
     visibility = ["//visibility:public"],
     deps = [
+        "//capability_matrix",
         "//journal_repair",
         "//lifecycle",
         "//message_protocol",

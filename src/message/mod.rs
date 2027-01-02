@@ -36,8 +36,13 @@ pub use verify_handoff::{
 /// Prefix of every send error raised after the native prompt call was made.
 pub const SUBMISSION_UNCONFIRMED: &str = "message submission unconfirmed";
 
-use crate::{Result, feedback::model::identifier, native::strings};
+use crate::{Result, feedback::model::identifier};
 use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_argument_size(text: &str) -> Result<()> {
+    size::linux_argument(text)
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -183,8 +188,7 @@ fn route<'a>(
     if sender.context.instance == recipient.context.instance {
         return Err("message must address the other bound role".into());
     }
-    binding.guard()?;
-    core::instance(&binding.config, transport)?;
+    binding.adapter().guard_binding(binding, transport)?;
     binding.check(sender, transport)?;
     binding.check(recipient, transport)?;
     binding.guard()?;
@@ -208,8 +212,7 @@ fn route_halt<'a>(
 /// Container instance and the dispatcher's own Hook session and location; sender not checked.
 fn dispatcher_only<'a>(binding: &'a Binding, transport: &impl Transport) -> Result<&'a Member> {
     let recipient = &binding.dispatcher;
-    binding.guard()?;
-    core::instance(&binding.config, transport)?;
+    binding.adapter().guard_binding(binding, transport)?;
     binding.check(recipient, transport)?;
     binding.guard()?;
     Ok(recipient)
@@ -354,15 +357,8 @@ fn send_terminal<'a>(
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
     validate_terminal_text(text)?;
-    #[cfg(target_os = "linux")]
-    if binding.config.runtime == crate::config::Runtime::Tui {
-        size::linux_argument(text)?;
-    }
-    let args = match binding.config.runtime {
-        crate::config::Runtime::Tui => strings(&["agent", "prompt", &recipient.handle, text]),
-        crate::config::Runtime::Core => strings(&["send", &recipient.handle, text]),
-    };
-    let result = transport.call(&binding.config, &args);
+    let args = binding.adapter().prepare_deliver_args(recipient, text)?;
+    let result = binding.adapter().deliver(binding, &args, transport);
     let native_turn = submission(binding, recipient, result, is_halt, transport)?;
     Ok(Receipt {
         envelope,
@@ -403,26 +399,17 @@ fn send_opencode<'a>(
         handoff_verification: None,
     })
 }
-fn recheck_bound(binding: &Binding, is_halt: bool, transport: &impl Transport) -> Result<()> {
+pub(crate) fn recheck_bound(
+    binding: &Binding,
+    is_halt: bool,
+    transport: &impl Transport,
+) -> Result<()> {
     binding.guard()?;
     binding.check(&binding.dispatcher, transport)?;
     if !is_halt {
         binding.check(&binding.worker, transport)?;
     }
     binding.guard()
-}
-fn tui_submitted(
-    binding: &Binding,
-    recipient: &Member,
-    value: &serde_json::Value,
-    is_halt: bool,
-    transport: &impl Transport,
-) -> Result<()> {
-    if value["type"] != "agent_prompted" {
-        return Err("missing native prompt acceptance".into());
-    }
-    binding.verify(recipient, &value["agent"])?;
-    recheck_bound(binding, is_halt, transport)
 }
 fn pre_write_refusal(error: &(dyn std::error::Error + 'static)) -> Option<String> {
     let native = error.downcast_ref::<crate::failure::NativeFailure>()?;
@@ -433,7 +420,7 @@ fn pre_write_refusal(error: &(dyn std::error::Error + 'static)) -> Option<String
     }
 }
 fn pre_submit_kind(
-    runtime: &crate::config::Runtime,
+    adapter: crate::host::HostAdapter,
     error: &(dyn std::error::Error + 'static),
     has_pre_write_refusal: bool,
 ) -> Option<&'static str> {
@@ -443,12 +430,9 @@ fn pre_submit_kind(
     if error.is::<crate::transport::SpawnError>() {
         return Some("spawn_failed");
     }
-    if *runtime == crate::config::Runtime::Core {
-        return core_pre_submit_kind(error);
-    }
-    None
+    adapter.pre_submit_error_kind(error)
 }
-pub(super) fn core_pre_submit_kind(
+pub(crate) fn core_pre_submit_kind(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<&'static str> {
     if error.is::<crate::app::PostWriteError>() {
@@ -484,29 +468,18 @@ fn submission(
         Err(error) if is_not_started(error.as_ref()) => return Err(error),
         Err(error) => {
             let refusal = pre_write_refusal(error.as_ref());
-            let kind = pre_submit_kind(&binding.config.runtime, error.as_ref(), refusal.is_some());
+            let kind = pre_submit_kind(binding.adapter(), error.as_ref(), refusal.is_some());
             return Err(unconfirmed_error(error.as_ref(), refusal, kind));
         }
         Ok(value) => value,
     };
-    verify_submission(binding, recipient, &value, is_halt, transport)
+    binding
+        .adapter()
+        .verify_prompt_submission(binding, recipient, &value, is_halt, transport)
         .map_err(|error| unconfirmed_error(error.as_ref(), None, None))
 }
 fn is_not_started(error: &(dyn std::error::Error + 'static)) -> bool {
     error.is::<NotStarted>() || error.is::<CoreTimeoutConfigError>()
-}
-fn verify_submission(
-    binding: &Binding,
-    recipient: &Member,
-    value: &serde_json::Value,
-    is_halt: bool,
-    transport: &impl Transport,
-) -> Result<Option<u64>> {
-    if binding.config.runtime == crate::config::Runtime::Core {
-        return core::submitted(binding, value, is_halt, transport).map(Some);
-    }
-    tui_submitted(binding, recipient, value, is_halt, transport)?;
-    Ok(None)
 }
 fn unconfirmed_error(
     error: &(dyn std::error::Error + 'static),
@@ -520,4 +493,162 @@ fn unconfirmed_error(
         pre_write_refusal,
         pre_submit_kind,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{AgentKind, CURRENT_SCHEMA_VERSION, Runtime},
+        feedback,
+        host::spec::{HostBindingState, HostMemberState, HostMessageConfig},
+    };
+    use serde_json::{Value, json};
+    use std::{
+        cell::Cell,
+        fs,
+        os::unix::{fs::MetadataExt, net::UnixListener},
+    };
+
+    struct CountPromptTransport(Cell<usize>);
+    impl Transport for CountPromptTransport {
+        fn call(&self, _config: &Config, args: &[String]) -> Result<Value> {
+            if args.first().map(String::as_str) == Some("agent")
+                && args.get(1).map(String::as_str) == Some("prompt")
+            {
+                self.0.set(self.0.get() + 1);
+                return Err("oversized TUI message must never reach prompt transport".into());
+            }
+            let pane = args.get(2).map(String::as_str).unwrap_or("");
+            let (session, term) = if pane == "w9:p-lead" {
+                ("s-lead", "term-lead")
+            } else {
+                ("s-worker", "term-worker")
+            };
+            Ok(json!({
+                "agent": {
+                    "agent": "codex",
+                    "pane_id": pane,
+                    "terminal_id": term,
+                    "workspace_id": "w9",
+                    "agent_session": {"kind": "id", "value": session}
+                }
+            }))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversized_tui_send_fails_pre_submit_without_submission_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let sock = base.join("host.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        let meta = fs::metadata(&sock).unwrap();
+        let reg = base.join("reg");
+        let disp = register_peer(&reg, &base, "lead", "s-lead");
+        let work = register_peer(&reg, &base, "worker", "s-worker");
+        let binding = build_tui_binding(&base, &sock, &reg, &meta, disp, work);
+        let msg = Message {
+            id: "m-oversize".into(),
+            from: "lead".into(),
+            to: "worker".into(),
+            reply_to: None,
+            content: "notice".into(),
+            handoff: None,
+        };
+        let huge_fact = json!({"payload": "x".repeat(132_000)});
+        let transport = CountPromptTransport(Cell::new(0));
+        let err = send_feedback(&binding, &msg, &huge_fact, false, &transport).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("nothing submitted"), "{text}");
+        assert!(!text.contains(SUBMISSION_UNCONFIRMED), "{text}");
+        assert!(!err.is::<SubmissionError>());
+        assert_eq!(transport.0.get(), 0);
+    }
+
+    fn register_peer(
+        reg: &std::path::Path,
+        cwd: &std::path::Path,
+        role: &str,
+        sess: &str,
+    ) -> feedback::Context {
+        feedback::register(
+            reg,
+            feedback::Registration {
+                team: "alpha".into(),
+                role: role.into(),
+                task: "issue-153".into(),
+                cwd: cwd.to_path_buf(),
+                agent: AgentKind::Codex,
+                agent_version: None,
+                evidence: feedback::Evidence::Synthetic,
+                native_session_id: Some(sess.into()),
+            },
+        )
+        .unwrap()
+    }
+
+    fn build_tui_binding(
+        base: &std::path::Path,
+        sock: &std::path::Path,
+        reg: &std::path::Path,
+        meta: &fs::Metadata,
+        disp: feedback::Context,
+        work: feedback::Context,
+    ) -> Binding {
+        let disp_inst = disp.instance.clone();
+        let work_inst = work.instance.clone();
+        Binding {
+            schema_version: Some(CURRENT_SCHEMA_VERSION),
+            team: "alpha".into(),
+            host_binding: HostBindingState::HerdrTui {
+                socket_device: meta.dev(),
+                socket_inode: meta.ino(),
+            },
+            config: Config {
+                runtime: Runtime::Tui,
+                runtime_binary: base.join("herdr"),
+                socket: sock.to_path_buf(),
+                feedback_registry: reg.to_path_buf(),
+                team_config: None,
+                worker_constraint: None,
+                host_spec: Some(HostMessageConfig::HerdrTui {}),
+                dispatcher: Peer {
+                    instance: disp_inst,
+                    handle: "w9:p-lead".into(),
+                    agent_executable: None,
+                    launch: None,
+                },
+                worker: Peer {
+                    instance: work_inst,
+                    handle: "w9:p-worker".into(),
+                    agent_executable: None,
+                    launch: None,
+                },
+            },
+            dispatcher: Member {
+                context: disp,
+                handle: "w9:p-lead".into(),
+                native_session: Some("s-lead".into()),
+                opencode: None,
+                host_member: HostMemberState::HerdrTui {
+                    terminal_id: Some("term-lead".into()),
+                    workspace_id: Some("w9".into()),
+                    process: None,
+                },
+            },
+            worker: Member {
+                context: work,
+                handle: "w9:p-worker".into(),
+                native_session: Some("s-worker".into()),
+                opencode: None,
+                host_member: HostMemberState::HerdrTui {
+                    terminal_id: Some("term-worker".into()),
+                    workspace_id: Some("w9".into()),
+                    process: None,
+                },
+            },
+        }
+    }
 }
