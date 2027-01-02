@@ -228,6 +228,7 @@ fn sample_core_team(base: &Path, bin: &Path, name: &str) -> team::Team {
         feedback_registry: base.join("reg"),
         evidence: feedback::Evidence::Synthetic,
         dispatcher: "lead".into(),
+        escalation_sink: None,
         roles: vec![
             sample_role("lead", base, bin),
             sample_role("worker", base, bin),
@@ -685,6 +686,8 @@ fn compact_failure_classification_and_send_outcome_bijection() {
         reply_to: None,
         content: "hello".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let unconf = message::format_send_error(&msg, "failed; do not automatically resend");
     assert!(unconf.contains("结果未确认"), "{unconf}");

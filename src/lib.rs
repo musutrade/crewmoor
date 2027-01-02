@@ -6,6 +6,7 @@ pub mod config;
 pub mod core;
 pub mod decisions;
 pub mod engine;
+pub mod escalation;
 pub mod failure;
 pub mod feedback;
 pub(crate) mod fs_util;

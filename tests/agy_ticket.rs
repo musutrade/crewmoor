@@ -183,6 +183,8 @@ fn request(id: &str) -> Message {
         reply_to: None,
         content: format!("synthetic business body {id}"),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     }
 }
 
@@ -857,6 +859,8 @@ fn first_input_ticket_on_switched_root_records_rejection_and_blocks_sends() {
         reply_to: None,
         content: "must not send after root switch".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     assert!(message::send(&fixture.binding, &outgoing, &Clock::new(10, 600_000)).is_err());
 }
@@ -908,6 +912,8 @@ fn root_switch_ticket_halts_even_when_journal_lock_is_held() {
         reply_to: None,
         content: "must not send after locked root switch".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     assert!(message::send(&fixture.binding, &outgoing, &Clock::new(10, 600_000)).is_err());
 }
@@ -1187,6 +1193,8 @@ fn tui_antigravity_reply_injects_roles_full_reply_to_and_verbatim_body_once() {
         reply_to: Some("req-tui-42".into()),
         content: "中文回复\n```rust\nlet p = \"a\\\\b\";\n```\n含\x1b[201~原文".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let receipt = message::send(&fixture.binding, &reply, &transport).unwrap();
     assert_eq!(receipt.transport, "hook-injected");

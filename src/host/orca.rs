@@ -98,7 +98,7 @@ fn capabilities_with_host(agent: &AgentKind, old_host: bool) -> CapabilityMatrix
     } else {
         ContextMeter::Unknown
     };
-    let intake_idempotency = if old_host {
+    let intake_idempotency = if old_host || *agent == AgentKind::OpenCode {
         IntakeIdempotency::AtMostOnce
     } else {
         IntakeIdempotency::ReceiverDedup
@@ -561,6 +561,14 @@ pub(super) fn prepare_binding_endpoint(
         environment: env,
         runtime_id: Some(runtime_id),
     })
+}
+
+/// Query live Orca runtime status to check whether the active host is `old-host`
+/// (lacking `terminal.prompt-delivery.v1`).
+pub fn is_live_old_host(config: &message::Config, transport_impl: &impl Transport) -> Result<bool> {
+    let status = transport_impl.call(config, &status_args(config.orca_environment()))?;
+    let (_, old_host) = parse_status_identity(&status)?;
+    Ok(old_host)
 }
 
 pub(super) fn verify_instance(
@@ -1428,7 +1436,12 @@ mod tests {
             assert_eq!(modern.idle_gate, IdleGate::HookOnly);
             assert_eq!(modern.endpoint_identity, EndpointIdentity::RuntimeHandle);
             assert_eq!(modern.tool_policy_host, ToolPolicyHost::FailClosed);
-            assert_eq!(modern.intake_idempotency, IntakeIdempotency::ReceiverDedup);
+            let expected_idemp = if agent == AgentKind::OpenCode {
+                IntakeIdempotency::AtMostOnce
+            } else {
+                IntakeIdempotency::ReceiverDedup
+            };
+            assert_eq!(modern.intake_idempotency, expected_idemp);
             assert!(!modern.has_delivery_hold_window);
             assert!(!modern.supports_native_working_report);
             assert_eq!(

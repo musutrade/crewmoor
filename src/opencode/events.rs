@@ -180,6 +180,7 @@ fn append_and_enqueue(
 ) -> Result<()> {
     match journal::record(registry, context, event, false) {
         Ok(Appended::Recorded(recorded)) => {
+            emit_opencode_blocking_escalation(registry, context, &recorded);
             if forward {
                 enqueue_forward(registry, context, recorded, forward_tx);
             }
@@ -195,6 +196,50 @@ fn append_and_enqueue(
         }
         Err(error) => Err(error),
     }
+}
+
+fn emit_opencode_blocking_escalation(registry: &Path, context: &Context, event: &Event) {
+    let Some(kind) = blocking_escalation_kind(&event.event) else {
+        return;
+    };
+    let event_id = opencode_event_item_id(&event.native).unwrap_or("event");
+    let role = context.registration.role.clone();
+    let input = crate::escalation::RaiseInput {
+        team: context.registration.team.clone(),
+        kind,
+        dedup_key: format!("{}:{}:{event_id}", kind, context.instance),
+        role: role.clone(),
+        instance: Some(context.instance.clone()),
+        message_id: None,
+        summary: format!(
+            "OpenCode {} requires intervention on role {role}",
+            event.event
+        ),
+        detail: event.native.clone(),
+    };
+    crate::escalation::emit_for_worker_instance(registry, &context.instance, input);
+}
+
+fn blocking_escalation_kind(event_name: &str) -> Option<crate::escalation::EscalationKind> {
+    if event_name.ends_with(".replied") || event_name.ends_with(".cancelled") {
+        return None;
+    }
+    if event_name.starts_with("permission.") {
+        return Some(crate::escalation::EscalationKind::OpencodePermission);
+    }
+    if event_name.starts_with("form.") {
+        return Some(crate::escalation::EscalationKind::OpencodeForm);
+    }
+    None
+}
+
+fn opencode_event_item_id(native: &Value) -> Option<&str> {
+    native
+        .pointer("/data/id")
+        .or_else(|| native.pointer("/data/form/id"))
+        .or_else(|| native.pointer("/id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 fn is_transient_lock_error(error: &(dyn std::error::Error + 'static)) -> bool {

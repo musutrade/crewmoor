@@ -706,6 +706,8 @@ fn halt_send_keeps_the_fixed_worker_to_dispatcher_direction() {
         reply_to: None,
         content: "halt".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     for (from, to) in [
         ("outsider", "dispatcher"),
@@ -1469,6 +1471,8 @@ fn render_system_sample(event: &str, fact: Value) -> String {
         reply_to: None,
         content: event.into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let envelope = crewmoor::message::Envelope {
         team: "demo",

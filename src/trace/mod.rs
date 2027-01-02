@@ -37,6 +37,7 @@ pub struct TraceReport {
     pub agent_state: &'static str,
     pub note: &'static str,
     pub incomplete: bool,
+    pub pending_escalations: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub roles: Vec<TraceRoleSummary>,
@@ -184,6 +185,7 @@ pub fn trace_team(team_dir: &Path, sanitize: bool) -> Result<TraceReport> {
         roles.push(collector.collect_role(team_dir, &team, &spec.role));
     }
     collector.collect_all_feedback(&team.feedback_registry);
+    let pending_escalations = collector.collect_escalations(team_dir);
     sort_and_number_events(&mut collector.events);
     let chains = build_causal_chains(&collector.events);
     Ok(TraceReport {
@@ -197,6 +199,7 @@ pub fn trace_team(team_dir: &Path, sanitize: bool) -> Result<TraceReport> {
         agent_state: "unknown",
         note: TRACE_NOTE,
         incomplete: !collector.warnings.is_empty(),
+        pending_escalations,
         warnings: collector.warnings,
         roles,
         chains,
@@ -206,8 +209,13 @@ pub fn trace_team(team_dir: &Path, sanitize: bool) -> Result<TraceReport> {
 
 /// Formats a [`TraceReport`] as a concise monotonic human-readable timeline for `--compact`.
 pub fn format_trace_compact(report: &TraceReport) -> String {
+    let esc_tag = if report.pending_escalations > 0 {
+        format!(" · 待审升级={}", report.pending_escalations)
+    } else {
+        String::new()
+    };
     let mut lines = vec![format!(
-        "团队 {} · 因果时间线（{} 条事件 · {} 条消息链 · 业务完成={} · Agent状态={}）",
+        "团队 {} · 因果时间线（{} 条事件 · {} 条消息链{esc_tag} · 业务完成={} · Agent状态={}）",
         report.team,
         report.events.len(),
         report.chains.len(),

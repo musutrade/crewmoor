@@ -2,10 +2,11 @@ use super::{Binding, Message, Native};
 use crate::{Result, feedback::model::write_new};
 use std::{fs, io::Read, path::Path};
 
-const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) [--verify-handoff] | query [--compact|--json] [--] BINDING MESSAGE_ID | reconcile [--compact|--json] [--] BINDING MESSAGE_ID | verify-handoff [--compact|--json] [--fail-on-mismatch] (MESSAGE|-) | source BINDING TEAM_DIR";
+const USAGE: &str = "usage: crewmoor message bind CONFIG NEW_BINDING | send [--compact|--json] BINDING (MESSAGE|-) [--verify-handoff] [--reply-by EPOCH_MS|--reply-by-secs SECS] [--sla-hint TEXT] | resend [--compact|--json] BINDING (MESSAGE|-) | query [--compact|--json] [--] BINDING MESSAGE_ID | reconcile [--compact|--json] [--] BINDING MESSAGE_ID | verify-handoff [--compact|--json] [--fail-on-mismatch] (MESSAGE|-) | source BINDING TEAM_DIR";
 /// Upper bound on raw stdin JSON bytes; accommodates a worst-case `\uXXXX`-escaped
 /// 16,384-byte UTF-8 `content` plus metadata while preventing unbounded memory reads.
 const MAX_STDIN_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_REPLY_BY_SECS: u64 = 7 * 24 * 60 * 60;
 
 pub fn cli(args: &[String]) -> Result<()> {
     if crate::engine::print_help(args, USAGE) {
@@ -18,6 +19,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Result<()> {
     match cmd {
         "bind" => bind_args(rest),
         "send" => send_args(rest),
+        "resend" => resend_args(rest),
         "query" => query_args(rest),
         "reconcile" => reconcile_args(rest),
         "verify-handoff" => verify_handoff_args(rest),
@@ -37,33 +39,138 @@ fn source_args(args: &[String]) -> Result<()> {
     };
     source(binding, dir)
 }
+#[derive(Default)]
+struct SendCliOpts<'a> {
+    mode: Option<bool>,
+    verify: bool,
+    reply_by: Option<u64>,
+    reply_by_secs: Option<u64>,
+    sla_hint: Option<String>,
+    positional: Vec<&'a str>,
+}
+
 fn send_args(args: &[String]) -> Result<()> {
+    let mut opts = SendCliOpts::default();
+    let mut idx = 0;
+    while idx < args.len() {
+        idx += feed_send_slice(&args[idx..], &mut opts)?;
+    }
+    let [binding, message] = opts.positional.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let resolved_reply_by = resolve_reply_by(opts.reply_by, opts.reply_by_secs)?;
+    send(
+        binding,
+        message,
+        opts.mode.unwrap_or(false),
+        opts.verify,
+        resolved_reply_by,
+        opts.sla_hint,
+    )
+}
+
+fn feed_send_slice<'a>(slice: &'a [String], opts: &mut SendCliOpts<'a>) -> Result<usize> {
+    let arg = slice[0].as_str();
+    if let Some(compact) = send_format_flag(arg) {
+        return set_format_mode(&mut opts.mode, compact, "send").map(|()| 1);
+    }
+    if let Some(step) = feed_send_value_opt(slice, opts)? {
+        return Ok(step);
+    }
+    feed_send_flag_or_pos(arg, opts)
+}
+
+fn feed_send_value_opt(slice: &[String], opts: &mut SendCliOpts<'_>) -> Result<Option<usize>> {
+    match slice[0].as_str() {
+        "--reply-by" => take_u64_opt(slice, &mut opts.reply_by, "--reply-by").map(Some),
+        "--reply-by-secs" => {
+            take_u64_opt(slice, &mut opts.reply_by_secs, "--reply-by-secs").map(Some)
+        }
+        "--sla-hint" => take_str_opt(slice, &mut opts.sla_hint, "--sla-hint").map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn feed_send_flag_or_pos<'a>(arg: &'a str, opts: &mut SendCliOpts<'a>) -> Result<usize> {
+    if arg == "--verify-handoff" {
+        opts.verify = true;
+        return Ok(1);
+    }
+    if arg != "-" && arg.starts_with('-') {
+        return Err(format!("unknown send option: {arg}").into());
+    }
+    opts.positional.push(arg);
+    Ok(1)
+}
+
+fn take_u64_opt(slice: &[String], slot: &mut Option<u64>, flag: &str) -> Result<usize> {
+    let raw = slice
+        .get(1)
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    if slot.is_some() {
+        return Err(format!("duplicate option {flag}").into());
+    }
+    let parsed: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid integer for {flag}: {raw}"))?;
+    *slot = Some(parsed);
+    Ok(2)
+}
+
+fn take_str_opt(slice: &[String], slot: &mut Option<String>, flag: &str) -> Result<usize> {
+    let raw = slice
+        .get(1)
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    if slot.is_some() {
+        return Err(format!("duplicate option {flag}").into());
+    }
+    *slot = Some(raw.clone());
+    Ok(2)
+}
+
+fn resolve_reply_by(reply_by: Option<u64>, reply_by_secs: Option<u64>) -> Result<Option<u64>> {
+    match (reply_by, reply_by_secs) {
+        (Some(_), Some(_)) => Err("use either --reply-by or --reply-by-secs, not both".into()),
+        (Some(0), None) => Err("--reply-by must be a positive epoch millisecond timestamp".into()),
+        (Some(ms), None) => Ok(Some(ms)),
+        (None, Some(secs)) => resolve_relative_reply_by(secs).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+fn resolve_relative_reply_by(secs: u64) -> Result<u64> {
+    if secs == 0 || secs > MAX_REPLY_BY_SECS {
+        return Err(format!("--reply-by-secs must be in 1..={MAX_REPLY_BY_SECS}").into());
+    }
+    let now = super::dedup::now_ms()?;
+    Ok(now.saturating_add(secs.saturating_mul(1000)))
+}
+
+fn resend_args(args: &[String]) -> Result<()> {
+    let (compact, binding_path, message_src) = parse_resend_args(args)?;
+    let path = Path::new(binding_path);
+    let binding = super::receipt::load_binding_readonly(path)?;
+    let message = read_message(message_src)?;
+    let result = super::resend::resend(path, &binding, &message, &Native);
+    emit_send(&message, result, compact)
+}
+
+fn parse_resend_args(args: &[String]) -> Result<(bool, &str, &str)> {
     let mut mode: Option<bool> = None;
-    let mut verify = false;
     let mut positional: Vec<&str> = Vec::new();
     for arg in args {
-        feed_send_arg(arg, &mut mode, &mut verify, &mut positional)?;
+        if let Some(compact) = send_format_flag(arg) {
+            set_format_mode(&mut mode, compact, "resend")?;
+        } else if arg != "-" && arg.starts_with('-') {
+            return Err(format!("unknown resend option: {arg}").into());
+        } else {
+            positional.push(arg);
+        }
     }
     let [binding, message] = positional.as_slice() else {
         return Err(USAGE.into());
     };
-    send(binding, message, mode.unwrap_or(false), verify)
-}
-fn feed_send_arg<'a>(
-    arg: &'a str,
-    mode: &mut Option<bool>,
-    verify: &mut bool,
-    positional: &mut Vec<&'a str>,
-) -> Result<()> {
-    if let Some(compact) = send_format_flag(arg) {
-        return set_format_mode(mode, compact, "send");
-    }
-    if arg == "--verify-handoff" {
-        *verify = true;
-        return Ok(());
-    }
-    positional.push(arg);
-    Ok(())
+    Ok((mode.unwrap_or(false), binding, message))
 }
 fn send_format_flag(flag: &str) -> Option<bool> {
     match flag {
@@ -80,15 +187,38 @@ fn bind(config: &str, binding: &str) -> Result<()> {
     write_new(binding, &serde_json::to_vec_pretty(&result)?)?;
     print(&result)
 }
-fn send(binding_path: &str, message: &str, compact: bool, verify: bool) -> Result<()> {
+fn send(
+    binding_path: &str,
+    message: &str,
+    compact: bool,
+    verify: bool,
+    cli_reply_by: Option<u64>,
+    cli_sla_hint: Option<String>,
+) -> Result<()> {
     let path = Path::new(binding_path);
     let binding = super::receipt::load_binding_readonly(path)?;
-    let message = read_message(message)?;
+    let mut message = read_message(message)?;
+    apply_liveness_overrides(&mut message, cli_reply_by, cli_sla_hint)?;
     if verify {
         require_verified_handoff(&binding, &message)?;
     }
     let result = super::send_with_receipts(path, &binding, &message, &Native);
     emit_send(&message, result, compact)
+}
+
+fn apply_liveness_overrides(
+    message: &mut Message,
+    cli_reply_by: Option<u64>,
+    cli_sla_hint: Option<String>,
+) -> Result<()> {
+    if let Some(ms) = cli_reply_by {
+        message.reply_by = Some(ms);
+    }
+    if let Some(hint) = cli_sla_hint {
+        super::validate_sla_hint(&hint)?;
+        message.sla_hint = Some(hint);
+    }
+    Ok(())
 }
 fn require_verified_handoff(binding: &Binding, message: &Message) -> Result<()> {
     let report = super::verify_message_handoff_with_binding(binding, message)?;

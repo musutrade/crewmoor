@@ -3,6 +3,7 @@
 use super::{CausalChain, RoleInstance, TraceEvent, TraceRoleSummary};
 use crate::{
     Result,
+    escalation::{AckRecord, EscalationEntry, EscalationRecord, SinkResultRecord},
     feedback::{Context, Event, journal},
     message::{DeliveryStatus, ReceiptRecord},
     record::Record,
@@ -163,6 +164,48 @@ impl Collector {
             .collect();
         for (role, instance, generation) in list {
             self.collect_instance_events(registry, &role, &instance, generation);
+        }
+    }
+
+    pub(super) fn collect_escalations(&mut self, team_dir: &Path) -> usize {
+        let path = crate::escalation::log_path(team_dir);
+        let parsed: Vec<EscalationEntry> =
+            self.scan_jsonl_lines(&path, "escalation log", "escalation");
+        let mut open = BTreeSet::new();
+        let mut roles = BTreeMap::new();
+        for entry in parsed {
+            self.push_escalation_entry(entry, &mut open, &mut roles);
+        }
+        open.len()
+    }
+
+    fn push_escalation_entry(
+        &mut self,
+        entry: EscalationEntry,
+        open: &mut BTreeSet<String>,
+        roles: &mut BTreeMap<String, String>,
+    ) {
+        match entry {
+            EscalationEntry::Raised(rec) => {
+                open.insert(rec.escalation_id.clone());
+                roles.insert(rec.escalation_id.clone(), rec.role.clone());
+                self.events
+                    .push(escalation_raised_event(&rec, self.sanitize));
+            }
+            EscalationEntry::Acked(ack) => {
+                open.remove(&ack.escalation_id);
+                let role = roles
+                    .get(&ack.escalation_id)
+                    .map_or("operator", String::as_str);
+                self.events
+                    .push(escalation_acked_event(&ack, role, self.sanitize));
+            }
+            EscalationEntry::SinkResult(res) => {
+                let role = roles
+                    .get(&res.escalation_id)
+                    .map_or("operator", String::as_str);
+                self.events.push(escalation_sink_event(&res, role));
+            }
         }
     }
 
@@ -344,6 +387,93 @@ fn feedback_to_trace_event(
         event_name: Some(ev.event.clone()),
         detail,
         phase_rank: 2,
+    }
+}
+
+fn escalation_raised_event(rec: &EscalationRecord, sanitize: bool) -> TraceEvent {
+    let summary = if sanitize {
+        "<redacted-summary>"
+    } else {
+        rec.summary.as_str()
+    };
+    let detail = format!(
+        "{} [{}] {} | {summary}",
+        rec.escalation_id, rec.kind, rec.role
+    );
+    TraceEvent {
+        seq: 0,
+        timestamp_ms: rec.recorded_ms,
+        kind: "escalation_raised",
+        role: rec.role.clone(),
+        instance: rec
+            .instance
+            .as_deref()
+            .map(|i| redact_instance(i, sanitize)),
+        generation: None,
+        message_id: rec.message_id.clone(),
+        reply_to: None,
+        causal_parent: rec.message_id.clone(),
+        delivery: None,
+        transport: None,
+        failure_kind: None,
+        handoff_kind: None,
+        handoff_verdict: None,
+        handoff_verification: None,
+        event_name: Some(rec.kind.as_str().into()),
+        detail,
+        phase_rank: 5,
+    }
+}
+
+fn escalation_acked_event(ack: &AckRecord, role: &str, sanitize: bool) -> TraceEvent {
+    let note_part = match ack.note.as_deref() {
+        Some(_) if sanitize => " <redacted-note>".to_owned(),
+        Some(note) => format!(" {note}"),
+        None => String::new(),
+    };
+    TraceEvent {
+        seq: 0,
+        timestamp_ms: ack.acked_ms,
+        kind: "escalation_acked",
+        role: role.to_owned(),
+        instance: None,
+        generation: None,
+        message_id: None,
+        reply_to: None,
+        causal_parent: Some(ack.escalation_id.clone()),
+        delivery: None,
+        transport: None,
+        failure_kind: None,
+        handoff_kind: None,
+        handoff_verdict: None,
+        handoff_verification: None,
+        event_name: Some("escalation_ack".into()),
+        detail: format!("{} acked by {}{note_part}", ack.escalation_id, ack.actor),
+        phase_rank: 6,
+    }
+}
+
+fn escalation_sink_event(res: &SinkResultRecord, role: &str) -> TraceEvent {
+    let detail = format!("{} sink={}", res.escalation_id, res.status.as_str());
+    TraceEvent {
+        seq: 0,
+        timestamp_ms: res.attempted_ms,
+        kind: "escalation_sink",
+        role: role.to_owned(),
+        instance: None,
+        generation: None,
+        message_id: None,
+        reply_to: None,
+        causal_parent: Some(res.escalation_id.clone()),
+        delivery: None,
+        transport: None,
+        failure_kind: None,
+        handoff_kind: None,
+        handoff_verdict: None,
+        handoff_verification: None,
+        event_name: Some(res.status.as_str().into()),
+        detail,
+        phase_rank: 5,
     }
 }
 

@@ -44,6 +44,8 @@ pub(super) fn forward_hook_event(
         reply_to: None,
         content,
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let delivery = message::send_feedback(binding, &message, &fact, is_halt, transport)?;
     Ok(json!({"forwarded":true,"halt":is_halt,"delivery":delivery}))

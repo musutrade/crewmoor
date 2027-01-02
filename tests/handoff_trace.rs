@@ -141,6 +141,8 @@ fn sample_message(claim: Option<HandoffClaim>) -> Message {
         reply_to: Some("req-001".into()),
         content: "Dev handoff complete.".into(),
         handoff: claim,
+        reply_by: None,
+        sla_hint: None,
     }
 }
 
@@ -189,6 +191,8 @@ fn typed_handoff_schema_is_backward_compatible_and_isolated_from_system_notices(
         native_turn: None,
         native_prompt: None,
         handoff_verification: Some(verification),
+        orca_request_id: None,
+        orca_old_host: false,
     };
     assert!(format_receipt(&receipt).contains("交接验真=verified"));
 
@@ -713,6 +717,7 @@ fn populate_trace_fixture(base: &Path, team_dir: &Path, reg: &Path) -> TraceFixt
         feedback_registry: reg.to_path_buf(),
         evidence: feedback::Evidence::Synthetic,
         dispatcher: "lead".into(),
+        escalation_sink: None,
         roles: vec![
             make_role("lead", base, &bin),
             make_role("worker", base, &bin),

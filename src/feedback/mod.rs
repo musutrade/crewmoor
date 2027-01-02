@@ -204,6 +204,9 @@ fn forward_written_checked(
     let Some((record, is_halt)) = classify_forward_target(written, already_marked)? else {
         return Ok(None);
     };
+    if is_halt {
+        emit_session_rejected_escalation(registry, instance, record);
+    }
     let Some(err) = try_forward(registry, instance, record, is_halt, transport).err() else {
         return Ok(None);
     };
@@ -212,6 +215,36 @@ fn forward_written_checked(
         error.push_str("; unconfirmed note not written");
     }
     Ok(Some(error))
+}
+
+fn emit_session_rejected_escalation(registry: &Path, instance: &str, record: &Event) {
+    let Ok(context) = model::load(registry, instance) else {
+        return;
+    };
+    let role = context.registration.role;
+    let team = context.registration.team;
+    let input = crate::escalation::RaiseInput {
+        team,
+        kind: crate::escalation::EscalationKind::SessionRejected,
+        dedup_key: format!(
+            "session_rejected:{role}:{instance}:{}",
+            record.native_session_id
+        ),
+        role: role.clone(),
+        instance: Some(instance.to_owned()),
+        message_id: None,
+        summary: format!(
+            "session-rejected halt on role {role} (new session {})",
+            record.native_session_id
+        ),
+        detail: serde_json::json!({
+            "event": record.event,
+            "source": record.source,
+            "native_session_id": record.native_session_id,
+            "native": record.native,
+        }),
+    };
+    crate::escalation::emit_for_worker_instance(registry, instance, input);
 }
 fn classify_forward_target(
     written: &Appended,

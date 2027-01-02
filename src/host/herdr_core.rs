@@ -211,12 +211,17 @@ pub(super) fn capabilities(agent: &AgentKind) -> CapabilityMatrix {
     } else {
         ContextMeter::Unknown
     };
+    let intake_idempotency = if *agent == AgentKind::Antigravity {
+        IntakeIdempotency::ReceiverDedup
+    } else {
+        IntakeIdempotency::AtMostOnce
+    };
     CapabilityMatrix {
         session_integrity,
         idle_gate,
         tool_policy_host: ToolPolicyHost::FailClosed,
         context_meter,
-        intake_idempotency: IntakeIdempotency::AtMostOnce,
+        intake_idempotency,
         endpoint_identity: EndpointIdentity::UnixSocketInode,
         has_delivery_hold_window: true,
         supports_native_working_report: true,

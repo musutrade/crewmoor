@@ -1,0 +1,35 @@
+# Schema v2 team example with an explicit one-shot Alma escalation command sink.
+# Replace placeholder paths and target chat/thread IDs with real values before use.
+schema_version = 2
+team = "demo-escalation"
+task = "issue-155"
+runtime = "orca"
+runtime_binary = "/usr/local/bin/orca-ide"
+runtime_version = "1.4.329"
+feedback_registry = "/var/tmp/crewmoor-feedback"
+evidence = "native"
+dispatcher = "lead"
+
+[host_spec]
+kind = "orca"
+worktree = "path:/path/to/repo"
+
+# One-shot command sink: CrewMoor writes structured EscalationRecord JSON to stdin
+# with bounded timeout (100..=30000 ms), zero shell interpolation, zero retries, and
+# strict failure isolation (sink failures never break or reverse CrewMoor actions).
+[escalation_sink]
+kind = "command"
+argv = ["python3", "examples/alma-escalation-sink.py", "--platform", "telegram", "--chat", "YOUR_CHAT_ID"]
+timeout_ms = 5000
+
+[[roles]]
+role = "lead"
+cwd = "/path/to/repo"
+agent = "codex"
+agent_executable = "/usr/local/bin/codex"
+
+[[roles]]
+role = "dev"
+cwd = "/path/to/repo"
+agent = "antigravity"
+agent_executable = "/usr/local/bin/agy"

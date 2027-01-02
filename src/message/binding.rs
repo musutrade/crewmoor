@@ -243,6 +243,13 @@ impl Member {
             HostMemberState::HerdrTui { .. } | HostMemberState::Orca { .. } => None,
         }
     }
+
+    pub fn orca_incarnation_id(&self) -> Option<&str> {
+        match &self.host_member {
+            HostMemberState::Orca { incarnation_id, .. } => incarnation_id.as_deref(),
+            HostMemberState::HerdrTui { .. } | HostMemberState::HerdrCore { .. } => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]

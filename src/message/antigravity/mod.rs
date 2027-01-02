@@ -67,6 +67,17 @@ pub(super) fn send(
     envelope: &str,
     transport: &impl Transport,
 ) -> Result<Outcome> {
+    send_with_hash(binding, recipient, message_id, envelope, None, transport)
+}
+
+pub(super) fn send_with_hash(
+    binding: &Binding,
+    recipient: &Member,
+    message_id: &str,
+    envelope: &str,
+    payload_sha256: Option<String>,
+    transport: &impl Transport,
+) -> Result<Outcome> {
     if transport.remaining().is_zero() {
         return Err(NotStarted.into());
     }
@@ -86,6 +97,8 @@ pub(super) fn send(
     let sender = sender_member(binding, recipient);
     ticket.publish(&Pending {
         sender_instance: Some(sender.context.instance.clone()),
+        binding_id: Some(super::dedup::binding_id(binding)),
+        payload_sha256,
         recipient_instance: recipient.context.instance.clone(),
         expected_conversation_id: session.into(),
         message_id: message_id.into(),
@@ -389,6 +402,8 @@ mod tests {
     fn pending(instance: &str, expires_ms: u64) -> Pending {
         Pending {
             sender_instance: Some("sender".into()),
+            binding_id: None,
+            payload_sha256: None,
             recipient_instance: instance.into(),
             expected_conversation_id: "conversation".into(),
             message_id: "m1".into(),

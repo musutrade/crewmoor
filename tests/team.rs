@@ -279,6 +279,8 @@ fn team_bind_needs_registered_sessions_then_binds_launched_resources_and_message
         reply_to: None,
         content: "synthetic".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     assert_eq!(
         message::send(&binding, &report, &Native).unwrap().transport,
@@ -519,6 +521,8 @@ fn role_constraint_uses_running_config_without_entering_startup_or_rebinding() {
         reply_to: None,
         content: "A".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let receipt = message::send(&binding, &original, &Native).unwrap();
     assert_eq!(receipt.envelope.recipient_constraints, "later edit");
@@ -1009,6 +1013,8 @@ fn hook_session_change_halts_messages_without_a_container_session() {
         reply_to: None,
         content: "must not reach the new session".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     // A rejected explicit report alone is not a Hook session fact.
     let report = feedback::report(
@@ -1074,6 +1080,8 @@ fn request(id: &str) -> Message {
         reply_to: None,
         content: "same registered session".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     }
 }
 #[test]
@@ -1951,6 +1959,8 @@ fn tui_post_submit_recheck_reports_unconfirmed_on_session_change_and_keeps_halt_
         reply_to: None,
         content: "dispatch".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let receiver_race = PostPromptHookTransport::new(|| {
         assert!(!setup.session_start("worker", AgentKind::Codex, "worker-session-2", "clear"));
@@ -1978,6 +1988,8 @@ fn tui_post_submit_recheck_reports_unconfirmed_on_session_change_and_keeps_halt_
         reply_to: None,
         content: "halt: session-rejected".into(),
         handoff: None,
+        reply_by: None,
+        sla_hint: None,
     };
     let halt_ok = PostPromptHookTransport::new(|| {});
     let receipt = message::send_halt_to_dispatcher(&binding, &halt, &halt_ok).unwrap();

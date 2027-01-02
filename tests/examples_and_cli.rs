@@ -50,10 +50,24 @@ fn every_example_file_deserializes_with_current_schema_and_has_no_personal_paths
     let target = app::Binding::load(&dir.join("app-target.toml"), &Runtime::Core).unwrap();
     assert_eq!(target.session, "default");
     assert!(seen.remove("app-target.toml"));
-    for name in ["team-core.toml", "team-tui.toml"] {
+    for name in [
+        "team-core.toml",
+        "team-tui.toml",
+        "team-escalation-alma.toml",
+    ] {
         team::read(&dir.join(name)).unwrap().validate().unwrap();
         assert!(seen.remove(name), "missing {name}");
     }
+    let sink_pyc_dir = tempfile::tempdir().unwrap();
+    verify_skill_file(
+        &dir.join("alma-escalation-sink.py"),
+        "alma-escalation-sink.py",
+        sink_pyc_dir.path(),
+    );
+    assert!(
+        seen.remove("alma-escalation-sink.py"),
+        "missing alma-escalation-sink.py"
+    );
     for name in [
         "team-generate-core.toml",
         "team-generate-tui.toml",
@@ -153,6 +167,7 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
             "stop",
             "team",
             "message",
+            "escalation",
             "feedback",
             "issue",
             "app-target",
@@ -220,6 +235,7 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
     for sub in [
         "team",
         "message",
+        "escalation",
         "feedback",
         "issue",
         "app-target",
