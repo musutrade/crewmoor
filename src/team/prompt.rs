@@ -77,7 +77,7 @@ fn send_bound_prompt(
 ) -> Result<()> {
     let adapter = binding.adapter();
     let args = adapter.prompt_args(&member.handle, prompt);
-    let reply = transport.call(&binding.config, &args)?;
+    let reply = adapter.deliver(binding, &args, transport)?;
     adapter.verify_bound_prompt_reply(&reply)
 }
 

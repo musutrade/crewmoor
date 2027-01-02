@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml]";
+const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] [--runtime tui|core|orca] [--orca-worktree SELECTOR] [--orca-environment SELECTOR]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +27,7 @@ struct Template {
     _runtime_version: Option<String>,
     host: Option<HostInput>,
     app_target: Option<PathBuf>,
+    orca: Option<OrcaInput>,
     feedback_registry: PathBuf,
     evidence: Evidence,
     dispatcher: String,
@@ -45,6 +46,13 @@ struct HostInput {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OrcaInput {
+    worktree: String,
+    #[serde(default)]
+    environment: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RoleInput {
     role: String,
     cwd: PathBuf,
@@ -58,6 +66,8 @@ struct RoleInput {
     message_constraint: Option<String>,
     tool_policy: Option<crate::tool_policy::Policy>,
     tab_id: Option<String>,
+    #[serde(default)]
+    worktree: Option<String>,
     opencode: Option<crate::opencode::Options>,
     #[serde(default)]
     label: Option<String>,
@@ -69,32 +79,148 @@ struct RoleInput {
     workspace_mode: crate::config::WorkspaceMode,
 }
 
+#[derive(Default)]
+struct CliOverrides {
+    template: Option<PathBuf>,
+    output: Option<PathBuf>,
+    runtime: Option<Runtime>,
+    orca_worktree: Option<String>,
+    orca_environment: Option<String>,
+}
+
 pub fn validate_template(path: &Path) -> Result<()> {
     let _: Template = toml::from_str(&fs::read_to_string(path)?)?;
     Ok(())
 }
 pub(super) fn cli(args: &[String]) -> Result<()> {
-    let (template, output) = match args {
-        [template] => (template, None),
-        [template, flag, output] if flag == "--output" => (template, Some(PathBuf::from(output))),
-        _ => return Err(USAGE.into()),
-    };
-    let template: Template = toml::from_str(&fs::read_to_string(template)?)?;
+    let opts = parse_cli(args)?;
+    let template_path = opts.template.ok_or(USAGE)?;
+    let mut template: Template = toml::from_str(&fs::read_to_string(template_path)?)?;
+    apply_overrides(
+        &mut template,
+        opts.runtime,
+        opts.orca_worktree,
+        opts.orca_environment,
+    )?;
     let content = generate(template)?;
-    app_target::write_output(&output, &content)
+    app_target::write_output(&opts.output, &content)
 }
+
+fn parse_cli(args: &[String]) -> Result<CliOverrides> {
+    let mut opts = CliOverrides::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        feed_cli_arg(arg, &mut iter, &mut opts)?;
+    }
+    Ok(opts)
+}
+
+fn feed_cli_arg<'a>(
+    arg: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    opts: &mut CliOverrides,
+) -> Result<()> {
+    match arg {
+        "--output" => set_once(
+            &mut opts.output,
+            PathBuf::from(next_value(iter)?),
+            "--output",
+        ),
+        "--runtime" => set_once(
+            &mut opts.runtime,
+            parse_runtime(next_value(iter)?)?,
+            "--runtime",
+        ),
+        "--orca-worktree" | "--orca-environment" => feed_orca_cli_arg(arg, iter, opts),
+        flag if flag.starts_with('-') => Err(USAGE.into()),
+        path => set_once(&mut opts.template, PathBuf::from(path), "template"),
+    }
+}
+
+fn feed_orca_cli_arg<'a>(
+    arg: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    opts: &mut CliOverrides,
+) -> Result<()> {
+    let value = next_value(iter)?.to_owned();
+    if arg == "--orca-worktree" {
+        return set_once(&mut opts.orca_worktree, value, "--orca-worktree");
+    }
+    set_once(&mut opts.orca_environment, value, "--orca-environment")
+}
+
+fn next_value<'a>(iter: &mut impl Iterator<Item = &'a String>) -> Result<&'a str> {
+    iter.next().map(String::as_str).ok_or_else(|| USAGE.into())
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, label: &str) -> Result<()> {
+    if slot.is_some() {
+        return Err(format!("duplicate {label} argument").into());
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_runtime(raw: &str) -> Result<Runtime> {
+    match raw {
+        "tui" => Ok(Runtime::Tui),
+        "core" => Ok(Runtime::Core),
+        "orca" => Ok(Runtime::Orca),
+        _ => Err(format!("unsupported --runtime {raw}; expected tui, core, or orca").into()),
+    }
+}
+
+fn apply_overrides(
+    template: &mut Template,
+    runtime: Option<Runtime>,
+    orca_worktree: Option<String>,
+    orca_environment: Option<String>,
+) -> Result<()> {
+    if let Some(rt) = runtime {
+        template.runtime = rt;
+    }
+    let has_orca_override = orca_worktree.is_some() || orca_environment.is_some();
+    if !has_orca_override {
+        return Ok(());
+    }
+    if template.runtime != Runtime::Orca {
+        return Err("--orca-worktree and --orca-environment require runtime=orca".into());
+    }
+    merge_orca_overrides(template, orca_worktree, orca_environment)
+}
+
+fn merge_orca_overrides(
+    template: &mut Template,
+    worktree: Option<String>,
+    environment: Option<String>,
+) -> Result<()> {
+    let existing = template.orca.take();
+    let final_worktree = worktree
+        .or_else(|| existing.as_ref().map(|o| o.worktree.clone()))
+        .ok_or("--orca-worktree or [orca].worktree is required for runtime=orca")?;
+    let final_env = environment.or_else(|| existing.and_then(|o| o.environment));
+    template.orca = Some(OrcaInput {
+        worktree: final_worktree,
+        environment: final_env,
+    });
+    Ok(())
+}
+
 fn generate(input: Template) -> Result<String> {
     let adapter = HostAdapter::for_runtime(&input.runtime);
     let runtime_binary = executable(input.runtime_binary.as_deref(), adapter.cli_name())?;
     let runtime_version = version(&runtime_binary)?;
-    let (host_spec, server_version, layout) = adapter.discover_team(
-        &runtime_binary,
-        &runtime_version,
-        input.host.as_ref().map(|h| h.socket.as_path()),
-        input.host.as_ref().and_then(|h| h.workspace_id.clone()),
-        input.workspace_label,
-        input.app_target.as_deref(),
-    )?;
+    let (host_spec, server_version, layout) =
+        adapter.discover_team(crate::host::DiscoverInput {
+            binary: &runtime_binary,
+            client_version: &runtime_version,
+            tui_socket: input.host.as_ref().map(|h| h.socket.as_path()),
+            tui_workspace_id: input.host.as_ref().and_then(|h| h.workspace_id.clone()),
+            tui_workspace_label: input.workspace_label,
+            core_app_target: input.app_target.as_deref(),
+            orca_worktree: input.orca.as_ref().map(|o| o.worktree.clone()),
+            orca_environment: input.orca.as_ref().and_then(|o| o.environment.clone()),
+        })?;
     let roles = input
         .roles
         .into_iter()
@@ -132,9 +258,7 @@ fn role(input: RoleInput) -> Result<Role> {
         input.agent_executable.as_deref(),
         input.agent.executable_name(),
     )?;
-    let host_placement = input.tab_id.map(|tab_id| RoleHostPlacement::HerdrCore {
-        tab_id: Some(tab_id),
-    });
+    let host_placement = role_host_placement(input.tab_id, input.worktree)?;
     Ok(Role {
         role: input.role,
         cwd: input.cwd,
@@ -153,6 +277,24 @@ fn role(input: RoleInput) -> Result<Role> {
         host_placement,
     })
 }
+fn role_host_placement(
+    tab_id: Option<String>,
+    worktree: Option<String>,
+) -> Result<Option<RoleHostPlacement>> {
+    match (tab_id, worktree) {
+        (Some(_), Some(_)) => {
+            Err("role cannot specify both Herdr Core tab_id and Orca worktree".into())
+        }
+        (Some(tab_id), None) => Ok(Some(RoleHostPlacement::HerdrCore {
+            tab_id: Some(tab_id),
+        })),
+        (None, Some(worktree)) => Ok(Some(RoleHostPlacement::Orca {
+            worktree: Some(worktree),
+        })),
+        (None, None) => Ok(None),
+    }
+}
+
 fn validate_role_input(input: &RoleInput) -> Result<()> {
     validate_role_cwd(&input.cwd)?;
     config::validate_args(&input.agent, &input.agent_args)?;

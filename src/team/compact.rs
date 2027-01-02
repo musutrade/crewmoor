@@ -4,21 +4,21 @@ use crate::{
     Result,
     config::AgentKind,
     feedback::{self, journal::Event},
+    host::HostEndpointGuard,
     message::{
         Config, Member, NotStarted, Peer, SUBMISSION_UNCONFIRMED, Transport, antigravity, binding,
     },
     record::Record,
 };
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::path::Path;
 
 const COMPACT_COMMAND: &str = "/compact";
 
 struct Target {
     record: Record,
     config: Config,
-    socket_device: u64,
-    socket_inode: u64,
+    endpoint_guard: HostEndpointGuard,
     member: Member,
     session: String,
     agent: AgentKind,
@@ -148,16 +148,15 @@ fn capture_target(
     transport: &impl Transport,
 ) -> Result<Target> {
     let peer = bind::peer(dir, role)?;
-    let (config, socket_device, socket_inode) = build_config(team, dir, &record, &peer)?;
+    let (config, endpoint_guard) = build_config(team, dir, &record, &peer)?;
     let agent = record.config.agent.clone();
     let (member, session, snapshot) = resolve_member(team, context, &config, &peer, transport)?;
     record.guard()?;
-    socket_guard(&config.socket, socket_device, socket_inode)?;
+    config.adapter().verify_endpoint_guard(&endpoint_guard)?;
     Ok(Target {
         record,
         config,
-        socket_device,
-        socket_inode,
+        endpoint_guard,
         member,
         session,
         agent,
@@ -195,20 +194,12 @@ fn build_config(
     dir: &Path,
     record: &Record,
     peer: &Peer,
-) -> Result<(Config, u64, u64)> {
-    let ep = bind::endpoint(team)?;
-    let socket = ep.socket.canonicalize()?;
-    if socket != record.socket().canonicalize()? {
-        return Err("team endpoint socket differs from launched record; refusing /compact".into());
-    }
-    let metadata = fs::metadata(&socket)?;
-    if Some(metadata.ino()) != record.socket_inode() {
-        return Err("container socket instance changed; refusing /compact".into());
-    }
+) -> Result<(Config, HostEndpointGuard)> {
+    let (ep, guard) = team.adapter().capture_endpoint_guard(team, record)?;
     let config = Config {
         runtime: team.runtime.clone(),
         runtime_binary: team.runtime_binary.clone(),
-        socket,
+        socket: ep.socket,
         feedback_registry: team.feedback_registry.clone(),
         team_config: Some(dir.join("team.json")),
         worker_constraint: None,
@@ -216,7 +207,7 @@ fn build_config(
         dispatcher: peer.clone(),
         worker: peer.clone(),
     };
-    Ok((config, metadata.dev(), metadata.ino()))
+    Ok((config, guard))
 }
 
 fn capture_session(team: &Team, context: &feedback::Context) -> Result<String> {
@@ -366,8 +357,8 @@ fn classify_compact_native_or_post(
     };
     match native.code.as_str() {
         "status_mismatch" | "state_mismatch" => CompactErrorKind::StateMismatch,
-        "blocked" | "agent_blocked" => CompactErrorKind::Blocked,
-        "terminal_not_found" => CompactErrorKind::TerminalNotFound,
+        "blocked" | "agent_blocked" | "agent_prompt_blocked" => CompactErrorKind::Blocked,
+        "terminal_not_found" | "terminal_handle_stale" => CompactErrorKind::TerminalNotFound,
         _ => CompactErrorKind::OtherTransportError,
     }
 }
@@ -439,19 +430,10 @@ fn recheck_target(target: &Target, transport: &impl Transport) -> Result<()> {
 
 fn guard_ownership(target: &Target) -> Result<()> {
     target.record.guard()?;
-    socket_guard(
-        &target.config.socket,
-        target.socket_device,
-        target.socket_inode,
-    )
-}
-
-fn socket_guard(socket: &Path, device: u64, inode: u64) -> Result<()> {
-    let metadata = fs::metadata(socket)?;
-    if (metadata.dev(), metadata.ino()) != (device, inode) {
-        return Err("container socket instance changed; refusing /compact".into());
-    }
-    Ok(())
+    target
+        .config
+        .adapter()
+        .verify_endpoint_guard(&target.endpoint_guard)
 }
 
 fn receipt_json(team: &Team, role: &str, target: &Target, native_turn: Option<u64>) -> Value {

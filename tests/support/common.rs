@@ -401,6 +401,7 @@ impl Runner for Fake {
         match r.config.runtime {
             Runtime::Core => self.core(r, args),
             Runtime::Tui => self.tui(r, args),
+            Runtime::Orca => Err("common::Fake runner is for Herdr TUI/Core only".into()),
         }
     }
     fn boot(&self, r: &Record) -> Result<process::Identity> {
@@ -425,6 +426,7 @@ pub fn setup(runtime: Runtime) -> (tempfile::TempDir, Config, Fake) {
     config.runtime_version = match runtime {
         Runtime::Core => "hc 0.1.15",
         Runtime::Tui => "herdr 0.9.5",
+        Runtime::Orca => "1.4.329",
     }
     .into();
     (dir, config, Fake::default())

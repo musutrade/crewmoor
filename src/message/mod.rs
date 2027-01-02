@@ -413,7 +413,10 @@ pub(crate) fn recheck_bound(
 }
 fn pre_write_refusal(error: &(dyn std::error::Error + 'static)) -> Option<String> {
     let native = error.downcast_ref::<crate::failure::NativeFailure>()?;
-    if matches!(native.code.as_str(), "agent_blocked" | "blocked") {
+    if matches!(
+        native.code.as_str(),
+        "agent_blocked" | "blocked" | "agent_prompt_blocked"
+    ) {
         Some(native.message.clone())
     } else {
         None

@@ -461,7 +461,9 @@ fn inspect_role(
         role: role.role.clone(),
         is_dispatcher: role.role == team.dispatcher,
         agent: role.agent.clone(),
-        capabilities: team.adapter().capabilities(&role.agent),
+        capabilities: team
+            .adapter()
+            .capabilities_for_record(&role.agent, record.as_ref()),
         workspace_mode: role.workspace_mode,
         workspace_read_only_clean,
         agent_state: "unknown",

@@ -108,12 +108,14 @@ impl WorkspaceMode {
 pub enum Runtime {
     Tui,
     Core,
+    Orca,
 }
 impl Runtime {
-    pub fn as_decision(&self) -> crate::decisions::lifecycle::RuntimeKind {
+    pub fn as_decision(&self) -> Option<crate::decisions::lifecycle::RuntimeKind> {
         match self {
-            Self::Tui => crate::decisions::lifecycle::RuntimeKind::Tui,
-            Self::Core => crate::decisions::lifecycle::RuntimeKind::Core,
+            Self::Tui => Some(crate::decisions::lifecycle::RuntimeKind::Tui),
+            Self::Core => Some(crate::decisions::lifecycle::RuntimeKind::Core),
+            Self::Orca => None,
         }
     }
 }
@@ -309,6 +311,9 @@ fn config_host_spec_from_v1(
 }
 
 fn config_from_v1(v1: ConfigV1) -> std::result::Result<Config, String> {
+    if v1.runtime == Runtime::Orca {
+        return Err("runtime=orca requires schema_version = 2".into());
+    }
     let host_spec = config_host_spec_from_v1(
         v1.host,
         v1.workspace_label,
@@ -522,8 +527,14 @@ impl Config {
             .and_then(HostConfig::core_team_project)
     }
 
+    pub fn orca_spec(&self) -> Option<(&str, Option<&str>)> {
+        self.host_spec.as_ref().and_then(HostConfig::orca_spec)
+    }
+
     pub fn is_external_host(&self) -> bool {
-        self.tui_host().is_some() || self.core_app().is_some()
+        self.tui_host().is_some()
+            || self.core_app().is_some()
+            || self.adapter().is_always_external_host()
     }
 
     pub fn resolve_target(&mut self) -> Result<()> {

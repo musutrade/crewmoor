@@ -879,6 +879,7 @@ fn check_startup_argv(runtime: Runtime, agent: AgentKind, prompt: Option<&str>) 
     let args = match runtime {
         Runtime::Tui => crewmoor::tui::launch_args(&record).unwrap(),
         Runtime::Core => crewmoor::core::launch_args(&record).unwrap(),
+        Runtime::Orca => unreachable!(),
     };
     let boundary = args.iter().position(|arg| arg == "--").unwrap();
     let launched = &args[boundary + 1..];

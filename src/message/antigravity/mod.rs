@@ -207,7 +207,7 @@ pub(crate) fn tui_working(registry: &Path, recipient: &Member, agent: &Value) ->
 
 /// CrewMoor's own Antigravity Hooks: a PreInvocation newer than the last Stop of the bound
 /// conversation means a turn is running. Missing or unreadable facts are unknown.
-fn hook_working(registry: &Path, instance: &str, session: &str) -> bool {
+pub(crate) fn hook_working(registry: &Path, instance: &str, session: &str) -> bool {
     let Ok(invocation) = last_invocation(registry, instance) else {
         return false;
     };

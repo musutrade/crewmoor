@@ -181,6 +181,9 @@ fn record_from_v1(v1: RecordV1) -> std::result::Result<Record, String> {
             app_terminal: v1.app_terminal,
             project: v1.project,
         },
+        crate::config::Runtime::Orca => {
+            return Err("runtime=orca record requires schema_version = 2".into());
+        }
     };
     Ok(Record {
         schema_version: v1.schema_version,
@@ -352,21 +355,21 @@ impl Record {
     pub fn tui_terminal_id(&self) -> Option<&str> {
         match &self.host_state {
             HostRecordState::HerdrTui { terminal_id, .. } => terminal_id.as_deref(),
-            HostRecordState::HerdrCore { .. } => None,
+            HostRecordState::HerdrCore { .. } | HostRecordState::Orca { .. } => None,
         }
     }
 
     pub fn tui_workspace_id(&self) -> Option<&str> {
         match &self.host_state {
             HostRecordState::HerdrTui { workspace_id, .. } => workspace_id.as_deref(),
-            HostRecordState::HerdrCore { .. } => None,
+            HostRecordState::HerdrCore { .. } | HostRecordState::Orca { .. } => None,
         }
     }
 
     pub fn tui_tab_id(&self) -> Option<&str> {
         match &self.host_state {
             HostRecordState::HerdrTui { tab_id, .. } => tab_id.as_deref(),
-            HostRecordState::HerdrCore { .. } => None,
+            HostRecordState::HerdrCore { .. } | HostRecordState::Orca { .. } => None,
         }
     }
 
@@ -375,28 +378,58 @@ impl Record {
             HostRecordState::HerdrTui {
                 workspace_owned, ..
             } => *workspace_owned,
-            HostRecordState::HerdrCore { .. } => None,
+            HostRecordState::HerdrCore { .. } | HostRecordState::Orca { .. } => None,
         }
     }
 
     pub fn core_holders(&self) -> Option<&[crate::holders::Holder]> {
         match &self.host_state {
             HostRecordState::HerdrCore { core_holders, .. } => core_holders.as_deref(),
-            HostRecordState::HerdrTui { .. } => None,
+            HostRecordState::HerdrTui { .. } | HostRecordState::Orca { .. } => None,
         }
     }
 
     pub fn core_app_terminal(&self) -> Option<&str> {
         match &self.host_state {
             HostRecordState::HerdrCore { app_terminal, .. } => app_terminal.as_deref(),
-            HostRecordState::HerdrTui { .. } => None,
+            HostRecordState::HerdrTui { .. } | HostRecordState::Orca { .. } => None,
         }
     }
 
     pub fn core_project(&self) -> Option<&crate::project::Project> {
         match &self.host_state {
             HostRecordState::HerdrCore { project, .. } => project.as_ref(),
-            HostRecordState::HerdrTui { .. } => None,
+            HostRecordState::HerdrTui { .. } | HostRecordState::Orca { .. } => None,
+        }
+    }
+
+    pub fn orca_terminal_handle(&self) -> Option<&str> {
+        match &self.host_state {
+            HostRecordState::Orca {
+                terminal_handle, ..
+            } => terminal_handle.as_deref(),
+            HostRecordState::HerdrTui { .. } | HostRecordState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn orca_environment(&self) -> Option<&str> {
+        match &self.host_state {
+            HostRecordState::Orca { environment, .. } => environment.as_deref(),
+            HostRecordState::HerdrTui { .. } | HostRecordState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn orca_runtime_id(&self) -> Option<&str> {
+        match &self.host_state {
+            HostRecordState::Orca { runtime_id, .. } => runtime_id.as_deref(),
+            HostRecordState::HerdrTui { .. } | HostRecordState::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn orca_is_old_host(&self) -> bool {
+        match &self.host_state {
+            HostRecordState::Orca { old_host, .. } => *old_host == Some(true),
+            HostRecordState::HerdrTui { .. } | HostRecordState::HerdrCore { .. } => false,
         }
     }
 
@@ -523,6 +556,9 @@ fn session(config: &Config, owner: &str) -> String {
     }
     if config.tui_host().is_some() {
         return "host".into();
+    }
+    if config.orca_spec().is_some() {
+        return "orca".into();
     }
     format!("cm-{}", &owner[..12])
 }

@@ -1,6 +1,6 @@
 //! Platform-specific configuration and state envelopes nested under Schema v2.
 //!
-//! Isolates Herdr TUI and Herdr Core fields from the platform-agnostic core models
+//! Isolates Herdr TUI, Herdr Core, and Orca fields from the platform-agnostic core models
 //! (`Config`, `Team`, `Role`, `Record`, `message::Config`, `message::Binding`, `message::Member`).
 
 use crate::config::{Host, Runtime};
@@ -27,27 +27,34 @@ pub enum HostConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         team_project: Option<crate::project::Project>,
     },
+    Orca {
+        worktree: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
+    },
 }
 
 impl HostConfig {
     pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
         matches!(
             (self, runtime),
-            (Self::HerdrTui { .. }, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+            (Self::HerdrTui { .. }, Runtime::Tui)
+                | (Self::HerdrCore { .. }, Runtime::Core)
+                | (Self::Orca { .. }, Runtime::Orca)
         )
     }
 
     pub fn tui_host(&self) -> Option<&Host> {
         match self {
             Self::HerdrTui { host, .. } => host.as_ref(),
-            Self::HerdrCore { .. } => None,
+            Self::HerdrCore { .. } | Self::Orca { .. } => None,
         }
     }
 
     pub fn tui_host_mut(&mut self) -> Option<&mut Host> {
         match self {
             Self::HerdrTui { host, .. } => host.as_mut(),
-            Self::HerdrCore { .. } => None,
+            Self::HerdrCore { .. } | Self::Orca { .. } => None,
         }
     }
 
@@ -56,42 +63,52 @@ impl HostConfig {
             Self::HerdrTui {
                 workspace_label, ..
             } => workspace_label.as_deref(),
-            Self::HerdrCore { .. } => None,
+            Self::HerdrCore { .. } | Self::Orca { .. } => None,
         }
     }
 
     pub fn tui_team_workspace(&self) -> Option<&str> {
         match self {
             Self::HerdrTui { team_workspace, .. } => team_workspace.as_deref(),
-            Self::HerdrCore { .. } => None,
+            Self::HerdrCore { .. } | Self::Orca { .. } => None,
         }
     }
 
     pub fn core_app(&self) -> Option<&crate::app::Binding> {
         match self {
             Self::HerdrCore { app, .. } => app.as_ref(),
-            Self::HerdrTui { .. } => None,
+            Self::HerdrTui { .. } | Self::Orca { .. } => None,
         }
     }
 
     pub fn core_app_mut(&mut self) -> Option<&mut crate::app::Binding> {
         match self {
             Self::HerdrCore { app, .. } => app.as_mut(),
-            Self::HerdrTui { .. } => None,
+            Self::HerdrTui { .. } | Self::Orca { .. } => None,
         }
     }
 
     pub fn core_app_target(&self) -> Option<&PathBuf> {
         match self {
             Self::HerdrCore { app_target, .. } => app_target.as_ref(),
-            Self::HerdrTui { .. } => None,
+            Self::HerdrTui { .. } | Self::Orca { .. } => None,
         }
     }
 
     pub fn core_team_project(&self) -> Option<&crate::project::Project> {
         match self {
             Self::HerdrCore { team_project, .. } => team_project.as_ref(),
-            Self::HerdrTui { .. } => None,
+            Self::HerdrTui { .. } | Self::Orca { .. } => None,
+        }
+    }
+
+    pub fn orca_spec(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            Self::Orca {
+                worktree,
+                environment,
+            } => Some((worktree.as_str(), environment.as_deref())),
+            Self::HerdrTui { .. } | Self::HerdrCore { .. } => None,
         }
     }
 }
@@ -110,20 +127,27 @@ pub enum HostTeamConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_target: Option<PathBuf>,
     },
+    Orca {
+        worktree: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
+    },
 }
 
 impl HostTeamConfig {
     pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
         matches!(
             (self, runtime),
-            (Self::HerdrTui { .. }, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+            (Self::HerdrTui { .. }, Runtime::Tui)
+                | (Self::HerdrCore { .. }, Runtime::Core)
+                | (Self::Orca { .. }, Runtime::Orca)
         )
     }
 
     pub fn tui_host(&self) -> Option<&Host> {
         match self {
             Self::HerdrTui { host, .. } => host.as_ref(),
-            Self::HerdrCore { .. } => None,
+            Self::HerdrCore { .. } | Self::Orca { .. } => None,
         }
     }
 
@@ -132,14 +156,24 @@ impl HostTeamConfig {
             Self::HerdrTui {
                 workspace_label, ..
             } => workspace_label.as_deref(),
-            Self::HerdrCore { .. } => None,
+            Self::HerdrCore { .. } | Self::Orca { .. } => None,
         }
     }
 
     pub fn core_app_target(&self) -> Option<&PathBuf> {
         match self {
             Self::HerdrCore { app_target } => app_target.as_ref(),
-            Self::HerdrTui { .. } => None,
+            Self::HerdrTui { .. } | Self::Orca { .. } => None,
+        }
+    }
+
+    pub fn orca_spec(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            Self::Orca {
+                worktree,
+                environment,
+            } => Some((worktree.as_str(), environment.as_deref())),
+            Self::HerdrTui { .. } | Self::HerdrCore { .. } => None,
         }
     }
 }
@@ -153,20 +187,33 @@ pub enum RoleHostPlacement {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab_id: Option<String>,
     },
+    Orca {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+    },
 }
 
 impl RoleHostPlacement {
     pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
         matches!(
             (self, runtime),
-            (Self::HerdrTui {}, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+            (Self::HerdrTui {}, Runtime::Tui)
+                | (Self::HerdrCore { .. }, Runtime::Core)
+                | (Self::Orca { .. }, Runtime::Orca)
         )
     }
 
     pub fn core_tab_id(&self) -> Option<&str> {
         match self {
             Self::HerdrCore { tab_id } => tab_id.as_deref(),
-            Self::HerdrTui {} => None,
+            Self::HerdrTui {} | Self::Orca { .. } => None,
+        }
+    }
+
+    pub fn orca_worktree(&self) -> Option<&str> {
+        match self {
+            Self::Orca { worktree } => worktree.as_deref(),
+            Self::HerdrTui {} | Self::HerdrCore { .. } => None,
         }
     }
 }
@@ -197,13 +244,37 @@ pub enum HostRecordState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<crate::project::Project>,
     },
+    Orca {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_handle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
+        #[serde(default)]
+        worktree: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incarnation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pty_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_host: Option<bool>,
+    },
 }
 
 impl HostRecordState {
     pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
         matches!(
             (self, runtime),
-            (Self::HerdrTui { .. }, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+            (Self::HerdrTui { .. }, Runtime::Tui)
+                | (Self::HerdrCore { .. }, Runtime::Core)
+                | (Self::Orca { .. }, Runtime::Orca)
         )
     }
 
@@ -222,6 +293,18 @@ impl HostRecordState {
                 app_terminal: None,
                 project: None,
             },
+            Runtime::Orca => Self::Orca {
+                terminal_handle: None,
+                environment: None,
+                worktree: String::new(),
+                runtime_id: None,
+                incarnation_id: None,
+                worktree_id: None,
+                pty_id: None,
+                tab_id: None,
+                execution_host_id: None,
+                old_host: None,
+            },
         }
     }
 
@@ -230,6 +313,7 @@ impl HostRecordState {
             Self::HerdrTui { socket_inode, .. } | Self::HerdrCore { socket_inode, .. } => {
                 *socket_inode
             }
+            Self::Orca { .. } => None,
         }
     }
 
@@ -238,6 +322,7 @@ impl HostRecordState {
             Self::HerdrTui { socket_inode, .. } | Self::HerdrCore { socket_inode, .. } => {
                 *socket_inode = ino;
             }
+            Self::Orca { .. } => {}
         }
     }
 }
@@ -253,27 +338,49 @@ pub enum HostMessageConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         core_version: Option<String>,
     },
+    Orca {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_id: Option<String>,
+    },
 }
 
 impl HostMessageConfig {
     pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
         matches!(
             (self, runtime),
-            (Self::HerdrTui {}, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+            (Self::HerdrTui {}, Runtime::Tui)
+                | (Self::HerdrCore { .. }, Runtime::Core)
+                | (Self::Orca { .. }, Runtime::Orca)
         )
     }
 
     pub fn core_id(&self) -> Option<&str> {
         match self {
             Self::HerdrCore { core_id, .. } => core_id.as_deref(),
-            Self::HerdrTui {} => None,
+            Self::HerdrTui {} | Self::Orca { .. } => None,
         }
     }
 
     pub fn core_version(&self) -> Option<&str> {
         match self {
             Self::HerdrCore { core_version, .. } => core_version.as_deref(),
-            Self::HerdrTui {} => None,
+            Self::HerdrTui {} | Self::Orca { .. } => None,
+        }
+    }
+
+    pub fn orca_environment(&self) -> Option<&str> {
+        match self {
+            Self::Orca { environment, .. } => environment.as_deref(),
+            Self::HerdrTui {} | Self::HerdrCore { .. } => None,
+        }
+    }
+
+    pub fn orca_runtime_id(&self) -> Option<&str> {
+        match self {
+            Self::Orca { runtime_id, .. } => runtime_id.as_deref(),
+            Self::HerdrTui {} | Self::HerdrCore { .. } => None,
         }
     }
 }
@@ -290,13 +397,21 @@ pub enum HostBindingState {
         socket_device: u64,
         socket_inode: u64,
     },
+    Orca {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_id: Option<String>,
+    },
 }
 
 impl HostBindingState {
     pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
         matches!(
             (self, runtime),
-            (Self::HerdrTui { .. }, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+            (Self::HerdrTui { .. }, Runtime::Tui)
+                | (Self::HerdrCore { .. }, Runtime::Core)
+                | (Self::Orca { .. }, Runtime::Orca)
         )
     }
 
@@ -309,6 +424,10 @@ impl HostBindingState {
             Runtime::Core => Self::HerdrCore {
                 socket_device,
                 socket_inode,
+            },
+            Runtime::Orca => Self::Orca {
+                environment: None,
+                runtime_id: None,
             },
         }
     }
@@ -323,6 +442,7 @@ impl HostBindingState {
                 socket_device,
                 socket_inode,
             } => (*socket_device, *socket_inode),
+            Self::Orca { .. } => (0, 0),
         }
     }
 }
@@ -343,13 +463,26 @@ pub enum HostMemberState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         core: Option<crate::message::core::Identity>,
     },
+    Orca {
+        terminal_handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incarnation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pty_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_host_id: Option<String>,
+    },
 }
 
 impl HostMemberState {
     pub fn matches_runtime(&self, runtime: &Runtime) -> bool {
         matches!(
             (self, runtime),
-            (Self::HerdrTui { .. }, Runtime::Tui) | (Self::HerdrCore { .. }, Runtime::Core)
+            (Self::HerdrTui { .. }, Runtime::Tui)
+                | (Self::HerdrCore { .. }, Runtime::Core)
+                | (Self::Orca { .. }, Runtime::Orca)
         )
     }
 }

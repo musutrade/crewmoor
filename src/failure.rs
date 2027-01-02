@@ -82,7 +82,7 @@ fn missing(error: &(dyn std::error::Error + 'static)) -> bool {
     error.downcast_ref::<NativeFailure>().is_some_and(|error| {
         matches!(
             error.code.as_str(),
-            "not_found" | "pane_not_found" | "terminal_not_found"
+            "not_found" | "pane_not_found" | "terminal_not_found" | "terminal_handle_stale"
         )
     })
 }

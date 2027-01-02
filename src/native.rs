@@ -45,6 +45,8 @@ fn sanitize(cmd: &mut Command) {
         "HC_TERMINAL_SOCKET",
         "HC_SCOPE",
         "HC_RUNTIME",
+        "ORCA_ENVIRONMENT",
+        "ORCA_PAIRING_CODE",
         "TERM",
         "TERM_PROGRAM",
         "TERM_PROGRAM_VERSION",
@@ -99,6 +101,9 @@ impl Runner for Native {
     fn call(&self, record: &Record, args: &[String]) -> Result<Value> {
         if record.config.core_app().is_some() {
             return crate::app::call(record, args);
+        }
+        if let Some(direct) = record.config.adapter().native_call_direct(record, args) {
+            return direct;
         }
         let output = crate::transport::output(command(record).args(args), Duration::from_secs(10))?;
         if !output.status.success() {

@@ -6,7 +6,7 @@
 //! dispatcher's shared workspace/project placement. Never rotates the dispatcher, never
 //! auto-retries on uncertain stop/start outcomes, and never injects resume/fork history.
 use super::{
-    Clock, Role, Team, bind,
+    Clock, Role, Team,
     cli::{OutputFormat, parse_positional_and_format},
     context, launch_root, load,
     model::Shared,
@@ -16,13 +16,13 @@ use crate::{
     Result,
     config::Config,
     feedback::{self, Context, model},
+    host::HostEndpointGuard,
     record::{Phase, Record},
 };
 use serde_json::{Value, json};
 use std::{
     fs,
     io::ErrorKind,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -203,11 +203,10 @@ fn prepare_rotation(team: Team, spec: Role, dir: &Path) -> Result<Prepared> {
 }
 
 fn load_rotation_peers(team: &Team, spec: &Role, dir: &Path) -> Result<(Shared, Record, Context)> {
-    let (team_socket, socket_inode) = resolve_team_socket(team)?;
-    let dispatcher = load_live_dispatcher(team, dir, &team_socket, socket_inode)?;
+    let endpoint = team.adapter().resolve_team_endpoint(team)?;
+    let dispatcher = load_live_dispatcher(team, dir, &endpoint)?;
     let shared = team.shared(&dispatcher)?;
-    let (old_record, old_context) =
-        load_verified_worker(team, spec, dir, &team_socket, socket_inode)?;
+    let (old_record, old_context) = load_verified_worker(team, spec, dir, &endpoint)?;
     Ok((shared, old_record, old_context))
 }
 
@@ -236,24 +235,13 @@ fn capture_rotation_state(
     })
 }
 
-fn resolve_team_socket(team: &Team) -> Result<(PathBuf, u64)> {
-    let ep = bind::endpoint(team)?;
-    let canonical = ep.socket.canonicalize()?;
-    let inode = fs::metadata(&canonical)?.ino();
-    Ok((canonical, inode))
-}
-
-fn load_live_dispatcher(
-    team: &Team,
-    dir: &Path,
-    team_socket: &Path,
-    socket_inode: u64,
-) -> Result<Record> {
+fn load_live_dispatcher(team: &Team, dir: &Path, endpoint: &HostEndpointGuard) -> Result<Record> {
     let record = load_active_dispatcher_record(dir, &team.dispatcher)?;
     let ctx = context(dir, &team.dispatcher)?;
     let disp_spec = team.role(&team.dispatcher)?;
     verify_role_consistency(team, disp_spec, &record, &ctx, "dispatcher")?;
-    verify_record_socket(&record, team_socket, socket_inode, "dispatcher")?;
+    team.adapter()
+        .verify_record_endpoint(&record, endpoint, "dispatcher")?;
     record.guard()?;
     Ok(record)
 }
@@ -270,12 +258,11 @@ fn load_verified_worker(
     team: &Team,
     spec: &Role,
     dir: &Path,
-    team_socket: &Path,
-    socket_inode: u64,
+    endpoint: &HostEndpointGuard,
 ) -> Result<(Record, Context)> {
     let record = load_rotatable_worker_record(dir, &spec.role)?;
     let ctx = context(dir, &spec.role)?;
-    verify_worker_state(team, spec, &record, &ctx, team_socket, socket_inode)?;
+    verify_worker_state(team, spec, &record, &ctx, endpoint)?;
     Ok((record, ctx))
 }
 
@@ -317,11 +304,11 @@ fn verify_worker_state(
     spec: &Role,
     record: &Record,
     ctx: &Context,
-    team_socket: &Path,
-    socket_inode: u64,
+    endpoint: &HostEndpointGuard,
 ) -> Result<()> {
     verify_role_consistency(team, spec, record, ctx, "worker")?;
-    verify_record_socket(record, team_socket, socket_inode, "worker")?;
+    team.adapter()
+        .verify_record_endpoint(record, endpoint, "worker")?;
     guard_live_worker(record)
 }
 
@@ -397,19 +384,6 @@ fn verify_role_context(
             "{label} context disagrees with feedback registry or team.json; refusing rotation"
         )
         .into());
-    }
-    Ok(())
-}
-
-fn verify_record_socket(
-    record: &Record,
-    team_socket: &Path,
-    socket_inode: u64,
-    label: &str,
-) -> Result<()> {
-    let actual_socket = record.socket().canonicalize()?;
-    if actual_socket != team_socket || record.socket_inode() != Some(socket_inode) {
-        return Err(format!("{label} container endpoint/socket changed; refusing rotation").into());
     }
     Ok(())
 }
