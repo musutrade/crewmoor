@@ -1196,3 +1196,273 @@ fn assert_claude_hook_coexistence(base: &Path, bin: &Path) {
     let uninstalled = install::edit(&installed, &AgentKind::Claude, "uninstall", &entry).unwrap();
     assert_eq!(uninstalled, original);
 }
+
+#[test]
+fn orca_audit_regressions_pin_runtime_id_env_symmetry_reserved_names_and_old_host_deferred_prompt()
+{
+    assert_reserved_team_names_rejected_for_orca();
+    assert_binding_rotate_compact_and_guard_record_fail_closed();
+    assert_old_host_deferred_antigravity_prompt_succeeds();
+}
+
+fn assert_reserved_team_names_rejected_for_orca() {
+    let fake = FakeOrca::new(false);
+    let wt = format!("path:{}", fake.root.display());
+    for reserved in [
+        "binding",
+        "context",
+        "tool-policy",
+        "launch",
+        "rotations",
+        "record",
+        "team",
+    ] {
+        let cfg = Config {
+            schema_version: Some(CURRENT_SCHEMA_VERSION),
+            team: reserved.into(),
+            role: "worker".into(),
+            runtime: Runtime::Orca,
+            cwd: fake.root.clone(),
+            store: fake.root.join("store"),
+            endpoint_dir: None,
+            runtime_binary: fake.bin_dir.join("orca-ide"),
+            runtime_version: "1.4.329".into(),
+            agent: AgentKind::Codex,
+            agent_executable: fake.agent_bin.clone(),
+            agent_version: None,
+            agent_args: Vec::new(),
+            feedback_instance: None,
+            initial_prompt: None,
+            opencode: None,
+            feedback_registry: None,
+            tool_guard: None,
+            label: None,
+            trust_cwd: false,
+            defer_initial_prompt: false,
+            auto_compact_override: None,
+            host_spec: Some(HostConfig::Orca {
+                worktree: wt.clone(),
+                environment: None,
+            }),
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("reserved role artifact filename"),
+            "{reserved}: {err}"
+        );
+
+        let team_doc = Team {
+            schema_version: Some(CURRENT_SCHEMA_VERSION),
+            team: reserved.into(),
+            task: "issue-154".into(),
+            runtime: Runtime::Orca,
+            runtime_binary: fake.bin_dir.join("orca-ide"),
+            runtime_version: "1.4.329".into(),
+            feedback_registry: fake.registry.clone(),
+            evidence: Evidence::Synthetic,
+            dispatcher: "lead".into(),
+            host_spec: Some(HostTeamConfig::Orca {
+                worktree: wt.clone(),
+                environment: None,
+            }),
+            roles: vec![
+                sample_orca_role("lead", &fake.root, &fake.agent_bin),
+                sample_orca_role("worker", &fake.root, &fake.agent_bin),
+            ],
+        };
+        let err = team_doc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("reserved role artifact filename"),
+            "{reserved}: {err}"
+        );
+    }
+}
+
+fn sample_orca_role(role: &str, cwd: &Path, agent_bin: &Path) -> team::Role {
+    team::Role {
+        role: role.into(),
+        cwd: cwd.to_path_buf(),
+        agent: AgentKind::Codex,
+        agent_executable: agent_bin.to_path_buf(),
+        agent_version: None,
+        agent_args: Vec::new(),
+        initial_prompt: None,
+        message_constraint: None,
+        label: None,
+        trust_cwd: false,
+        auto_compact_override: None,
+        workspace_mode: crewmoor::config::WorkspaceMode::ReadWrite,
+        tool_policy: None,
+        opencode: None,
+        host_placement: None,
+    }
+}
+
+fn assert_binding_rotate_compact_and_guard_record_fail_closed() {
+    let fake = FakeOrca::new(false);
+    let wt = format!("path:{}", fake.root.display());
+    let tpl = fake.write_template("tpl-pin.toml", None);
+    let generated = fake.root.join("team-pin.toml");
+    fake.run_ok(&[
+        "team",
+        "generate",
+        tpl.to_str().unwrap(),
+        "--runtime",
+        "orca",
+        "--orca-worktree",
+        &wt,
+        "--output",
+        generated.to_str().unwrap(),
+    ]);
+    let start_doc = fake.run_ok(&[
+        "team",
+        "start",
+        generated.to_str().unwrap(),
+        fake.state_dir.to_str().unwrap(),
+    ]);
+    let team_dir = PathBuf::from(start_doc["team_dir"].as_str().unwrap());
+    fake.register_session(&team_dir, "lead", "sess-lead");
+    fake.register_session(&team_dir, "worker", "sess-worker");
+    fake.run_ok(&["team", "bind", team_dir.to_str().unwrap(), "--all"]);
+
+    // 1a) Missing runtime_id in binding.json fails guard() fail-closed!
+    let binding_path = team_dir.join("roles/worker/binding.json");
+    let mut binding: Binding = serde_json::from_slice(&fs::read(&binding_path).unwrap()).unwrap();
+    binding.host_binding = HostBindingState::Orca {
+        environment: None,
+        runtime_id: None,
+    };
+    binding.config.host_spec = Some(HostMessageConfig::Orca {
+        environment: None,
+        runtime_id: None,
+    });
+    let guard_err = binding.guard().unwrap_err().to_string();
+    assert!(
+        guard_err.contains("missing pinned runtimeId"),
+        "{guard_err}"
+    );
+
+    // 1b) Symmetric guard_record: local record (environment=None) with config altered to Some("remote-a") fails closed!
+    let lead_launch = team_dir.join("roles/lead/launch");
+    let mut lead_rec = Record::load(&lead_launch).unwrap();
+    lead_rec.config.host_spec = Some(HostConfig::Orca {
+        worktree: wt.clone(),
+        environment: Some("remote-a".into()),
+    });
+    let env_err = lead_rec.guard().unwrap_err().to_string();
+    assert!(env_err.contains("environment disagrees"), "{env_err}");
+
+    // 1c) container_id mismatch against host_state.runtime_id fails guard_record!
+    let mut lead_rec2 = Record::load(&lead_launch).unwrap();
+    lead_rec2.container_id = Some("different-runtime-id".into());
+    let cid_err = lead_rec2.guard().unwrap_err().to_string();
+    assert!(cid_err.contains("container_id disagrees"), "{cid_err}");
+
+    // 1d) team rotate fails closed when live Orca runtimeId changed (e.g. Orca restarted)!
+    fake.mutate_state(|st| st["runtime_id"] = json!("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    let rot_out = fake.run(&[
+        "team",
+        "rotate",
+        team_dir.to_str().unwrap(),
+        "worker",
+        "--json",
+    ]);
+    assert!(!rot_out.status.success());
+    let rot_err = String::from_utf8_lossy(&rot_out.stderr);
+    assert!(rot_err.contains("runtimeId changed"), "{rot_err}");
+
+    // 1e) team compact fails closed if launch record lacks runtimeId!
+    fake.mutate_state(|st| st["runtime_id"] = json!("34730a88-7a7c-4a6e-b594-432b72f01b2c"));
+    fake.record_stop_idle(&team_dir, "lead", "sess-lead");
+    let mut lead_no_rt = Record::load(&lead_launch).unwrap();
+    if let crewmoor::host::spec::HostRecordState::Orca { runtime_id, .. } =
+        &mut lead_no_rt.host_state
+    {
+        *runtime_id = None;
+    }
+    lead_no_rt.container_id = None;
+    lead_no_rt.save().unwrap();
+    let cmp_out = fake.run(&["team", "compact", team_dir.to_str().unwrap(), "lead"]);
+    assert!(!cmp_out.status.success());
+    let cmp_err = String::from_utf8_lossy(&cmp_out.stderr);
+    assert!(cmp_err.contains("missing runtimeId"), "{cmp_err}");
+}
+
+fn assert_old_host_deferred_antigravity_prompt_succeeds() {
+    let fake = FakeOrca::new(true);
+    let wt = format!("path:{}", fake.root.display());
+    let tpl = fake.root.join("tpl-old-agy.toml");
+    fs::write(
+        &tpl,
+        format!(
+            r#"team = "orca-old-agy"
+task = "issue-154"
+runtime = "orca"
+feedback_registry = "{reg}"
+evidence = "synthetic"
+dispatcher = "lead"
+
+[orca]
+worktree = "{wt}"
+
+[[roles]]
+role = "lead"
+cwd = "{cwd}"
+agent = "codex"
+agent_executable = "{agent}"
+
+[[roles]]
+role = "worker"
+cwd = "{cwd}"
+agent = "antigravity"
+agent_executable = "{agent}"
+initial_prompt = "hello old host"
+"#,
+            reg = fake.registry.display(),
+            cwd = fake.root.display(),
+            agent = fake.agent_bin.display(),
+        ),
+    )
+    .unwrap();
+    let generated = fake.root.join("team-old-agy.toml");
+    fake.run_ok(&[
+        "team",
+        "generate",
+        tpl.to_str().unwrap(),
+        "--output",
+        generated.to_str().unwrap(),
+    ]);
+
+    let path_env = format!(
+        "{}:{}",
+        fake.bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let start_out = Command::new(CREWMOOR_BIN)
+        .args([
+            "team",
+            "start",
+            generated.to_str().unwrap(),
+            fake.state_dir.to_str().unwrap(),
+        ])
+        .env("PATH", path_env)
+        .env("FAKE_ORCA_STATE", &fake.state_path)
+        .env("FAKE_ORCA_LOG", &fake.log_path)
+        .env("CREWMOOR_ANTIGRAVITY_START_STAGGER_MS", "0")
+        .env("CREWMOOR_ANTIGRAVITY_PROMPT_DELAY_MS", "10")
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_doc: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    assert_eq!(
+        start_doc["roles"][1]["initial_prompt_delivery"],
+        "deferred-accepted"
+    );
+    let sent = fake.state()["sent"].as_array().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0]["args"].to_string().contains("--wait-submit"));
+}

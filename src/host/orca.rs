@@ -132,14 +132,20 @@ pub(super) fn validate_selector(value: &str, label: &str, max_len: usize) -> Res
 }
 
 pub(super) fn validate_config(config: &Config) -> Result<()> {
+    reject_reserved_team_name(&config.team)?;
     let (worktree, environment) = config
         .orca_spec()
         .ok_or("runtime=orca config requires host_spec.kind=\"orca\" with worktree")?;
     validate_selector(worktree, "worktree", 512)?;
-    if let Some(env) = environment {
-        validate_selector(env, "environment", 128)?;
-    }
+    validate_optional_environment(environment)?;
     crate::app::check_env_program()
+}
+
+fn reject_reserved_team_name(team_name: &str) -> Result<()> {
+    if crate::authority::runtime::is_reserved_core_team_name(team_name.as_bytes())? {
+        return Err("orca team name collides with reserved role artifact filename".into());
+    }
+    Ok(())
 }
 
 pub(super) fn config_extra_argv(config: &Config, native_args: &[String]) -> Vec<String> {
@@ -150,6 +156,7 @@ pub(super) fn config_extra_argv(config: &Config, native_args: &[String]) -> Vec<
 }
 
 pub(super) fn validate_team(team: &Team) -> Result<()> {
+    reject_reserved_team_name(&team.team)?;
     let (worktree, environment) = team
         .orca_spec()
         .ok_or("runtime=orca team requires host_spec.kind=\"orca\" with worktree")?;
@@ -285,7 +292,8 @@ fn record_created_terminal(
 ) -> Result<()> {
     let terminal = terminal_object(reply)?;
     let handle = text(terminal, "/handle")?;
-    let effective_runtime = meta_runtime_id(reply).unwrap_or(runtime_id);
+    let effective_runtime = resolve_create_runtime_id(reply, runtime_id)?;
+    record.container_id = Some(effective_runtime.clone());
     record.accepted = Some(true);
     record.handle = Some(handle.clone());
     record.native_name = optional_text(terminal, "title")?.map(str::to_owned);
@@ -298,6 +306,15 @@ fn record_created_terminal(
         old_host,
     )?;
     record.save()
+}
+
+fn resolve_create_runtime_id(reply: &Value, expected: String) -> Result<String> {
+    if let Some(actual) = meta_runtime_id(reply)
+        && actual != expected
+    {
+        return Err("Orca terminal create runtimeId disagrees with status".into());
+    }
+    Ok(expected)
 }
 
 fn build_orca_record_state(
@@ -393,19 +410,45 @@ fn check_orca_record_state(record: &Record, worktree: &str, env: Option<&str>) -
         terminal_handle,
         environment,
         worktree: rec_worktree,
+        runtime_id,
         ..
     } = &record.host_state
     else {
         return Err("record host_state does not match runtime=orca".into());
     };
-    if !rec_worktree.is_empty() && rec_worktree != worktree {
-        return Err("Orca record worktree disagrees with config".into());
-    }
-    if environment.is_some() && environment.as_deref() != env {
-        return Err("Orca record environment disagrees with config".into());
-    }
     if *terminal_handle != record.handle {
         return Err("Orca record terminal_handle disagrees with record.handle".into());
+    }
+    let connected = !rec_worktree.is_empty() || record.handle.is_some() || runtime_id.is_some();
+    if connected {
+        verify_connected_orca_fields(
+            record,
+            rec_worktree,
+            worktree,
+            environment.as_deref(),
+            env,
+            runtime_id.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_connected_orca_fields(
+    record: &Record,
+    rec_worktree: &str,
+    worktree: &str,
+    rec_env: Option<&str>,
+    env: Option<&str>,
+    runtime_id: Option<&str>,
+) -> Result<()> {
+    if rec_worktree != worktree {
+        return Err("Orca record worktree disagrees with config".into());
+    }
+    if rec_env != env {
+        return Err("Orca record environment disagrees with config".into());
+    }
+    if record.container_id.as_deref() != runtime_id {
+        return Err("Orca record container_id disagrees with runtime_id".into());
     }
     Ok(())
 }
@@ -545,7 +588,11 @@ pub(super) fn guard_binding_socket(binding: &Binding) -> Result<()> {
     if environment.as_deref() != binding.config.orca_environment() {
         return Err("Orca binding environment disagrees with config".into());
     }
-    if runtime_id.is_some() && runtime_id.as_deref() != binding.config.orca_runtime_id() {
+    let pinned = runtime_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .ok_or("Orca binding missing pinned runtimeId; refusing message")?;
+    if binding.config.orca_runtime_id() != Some(pinned) {
         return Err("Orca binding runtimeId disagrees with config".into());
     }
     Ok(())
@@ -937,9 +984,28 @@ pub(super) fn deliver_deferred_prompt(
         .ok_or("missing returned Orca terminal handle")?;
     let (_, env) = record_orca_spec(record)?;
     verify_deferred_target(record, handle, env.as_deref(), runner)?;
-    let args = send_args(handle, prompt, env.as_deref(), true, None);
-    let reply = runner.call(record, &args)?;
+    let wait_submit = !record.orca_is_old_host();
+    let reply =
+        send_deferred_with_fallback(record, handle, prompt, env.as_deref(), wait_submit, runner)?;
     verify_prompt_acceptance(handle, &reply)
+}
+
+fn send_deferred_with_fallback(
+    record: &Record,
+    handle: &str,
+    prompt: &str,
+    env: Option<&str>,
+    wait_submit: bool,
+    runner: &impl Runner,
+) -> Result<Value> {
+    let args = send_args(handle, prompt, env, wait_submit, None);
+    match runner.call(record, &args) {
+        Ok(reply) => Ok(reply),
+        Err(error) if wait_submit && is_old_host_wait_submit_refusal(error.as_ref()) => {
+            runner.call(record, &send_args(handle, prompt, env, false, None))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn verify_deferred_target(
@@ -960,9 +1026,13 @@ pub(super) fn capture_endpoint_guard(team: &Team, record: &Record) -> Result<Hos
     if record.orca_environment() != env {
         return Err("team Orca environment differs from launched record; refusing /compact".into());
     }
+    let runtime_id = record
+        .orca_runtime_id()
+        .filter(|id| !id.is_empty())
+        .ok_or("Orca launch record missing runtimeId; refusing /compact")?;
     Ok(HostEndpointGuard::Orca {
         environment: env.map(str::to_owned),
-        runtime_id: record.orca_runtime_id().map(str::to_owned),
+        runtime_id: Some(runtime_id.to_owned()),
     })
 }
 
@@ -970,9 +1040,11 @@ pub(super) fn resolve_team_endpoint(team: &Team) -> Result<HostEndpointGuard> {
     let (_, env) = team
         .orca_spec()
         .ok_or("runtime=orca team missing host_spec")?;
+    let status = query_status_cli(&team.runtime_binary, env)?;
+    let (runtime_id, _) = parse_status_identity(&status)?;
     Ok(HostEndpointGuard::Orca {
         environment: env.map(str::to_owned),
-        runtime_id: None,
+        runtime_id: Some(runtime_id),
     })
 }
 
@@ -991,9 +1063,13 @@ pub(super) fn verify_record_endpoint(
     if record.orca_environment() != environment.as_deref() {
         return Err(format!("{label} Orca environment changed; refusing operation").into());
     }
-    if let Some(expected_rt) = runtime_id.as_deref()
-        && record.orca_runtime_id() != Some(expected_rt)
-    {
+    let expected_rt = runtime_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            format!("{label} Orca endpoint guard missing runtimeId; refusing operation")
+        })?;
+    if record.orca_runtime_id() != Some(expected_rt) {
         return Err(format!("{label} Orca runtimeId changed; refusing operation").into());
     }
     Ok(())
@@ -1490,5 +1566,16 @@ mod tests {
             code: "other".into(),
             message: "other".into(),
         }));
+        assert_eq!(
+            resolve_create_runtime_id(&json!({"_meta": {"runtimeId": "rt-1"}}), "rt-1".into())
+                .unwrap(),
+            "rt-1"
+        );
+        assert!(
+            resolve_create_runtime_id(&json!({"_meta": {"runtimeId": "rt-2"}}), "rt-1".into())
+                .is_err()
+        );
+        assert!(reject_reserved_team_name("binding").is_err());
+        assert!(reject_reserved_team_name("orca-alpha").is_ok());
     }
 }
