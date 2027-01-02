@@ -41,15 +41,21 @@ fn request_agent(r: &mut Record, runner: &impl Runner) -> Result<()> {
     let value = runner.call(r, &args)?;
     r.accepted = Some(true);
     let handle = text(&value, "/address")?;
-    if let Some(app) = &r.config.app {
-        r.app_terminal = Some(format!("{}/{handle}", app.machine));
+    if let Some(app) = r.config.core_app()
+        && let crate::host::spec::HostRecordState::HerdrCore { app_terminal, .. } =
+            &mut r.host_state
+    {
+        *app_terminal = Some(format!("{}/{handle}", app.machine));
     }
     r.handle = Some(handle);
     r.save()
 }
 fn capture_holders(r: &mut Record, runner: &impl Runner) -> Result<()> {
     let value = instance_status(r, runner)?;
-    r.core_holders = Some(holders::read(&value)?);
+    let parsed = holders::read(&value)?;
+    if let crate::host::spec::HostRecordState::HerdrCore { core_holders, .. } = &mut r.host_state {
+        *core_holders = Some(parsed);
+    }
     r.save()
 }
 fn instance_status(r: &Record, runner: &impl Runner) -> Result<Value> {
@@ -78,7 +84,7 @@ pub fn launch_args(r: &Record) -> Result<Vec<String>> {
         "--label",
         &format!("crewmoor-role={}", r.config.role),
     ]));
-    if let Some(app) = &r.config.app {
+    if let Some(app) = r.config.core_app() {
         let (space, tab) = app.local_ids()?;
         args.extend(strings(&[
             "--keep",
@@ -88,7 +94,7 @@ pub fn launch_args(r: &Record) -> Result<Vec<String>> {
             &format!("herdr.tab={tab}"),
         ]));
     }
-    if let Some(project) = &r.project {
+    if let Some(project) = r.core_project() {
         args.extend(strings(&[
             "--label",
             &format!("crewmoor-project={}", project.id),
@@ -102,7 +108,7 @@ pub fn launch_argv(r: &Record) -> Vec<String> {
     if r.config.agent == crate::config::AgentKind::OpenCode {
         return crate::opencode::prepare::core_argv(r);
     }
-    if r.config.app.is_some() || r.config.auto_compact_override.is_some() {
+    if r.config.core_app().is_some() || r.config.auto_compact_override.is_some() {
         return crate::app::child_argv(&r.config);
     }
     r.config.argv()
@@ -339,21 +345,16 @@ mod tests {
             agent_executable: "/bin/true".into(),
             agent_version: None,
             agent_args: Vec::new(),
-            app: None,
-            app_target: None,
-            host: None,
             feedback_instance: None,
             initial_prompt: None,
             opencode: None,
             feedback_registry: None,
             tool_guard: None,
-            workspace_label: None,
             label: None,
-            team_workspace: None,
-            team_project: None,
             trust_cwd: false,
             defer_initial_prompt: false,
             auto_compact_override: None,
+            host_spec: None,
         };
         let mut rec = Record::prepare(cfg, &dir.join("launch")).unwrap();
         rec.handle = Some("t1".into());

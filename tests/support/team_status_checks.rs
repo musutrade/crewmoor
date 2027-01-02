@@ -282,6 +282,16 @@ fn assert_tui_status_json(stdout: &[u8]) {
     assert_eq!(roles[0]["role"], "lead");
     assert_eq!(roles[0]["is_dispatcher"], true);
     assert_eq!(roles[0]["agent_state"], "unknown");
+    assert_eq!(roles[0]["capabilities"]["idle_gate"], "hook_only");
+    assert_eq!(
+        roles[0]["capabilities"]["session_integrity"],
+        "pre_submit_check"
+    );
+    assert_eq!(roles[0]["capabilities"]["has_delivery_hold_window"], false);
+    assert_eq!(
+        roles[0]["capabilities"]["supports_interactive_compact"],
+        true
+    );
     assert_eq!(roles[0]["launch"]["facts_scope"], "recorded_at_launch");
     assert_eq!(roles[0]["launch"]["phase"], "observed");
     assert_eq!(roles[0]["binding"]["status"], "not_applicable");
@@ -543,6 +553,28 @@ fn assert_four_agent_status(team_dir: &Path, registry: &Path) {
     let roles = doc["roles"].as_array().unwrap();
     assert_eq!(roles[0]["antigravity_pending_tickets"]["status"], "present");
     assert_eq!(roles[0]["antigravity_pending_tickets"]["has_pending"], true);
+    assert_eq!(
+        roles[0]["capabilities"]["session_integrity"],
+        "pre_invocation_atomic"
+    );
+    assert_eq!(roles[0]["capabilities"]["idle_gate"], "native_if_idle");
+    assert_eq!(roles[0]["capabilities"]["has_delivery_hold_window"], true);
+    assert_eq!(
+        roles[0]["capabilities"]["supports_native_working_report"],
+        true
+    );
+    assert_eq!(
+        roles[0]["capabilities"]["supports_interactive_compact"],
+        true
+    );
+    assert_eq!(
+        roles[3]["capabilities"]["supports_interactive_compact"],
+        false
+    );
+    assert_eq!(
+        roles[1]["capabilities"]["supports_interactive_compact"],
+        true
+    );
     assert!(registry.join("agy-tickets/tok1.pending").is_file());
     assert_eq!(roles[1]["feedback"]["session_registered"], false);
     assert_eq!(roles[1]["binding"]["status"], "unbound");

@@ -45,6 +45,7 @@ pub struct RoleStatus {
     pub role: String,
     pub is_dispatcher: bool,
     pub agent: AgentKind,
+    pub capabilities: crate::decisions::capability_matrix::CapabilityMatrix,
     #[serde(
         default,
         skip_serializing_if = "crate::config::WorkspaceMode::is_default"
@@ -460,6 +461,7 @@ fn inspect_role(
         role: role.role.clone(),
         is_dispatcher: role.role == team.dispatcher,
         agent: role.agent.clone(),
+        capabilities: team.adapter().capabilities(&role.agent),
         workspace_mode: role.workspace_mode,
         workspace_read_only_clean,
         agent_state: "unknown",

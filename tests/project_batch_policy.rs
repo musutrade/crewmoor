@@ -598,16 +598,17 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
         runtime: Runtime::Tui,
         runtime_binary: agent_bin.clone(),
         runtime_version: "herdr 0.9.5".into(),
-        host: Some(Host {
-            socket: sock.clone(),
-            server_version: "0.9.5".into(),
-            workspace_id: None,
+        host_spec: Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+            host: Some(Host {
+                socket: sock.clone(),
+                server_version: "0.9.5".into(),
+                workspace_id: None,
+            }),
+            workspace_label: None,
         }),
-        app_target: None,
         feedback_registry: reg.clone(),
         evidence: feedback::Evidence::Synthetic,
         dispatcher: "lead".into(),
-        workspace_label: None,
         roles: vec![
             role_spec("lead", &repo, &agent_bin, None, WorkspaceMode::ReadWrite),
             role_spec(
@@ -888,7 +889,7 @@ fn trust_check_verifies_components_and_detects_sha256_symlink_and_protocol_drift
     );
     let checker_sha = sha256_file(&checker);
 
-    // 1. Trusted checker with matching SHA-256 -> trusted (verifies CMRA/v3 protocol metadata).
+    // 1. Trusted checker with matching SHA-256 -> trusted (verifies CMRA/v4 protocol metadata).
     let ok = run_trust_check(&TrustCheckOptions {
         checker: Some(checker.clone()),
         expected_checker_sha256: Some(checker_sha.clone()),
@@ -897,8 +898,8 @@ fn trust_check_verifies_components_and_detects_sha256_symlink_and_protocol_drift
     });
     assert!(!ok.drift_detected);
     assert_eq!(ok.overall, "trusted");
-    assert_eq!(ok.cmra_protocol_version, 3);
-    assert_eq!(ok.cmra_required_capabilities, 0x000F);
+    assert_eq!(ok.cmra_protocol_version, 4);
+    assert_eq!(ok.cmra_required_capabilities, 0x001F);
     let compact = format_trust_compact(&ok);
     assert!(compact.contains("信任锚握手：trusted"));
 
@@ -1040,7 +1041,7 @@ fn role_spec(
         initial_prompt: None,
         message_constraint: None,
         tool_policy,
-        tab_id: None,
+        host_placement: None,
         opencode: None,
         label: None,
         trust_cwd: false,
@@ -1089,12 +1090,14 @@ fn prepare_observed_role(
         agent_executable: team.runtime_binary.clone(),
         agent_version: None,
         agent_args: Vec::new(),
-        app: None,
-        app_target: None,
-        host: Some(Host {
-            socket: sock.to_path_buf(),
-            server_version: "0.9.5".into(),
-            workspace_id: None,
+        host_spec: Some(crewmoor::host::spec::HostConfig::HerdrTui {
+            host: Some(Host {
+                socket: sock.to_path_buf(),
+                server_version: "0.9.5".into(),
+                workspace_id: None,
+            }),
+            workspace_label: None,
+            team_workspace: None,
         }),
         feedback_instance: Some(ctx.instance),
         initial_prompt: None,
@@ -1111,10 +1114,7 @@ fn prepare_observed_role(
             settings: None,
             plugin: None,
         }),
-        workspace_label: None,
         label: None,
-        team_workspace: None,
-        team_project: None,
         trust_cwd: false,
         defer_initial_prompt: false,
         auto_compact_override: None,
@@ -1123,7 +1123,13 @@ fn prepare_observed_role(
     rec.phase = Phase::Observed;
     rec.accepted = Some(true);
     rec.handle = Some(format!("w1:p-{role}"));
-    rec.workspace_id = Some("w1".into());
+    rec.host_state = crewmoor::host::spec::HostRecordState::HerdrTui {
+        socket_inode: None,
+        terminal_id: None,
+        workspace_id: Some("w1".into()),
+        tab_id: None,
+        workspace_owned: None,
+    };
     rec.capture_socket().unwrap();
     rec.save().unwrap();
 }
@@ -1136,10 +1142,10 @@ fn sample_binding_for_team(team: &Team, team_dir: &Path, sock: &Path) -> Binding
         serde_json::from_slice(&fs::read(team_dir.join("roles/worker/context.json")).unwrap())
             .unwrap();
     Binding {
+        schema_version: Some(crewmoor::config::CURRENT_SCHEMA_VERSION),
         config: BindingConfig {
             runtime: Runtime::Tui,
-            core_id: None,
-            core_version: None,
+            host_spec: Some(crewmoor::host::spec::HostMessageConfig::HerdrTui {}),
             runtime_binary: team.runtime_binary.clone(),
             socket: sock.to_path_buf(),
             feedback_registry: team.feedback_registry.clone(),
@@ -1159,26 +1165,30 @@ fn sample_binding_for_team(team: &Team, team_dir: &Path, sock: &Path) -> Binding
             },
         },
         team: team.team.clone(),
-        socket_device: 0,
-        socket_inode: 0,
+        host_binding: crewmoor::host::spec::HostBindingState::HerdrTui {
+            socket_device: 0,
+            socket_inode: 0,
+        },
         dispatcher: Member {
             context: lead_ctx,
             handle: "w1:p-lead".into(),
-            terminal_id: None,
-            workspace_id: Some("w1".into()),
-            core: None,
+            host_member: crewmoor::host::spec::HostMemberState::HerdrTui {
+                terminal_id: None,
+                workspace_id: Some("w1".into()),
+                process: None,
+            },
             native_session: Some("sess-lead".into()),
-            process: None,
             opencode: None,
         },
         worker: Member {
             context: worker_ctx,
             handle: "w1:p-worker".into(),
-            terminal_id: None,
-            workspace_id: Some("w1".into()),
-            core: None,
+            host_member: crewmoor::host::spec::HostMemberState::HerdrTui {
+                terminal_id: None,
+                workspace_id: Some("w1".into()),
+                process: None,
+            },
             native_session: Some("sess-worker".into()),
-            process: None,
             opencode: None,
         },
     }

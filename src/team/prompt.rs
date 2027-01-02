@@ -9,7 +9,7 @@
 
 use crate::{
     Result,
-    config::{AgentKind, Runtime},
+    config::AgentKind,
     core,
     native::{Native, Runner, strings},
     record::Record,
@@ -75,29 +75,10 @@ fn send_bound_prompt(
     prompt: &str,
     transport: &impl crate::message::Transport,
 ) -> Result<()> {
-    let args = match binding.config.runtime {
-        Runtime::Tui => strings(&["agent", "prompt", &member.handle, prompt]),
-        Runtime::Core => strings(&["send", &member.handle, prompt]),
-    };
+    let adapter = binding.adapter();
+    let args = adapter.prompt_args(&member.handle, prompt);
     let reply = transport.call(&binding.config, &args)?;
-    verify_bound_prompt_reply(&binding.config.runtime, &reply)
-}
-
-fn verify_bound_prompt_reply(runtime: &Runtime, reply: &Value) -> Result<()> {
-    match runtime {
-        Runtime::Core => {
-            reply["turn"]
-                .as_u64()
-                .ok_or("missing core deferred Codex initial prompt turn")?;
-            Ok(())
-        }
-        Runtime::Tui => {
-            if reply["type"] != "agent_prompted" {
-                return Err("Herdr did not acknowledge the deferred Codex initial prompt".into());
-            }
-            Ok(())
-        }
-    }
+    adapter.verify_bound_prompt_reply(&reply)
 }
 
 pub fn deliver_all(
@@ -129,10 +110,10 @@ pub fn deliver_all(
 
 pub fn deliver_native(record: &Record, prompt: &str) -> Result<()> {
     record.guard()?;
-    match record.config.runtime {
-        Runtime::Core => deliver_core(record, prompt, &Native, &mut core_send_native),
-        Runtime::Tui => deliver_tui(record, prompt, &Native),
-    }
+    record
+        .config
+        .adapter()
+        .deliver_deferred_prompt(record, prompt, &Native)
 }
 
 pub(crate) fn deliver_core(
@@ -160,7 +141,7 @@ pub(crate) fn core_send_params(handle: &str, prompt: &str) -> Value {
     json!({"terminal": handle, "text": prompt, "force": false, "wait": false})
 }
 
-fn core_send_native(record: &Record, handle: &str, prompt: &str) -> Result<Value> {
+pub(crate) fn core_send_native(record: &Record, handle: &str, prompt: &str) -> Result<Value> {
     core_send_with(record, handle, prompt, crate::message::core_send_timeout())
 }
 
@@ -239,27 +220,29 @@ mod tests {
             agent_executable: Path::new("/bin/true").to_path_buf(),
             agent_version: Some("1.5.31".into()),
             agent_args: Vec::new(),
-            app: None,
-            app_target: None,
-            host: None,
             feedback_instance: None,
             initial_prompt: Some("hello".into()),
             opencode: None,
             feedback_registry: None,
             tool_guard: None,
-            workspace_label: None,
             label: None,
-            team_workspace: None,
-            team_project: None,
             trust_cwd: false,
             defer_initial_prompt: true,
             auto_compact_override: None,
+            host_spec: None,
         };
         let mut record = Record::prepare(config, &cwd.join("launch")).unwrap();
         record.handle = Some("t1".into());
         record.created_ms = Some(123);
-        record.terminal_id = Some("term1".into());
-        record.workspace_id = Some("ws1".into());
+        if let crate::host::spec::HostRecordState::HerdrTui {
+            terminal_id,
+            workspace_id,
+            ..
+        } = &mut record.host_state
+        {
+            *terminal_id = Some("term1".into());
+            *workspace_id = Some("ws1".into());
+        }
         record
     }
 
@@ -397,9 +380,21 @@ mod tests {
         assert!(err.to_string().contains("did not acknowledge"), "{err}");
         assert!(deliver_native(&record, "hello").is_err());
 
-        verify_bound_prompt_reply(&Runtime::Core, &json!({"turn": 1})).unwrap();
-        assert!(verify_bound_prompt_reply(&Runtime::Core, &json!({})).is_err());
-        verify_bound_prompt_reply(&Runtime::Tui, &json!({"type": "agent_prompted"})).unwrap();
-        assert!(verify_bound_prompt_reply(&Runtime::Tui, &json!({"type": "bad"})).is_err());
+        crate::host::HostAdapter::HerdrCore
+            .verify_bound_prompt_reply(&json!({"turn": 1}))
+            .unwrap();
+        assert!(
+            crate::host::HostAdapter::HerdrCore
+                .verify_bound_prompt_reply(&json!({}))
+                .is_err()
+        );
+        crate::host::HostAdapter::HerdrTui
+            .verify_bound_prompt_reply(&json!({"type": "agent_prompted"}))
+            .unwrap();
+        assert!(
+            crate::host::HostAdapter::HerdrTui
+                .verify_bound_prompt_reply(&json!({"type": "bad"}))
+                .is_err()
+        );
     }
 }

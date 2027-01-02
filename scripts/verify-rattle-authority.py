@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed end-to-end verifier for CrewMoor Rattle Authority (CMRA v3).
+"""Fail-closed end-to-end verifier for CrewMoor Rattle Authority (CMRA v4).
 
 Steps (any failure aborts fail-closed with a non-zero exit code):
 1. Build `//cli:crewmoor-rattle-authority` via Bazel (`-O3` pure Linux x86-64 Rattle ELF).
@@ -10,7 +10,7 @@ Steps (any failure aborts fail-closed with a non-zero exit code):
 6. Execute `cargo test --locked --test rattle_authority_differential` pinned to the built ELF + SHA-256.
 7. Execute `cargo test --locked --test rattle_authority_runtime` and `hooks/tool-rule-hook` tests under both
    `CREWMOOR_RATTLE_AUTHORITY_MODE=enforce` and `shadow`.
-8. Emit a machine-readable JSON receipt (`schema: "crewmoor-rattle-authority-verify/v3"`).
+8. Emit a machine-readable JSON receipt (`schema: "crewmoor-rattle-authority-verify/v4"`).
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ EXPECTED_BAZEL_TESTS = (
     "//message_protocol:message_protocol_test",
     "//policy_kernel:policy_kernel_test",
     "//journal_repair:journal_repair_test",
+    "//capability_matrix:capability_matrix_test",
 )
 BAZEL_TEST_LINE_RE = re.compile(r"^(//[^\s]+)\s+(?:\(cached\)\s+)?([A-Z_]+)\b")
 
@@ -105,13 +106,14 @@ def write_receipt(output: str | None, receipt: dict[str, Any]) -> None:
 
 def verify(rattle_repo: str | None, bazel_bin_cmd: str) -> dict[str, Any]:
     receipt: dict[str, Any] = {
-        "schema": "crewmoor-rattle-authority-verify/v3",
-        "protocol": "CMRA/v3",
+        "schema": "crewmoor-rattle-authority-verify/v4",
+        "protocol": "CMRA/v4",
         "modules": [
             "lifecycle",
             "message_protocol",
             "policy_kernel",
             "journal_repair",
+            "capability_matrix",
         ],
         "passed": False,
         "binary_sha256": None,

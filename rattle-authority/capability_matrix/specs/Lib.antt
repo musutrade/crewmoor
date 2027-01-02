@@ -1,0 +1,276 @@
+-- Formal specifications for CrewMoor capability-matrix decision kernel
+-- (`//capability_matrix`, CMRA v4, opcodes 0x60..=0x65).
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use ◌-◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+
+pub data AgentKind : Type 0 where
+  Codex : AgentKind
+  Claude : AgentKind
+  OpenCode : AgentKind
+  Antigravity : AgentKind
+
+pub data SessionIntegrity : Type 0 where
+  None : SessionIntegrity
+  PreSubmitCheck : SessionIntegrity
+  PreInvocationAtomic : SessionIntegrity
+
+pub data IdleGate : Type 0 where
+  None : IdleGate
+  HookOnly : IdleGate
+  NativeIfIdle : IdleGate
+
+pub data ToolPolicyHost : Type 0 where
+  None : ToolPolicyHost
+  FailOpen : ToolPolicyHost
+  FailClosed : ToolPolicyHost
+
+pub data ContextMeter : Type 0 where
+  Unknown : ContextMeter
+  NativeStepTokens : ContextMeter
+  NativeWindow : ContextMeter
+
+pub data IntakeIdempotency : Type 0 where
+  AtMostOnce : IntakeIdempotency
+  ReceiverDedup : IntakeIdempotency
+
+pub data EndpointIdentity : Type 0 where
+  UnixSocketInode : EndpointIdentity
+  RuntimeHandle : EndpointIdentity
+  RemoteEndpoint : EndpointIdentity
+
+pub record CapabilityMatrix : Type 0 where
+  pub session_integrity : SessionIntegrity
+  pub idle_gate : IdleGate
+  pub tool_policy_host : ToolPolicyHost
+  pub context_meter : ContextMeter
+  pub intake_idempotency : IntakeIdempotency
+  pub endpoint_identity : EndpointIdentity
+  pub has_delivery_hold_window : Bool
+  pub supports_native_working_report : Bool
+  pub supports_interactive_compact : Bool
+
+pub data CapsCompactAdmission : Type 0 where
+  DenyUnsupported : CapsCompactAdmission
+  DenyContainerBusy : CapsCompactAdmission
+  DenyHookNotIdle : CapsCompactAdmission
+  DenyNoIdleGate : CapsCompactAdmission
+  DenyNativeNotIdle : CapsCompactAdmission
+  AllowHookVerified : CapsCompactAdmission
+  AllowNativeIfIdle : CapsCompactAdmission
+
+pub record CapsCompactAdmissionFacts : Type 0 where
+  pub caps : CapabilityMatrix
+  pub container_busy : Bool
+  pub hook_reports_idle : Bool
+  pub native_reported : Bool
+  pub native_reports_idle : Bool
+  pub native_reports_done : Bool
+
+pub data ResendAdmission : Type 0 where
+  DenyAtMostOnce : ResendAdmission
+  DenyAutoRetryForbidden : ResendAdmission
+  DenyMissingIdempotencyKey : ResendAdmission
+  DenyNotUnconfirmed : ResendAdmission
+  AllowExplicitDedupResend : ResendAdmission
+
+pub record ResendAdmissionFacts : Type 0 where
+  pub caps : CapabilityMatrix
+  pub explicit_operator_request : Bool
+  pub has_receipt_idempotency_key : Bool
+  pub previous_delivery_unconfirmed : Bool
+
+pub data CapsReconcileVerdict : Type 0 where
+  AllowExpired : CapsReconcileVerdict
+  DenyWaitWindowNotElapsed : CapsReconcileVerdict
+  DenyNotIdleOrActiveInvocation : CapsReconcileVerdict
+  AllowNativeIdle : CapsReconcileVerdict
+  AllowHookIdle : CapsReconcileVerdict
+
+pub record CapsReconcileFacts : Type 0 where
+  pub caps : CapabilityMatrix
+  pub now_ms : ℕ
+  pub created_ms : ℕ
+  pub expires_ms : ℕ
+  pub required_wait_ms : ℕ
+  pub native_reports_idle_or_done : Bool
+  pub hook_reports_idle : Bool
+  pub has_active_invocation : Bool
+  pub invocation_received_ms : ℕ
+  pub latest_stop_non_idle : Bool
+
+pub data DeliveryGuardVerdict : Type 0 where
+  UnverifiedRefused : DeliveryGuardVerdict
+  NonAtomicPreSubmit : DeliveryGuardVerdict
+  AtomicPreInvocation : DeliveryGuardVerdict
+
+pub record DeliveryGuardFacts : Type 0 where
+  pub caps : CapabilityMatrix
+  pub pre_submit_verified : Bool
+  pub session_unchanged : Bool
+  pub endpoint_verified : Bool
+
+pub data UniversalConfigError : Type 0 where
+  Ok : UniversalConfigError
+  HostSpecRuntimeMismatch : UniversalConfigError
+  OpenCodeOptionsRequireOpenCode : UniversalConfigError
+  TrustCwdUnsupportedAgent : UniversalConfigError
+  TrustCwdConflictsWithSettings : UniversalConfigError
+  AutoCompactRequiresAntigravity : UniversalConfigError
+
+pub record UniversalConfigFacts : Type 0 where
+  pub agent : AgentKind
+  pub has_opencode_options : Bool
+  pub trust_cwd : Bool
+  pub has_explicit_settings_arg : Bool
+  pub has_auto_compact_override : Bool
+  pub has_host_spec : Bool
+  pub host_spec_matches_runtime : Bool
+
+pub data UniversalTeamError : Type 0 where
+  Ok : UniversalTeamError
+  HostSpecRuntimeMismatch : UniversalTeamError
+  RoleHostPlacementMismatch : UniversalTeamError
+  NeedTwoDistinctRoles : UniversalTeamError
+  DispatcherNotInRoles : UniversalTeamError
+
+pub record UniversalTeamFacts : Type 0 where
+  pub total_role_count : ℕ
+  pub distinct_role_count : ℕ
+  pub dispatcher_in_roles : Bool
+  pub host_spec_matches_runtime : Bool
+  pub all_roles_host_placement_match_runtime : Bool
+
+abbrev pub not-b : Bool → Bool
+not-b true = false
+not-b false = true
+
+abbrev pub and-b : Bool → Bool → Bool
+and-b true b = b
+and-b false _ = false
+
+abbrev pub or-b : Bool → Bool → Bool
+or-b true _ = true
+or-b false b = b
+
+abbrev pub elapsed-at-least : ℕ → ℕ → ℕ → Bool
+elapsed-at-least now start req = and-b (leb start now) (leb req (now - start))
+
+abbrev pub is-receiver-dedup : IntakeIdempotency → Bool
+is-receiver-dedup = elim [
+    IntakeIdempotency.AtMostOnce ↦ false
+  | IntakeIdempotency.ReceiverDedup ↦ true
+]
+
+abbrev pub is-agent-opencode : AgentKind → Bool
+is-agent-opencode = elim [
+    AgentKind.Codex ↦ false
+  | AgentKind.Claude ↦ false
+  | AgentKind.OpenCode ↦ true
+  | AgentKind.Antigravity ↦ false
+]
+
+abbrev pub is-agent-antigravity : AgentKind → Bool
+is-agent-antigravity = elim [
+    AgentKind.Codex ↦ false
+  | AgentKind.Claude ↦ false
+  | AgentKind.OpenCode ↦ false
+  | AgentKind.Antigravity ↦ true
+]
+
+abbrev pub is-agent-trust-supported : AgentKind → Bool
+is-agent-trust-supported = elim [
+    AgentKind.Codex ↦ true
+  | AgentKind.Claude ↦ false
+  | AgentKind.OpenCode ↦ false
+  | AgentKind.Antigravity ↦ true
+]
+
+abbrev pub decide-compact-admission-by-caps : CapsCompactAdmissionFacts → CapsCompactAdmission
+decide-compact-admission-by-caps f =
+  cond (not-b f.caps.supports_interactive_compact)
+    CapsCompactAdmission.DenyUnsupported
+    (cond f.container_busy
+      CapsCompactAdmission.DenyContainerBusy
+      (cond (not-b f.hook_reports_idle)
+        CapsCompactAdmission.DenyHookNotIdle
+        (elim f.caps.idle_gate [
+          IdleGate.None ↦ CapsCompactAdmission.DenyNoIdleGate
+        | IdleGate.HookOnly ↦ CapsCompactAdmission.AllowHookVerified
+        | IdleGate.NativeIfIdle ↦
+            cond f.native_reports_idle
+              CapsCompactAdmission.AllowNativeIfIdle
+              (cond (and-b f.native_reported (not-b f.native_reports_done))
+                CapsCompactAdmission.DenyNativeNotIdle
+                CapsCompactAdmission.AllowHookVerified)
+        ])))
+
+abbrev pub decide-resend-admission-by-caps : ResendAdmissionFacts → ResendAdmission
+decide-resend-admission-by-caps f =
+  cond (not-b (is-receiver-dedup f.caps.intake_idempotency))
+    ResendAdmission.DenyAtMostOnce
+    (cond (not-b f.explicit_operator_request)
+      ResendAdmission.DenyAutoRetryForbidden
+      (cond (not-b f.has_receipt_idempotency_key)
+        ResendAdmission.DenyMissingIdempotencyKey
+        (cond (not-b f.previous_delivery_unconfirmed)
+          ResendAdmission.DenyNotUnconfirmed
+          ResendAdmission.AllowExplicitDedupResend)))
+
+abbrev pub decide-reconcile-by-caps : CapsReconcileFacts → CapsReconcileVerdict
+decide-reconcile-by-caps f =
+  cond (leb f.expires_ms f.now_ms)
+    CapsReconcileVerdict.AllowExpired
+    (cond (not-b (elapsed-at-least f.now_ms f.created_ms f.required_wait_ms))
+      CapsReconcileVerdict.DenyWaitWindowNotElapsed
+      (cond f.latest_stop_non_idle
+        CapsReconcileVerdict.DenyNotIdleOrActiveInvocation
+        (cond f.caps.supports_native_working_report
+          (cond (not-b f.native_reports_idle_or_done)
+            CapsReconcileVerdict.DenyNotIdleOrActiveInvocation
+            (cond (or-b (not-b f.has_active_invocation)
+                    (and-b f.caps.has_delivery_hold_window
+                      (elapsed-at-least f.now_ms f.invocation_received_ms f.required_wait_ms)))
+              CapsReconcileVerdict.AllowNativeIdle
+              CapsReconcileVerdict.DenyNotIdleOrActiveInvocation))
+          (cond (and-b f.hook_reports_idle (not-b f.has_active_invocation))
+            CapsReconcileVerdict.AllowHookIdle
+            CapsReconcileVerdict.DenyNotIdleOrActiveInvocation))))
+
+abbrev pub decide-delivery-guard-by-caps : DeliveryGuardFacts → DeliveryGuardVerdict
+decide-delivery-guard-by-caps f =
+  cond (or-b (not-b f.endpoint_verified) (or-b (not-b f.session_unchanged) (not-b f.pre_submit_verified)))
+    DeliveryGuardVerdict.UnverifiedRefused
+    (elim f.caps.session_integrity [
+      SessionIntegrity.None ↦ DeliveryGuardVerdict.UnverifiedRefused
+    | SessionIntegrity.PreSubmitCheck ↦ DeliveryGuardVerdict.NonAtomicPreSubmit
+    | SessionIntegrity.PreInvocationAtomic ↦ DeliveryGuardVerdict.AtomicPreInvocation
+    ])
+
+abbrev pub validate-universal-config-facts : UniversalConfigFacts → UniversalConfigError
+validate-universal-config-facts f =
+  cond (and-b f.has_host_spec (not-b f.host_spec_matches_runtime))
+    UniversalConfigError.HostSpecRuntimeMismatch
+    (cond (and-b f.has_opencode_options (not-b (is-agent-opencode f.agent)))
+      UniversalConfigError.OpenCodeOptionsRequireOpenCode
+      (cond (and-b f.trust_cwd (not-b (is-agent-trust-supported f.agent)))
+        UniversalConfigError.TrustCwdUnsupportedAgent
+        (cond (and-b f.trust_cwd (and-b (is-agent-antigravity f.agent) f.has_explicit_settings_arg))
+          UniversalConfigError.TrustCwdConflictsWithSettings
+          (cond (and-b f.has_auto_compact_override (not-b (is-agent-antigravity f.agent)))
+            UniversalConfigError.AutoCompactRequiresAntigravity
+            UniversalConfigError.Ok))))
+
+abbrev pub validate-universal-team-facts : UniversalTeamFacts → UniversalTeamError
+validate-universal-team-facts f =
+  cond (not-b f.host_spec_matches_runtime)
+    UniversalTeamError.HostSpecRuntimeMismatch
+    (cond (not-b f.all_roles_host_placement_match_runtime)
+      UniversalTeamError.RoleHostPlacementMismatch
+      (cond (or-b (not-b (eqb f.distinct_role_count f.total_role_count)) (ltb f.distinct_role_count 2))
+        UniversalTeamError.NeedTwoDistinctRoles
+        (cond (not-b f.dispatcher_in_roles)
+          UniversalTeamError.DispatcherNotInRoles
+          UniversalTeamError.Ok)))

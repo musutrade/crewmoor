@@ -139,7 +139,7 @@ fn created(w: &Workspace, t: &Tab) -> Value {
 }
 impl Server {
     fn tui(&self, r: &Record, args: &[String]) -> crewmoor::Result<Value> {
-        let host = r.config.host.as_ref().unwrap();
+        let host = r.config.tui_host().unwrap();
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         match a[..2] {
             ["status", "server"] => {
@@ -409,10 +409,10 @@ fn tui_team_creates_one_labeled_workspace_with_one_role_tab_each() {
         let record = setup.record("fq455", role);
         assert_eq!(tab.cwd, setup.cwd("fq455", role).display().to_string());
         assert_eq!(tab.panes[0].label.as_deref(), Some(tab.label.as_str()));
-        assert_eq!(record.workspace_id.as_deref(), Some(workspace.id.as_str()));
-        assert_eq!(record.tab_id.as_deref(), Some(tab.id.as_str()));
+        assert_eq!(record.tui_workspace_id(), Some(workspace.id.as_str()));
+        assert_eq!(record.tui_tab_id(), Some(tab.id.as_str()));
         assert_eq!(record.handle.as_deref(), Some(tab.panes[0].id.as_str()));
-        assert_eq!(record.workspace_owned, Some(true));
+        assert_eq!(record.tui_workspace_owned(), Some(true));
         assert!(tab.env.contains(&setup.marker("fq455", role)));
         assert_eq!(tab.env.iter().filter(|e| e.contains("INSTANCE")).count(), 1);
         assert_eq!(state.agents[&format!("fq455-{role}")], tab.panes[0].id);
@@ -473,7 +473,11 @@ fn two_teams_with_the_same_role_names_never_collide_on_agent_names() {
 fn team_stop_closes_the_owned_workspace_only_after_its_last_role() {
     let setup = Setup::new();
     setup.start(setup.team("own", "")).unwrap();
-    let id = setup.record("own", "lead").workspace_id.unwrap();
+    let id = setup
+        .record("own", "lead")
+        .tui_workspace_id()
+        .unwrap()
+        .to_owned();
     setup.server.calls.borrow_mut().clear();
     setup.stop("own").unwrap();
     let calls = setup.server.calls.borrow();
@@ -494,7 +498,11 @@ fn team_stop_closes_the_owned_workspace_only_after_its_last_role() {
 fn team_stop_never_closes_a_workspace_holding_a_user_tab() {
     let setup = Setup::new();
     setup.start(setup.team("shared", "")).unwrap();
-    let id = setup.record("shared", "lead").workspace_id.unwrap();
+    let id = setup
+        .record("shared", "lead")
+        .tui_workspace_id()
+        .unwrap()
+        .to_owned();
     setup.server.user_tab(&id);
     setup.stop("shared").unwrap();
     assert_eq!(setup.server.count(&["workspace", "close"]), 0);
@@ -508,7 +516,12 @@ fn external_workspace_receives_role_tabs_and_is_never_renamed_or_closed() {
     let setup = Setup::new();
     let id = setup.server.user_workspace();
     let mut config = setup.team("guest", "");
-    config.host.as_mut().unwrap().workspace_id = Some(id.clone());
+    let mut host = config.tui_host().unwrap().clone();
+    host.workspace_id = Some(id.clone());
+    config.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+        host: Some(host),
+        workspace_label: None,
+    });
     setup.start(config).unwrap();
     assert_eq!(setup.server.count(&["workspace", "create"]), 0);
     assert_eq!(setup.server.count(&["workspace", "get"]), 4);
@@ -519,8 +532,8 @@ fn external_workspace_receives_role_tabs_and_is_never_renamed_or_closed() {
     assert_eq!(setup.server.count(&["tab", "rename"]), 0);
     for role in ROLES {
         let record = setup.record("guest", role);
-        assert_eq!(record.workspace_owned, Some(false));
-        assert_eq!(record.workspace_id.as_deref(), Some(id.as_str()));
+        assert_eq!(record.tui_workspace_owned(), Some(false));
+        assert_eq!(record.tui_workspace_id(), Some(id.as_str()));
     }
     setup.server.calls.borrow_mut().clear();
     setup.stop("guest").unwrap();
@@ -531,7 +544,12 @@ fn external_workspace_receives_role_tabs_and_is_never_renamed_or_closed() {
     // A missing external workspace is refused before any tab is created.
     let setup = Setup::new();
     let mut config = setup.team("absent", "");
-    config.host.as_mut().unwrap().workspace_id = Some("w404".into());
+    let mut missing_host = config.tui_host().unwrap().clone();
+    missing_host.workspace_id = Some("w404".into());
+    config.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+        host: Some(missing_host),
+        workspace_label: None,
+    });
     let error = setup.start(config).unwrap_err().to_string();
     assert!(error.contains("role lead start failed"));
     assert_eq!(setup.server.count(&["tab"]), 0);
@@ -545,26 +563,45 @@ fn labels_and_workspace_ids_are_validated_before_any_write() {
         config.roles[1].label = Some(bad.into());
         assert!(config.validate().is_err(), "{bad:?}");
         let mut config = setup.team("bad", "");
-        config.workspace_label = Some(bad.into());
+        let host = config.tui_host().cloned();
+        config.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+            host,
+            workspace_label: Some(bad.into()),
+        });
         assert!(config.validate().is_err(), "{bad:?}");
     }
     let mut config = setup.team("bad", "");
     config.roles[1].label = Some("审计 audit · v2".into());
-    config.workspace_label = Some("长".repeat(64));
+    let host = config.tui_host().cloned();
+    config.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+        host,
+        workspace_label: Some("长".repeat(64)),
+    });
     config.validate().unwrap();
     for bad in ["", "w 1", "--x", "w1;rm"] {
         let mut config = setup.team("bad", "");
-        config.host.as_mut().unwrap().workspace_id = Some(bad.into());
+        let mut host = config.tui_host().unwrap().clone();
+        host.workspace_id = Some(bad.into());
+        config.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+            host: Some(host),
+            workspace_label: None,
+        });
         assert!(config.validate().is_err(), "{bad:?}");
     }
     let mut config = setup.team("bad", "");
     config.runtime = Runtime::Core;
-    config.host = None;
-    config.app_target = Some(setup.base().join("app-target.toml"));
+    config.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+        app_target: Some(setup.base().join("app-target.toml")),
+    });
     config.validate().unwrap();
-    config.workspace_label = Some("x".into());
+    config.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+        host: None,
+        workspace_label: Some("x".into()),
+    });
     assert!(config.validate().is_err());
-    config.workspace_label = None;
+    config.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+        app_target: Some(setup.base().join("app-target.toml")),
+    });
     config.roles[0].label = Some("x".into());
     config.validate().unwrap();
     config.roles[0].label = Some("--bad".into());
@@ -597,8 +634,8 @@ fn single_private_launch_labels_its_workspace_tab_and_pane_readably() {
     assert_eq!(flag(create, "--label"), "test-team");
     assert!(calls.contains(&strings(&["tab", "rename", "w1:t1", "probe · codex"])));
     assert!(calls.contains(&strings(&["pane", "rename", "w1:p1", "probe · codex"])));
-    assert_eq!(r.workspace_owned, Some(true));
-    assert_eq!(r.tab_id.as_deref(), Some("w1:t1"));
+    assert_eq!(r.tui_workspace_owned(), Some(true));
+    assert_eq!(r.tui_tab_id(), Some("w1:t1"));
 }
 
 #[test]
@@ -609,12 +646,15 @@ fn older_records_without_ownership_keep_closing_their_own_workspace() {
         let root = team::launch_root(&setup.team_dir("legacy"), role);
         let path = root.join("record.json");
         let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let object = value.as_object_mut().unwrap();
-        object.remove("workspace_owned");
-        object.remove("tab_id");
+        let state = value["host_state"].as_object_mut().unwrap();
+        state.remove("workspace_owned");
+        state.remove("tab_id");
         fs::write(&path, value.to_string()).unwrap();
         let record = Record::load(&root).unwrap();
-        assert_eq!((record.workspace_owned, record.tab_id), (None, None));
+        assert_eq!(
+            (record.tui_workspace_owned(), record.tui_tab_id()),
+            (None, None)
+        );
     }
     setup.stop("legacy").unwrap();
     assert_eq!(setup.server.count(&["workspace", "close"]), 1);
@@ -666,8 +706,9 @@ fn core_multi_worktree_team_shares_one_space_with_distinct_tabs_and_names() {
     let mut config = setup.team("fqcore", "");
     config.runtime = Runtime::Core;
     config.runtime_version = "hc 0.1.15".into();
-    config.host = None;
-    config.app_target = Some(target);
+    config.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+        app_target: Some(target),
+    });
     for role in &mut config.roles {
         role.agent = AgentKind::Codex;
         role.agent_args = strings(&["--no-alt-screen"]);
@@ -693,11 +734,11 @@ fn core_multi_worktree_team_shares_one_space_with_distinct_tabs_and_names() {
     )
     .unwrap();
     let records: Vec<_> = ROLES.iter().map(|r| setup.record("fqcore", r)).collect();
-    let lead = records[0].project.clone().unwrap();
+    let lead = records[0].core_project().cloned().unwrap();
     let mut tabs = Vec::new();
     let mut names = Vec::new();
     for ((record, fake), role) in records.iter().zip(&fakes).zip(ROLES) {
-        let project = record.project.as_ref().unwrap();
+        let project = record.core_project().unwrap();
         assert_eq!(project.space_id, lead.space_id);
         assert_eq!(project.id, lead.id);
         assert_eq!(project.cwd, setup.cwd("fqcore", role));

@@ -357,7 +357,10 @@ fn tui_worker_rotation_preserves_config_archives_owner_file_supports_multiple_ro
 
     // New worker reused team workspace and preserved full agent_args/model/effort/initial_prompt/guard.
     let rec2 = setup.record("worker");
-    assert_eq!(rec2.workspace_id, setup.record("lead").workspace_id);
+    assert_eq!(
+        rec2.tui_workspace_id(),
+        setup.record("lead").tui_workspace_id()
+    );
     assert_eq!(
         rec2.config.agent_args,
         vec![
@@ -723,9 +726,9 @@ fn assert_core_rename_tabs(dir: &Path, lead_handle: &str, worker_handle: &str) {
 fn assert_core_project_placement_rotation() {
     let proj_setup = CoreRotateSetup::new(true);
     proj_setup.start();
-    let disp_project = proj_setup.record("lead").project.unwrap();
+    let disp_project = proj_setup.record("lead").core_project().cloned().unwrap();
     proj_setup.rotate_worker("worker", 2).unwrap();
-    let worker_project = proj_setup.record("worker").project.unwrap();
+    let worker_project = proj_setup.record("worker").core_project().cloned().unwrap();
     assert_eq!(worker_project.id, disp_project.id);
     assert_eq!(worker_project.space_id, disp_project.space_id);
     assert_ne!(worker_project.tab_id, disp_project.tab_id);
@@ -926,7 +929,8 @@ fn rotation_rejects_dispatcher_unknown_unlaunched_stopped_dispatcher_and_socket_
 
     // 5. Reject socket inode drift before stopping worker.
     let mut w_rec = setup.record("worker");
-    w_rec.socket_inode = Some(w_rec.socket_inode.unwrap() + 1);
+    let next_ino = w_rec.socket_inode().unwrap() + 1;
+    w_rec.set_socket_inode(Some(next_ino));
     w_rec.save().unwrap();
     let err = team::rotate(&dir, "worker", &mut bump_stop, &mut bump_launch)
         .unwrap_err()

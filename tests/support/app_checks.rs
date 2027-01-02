@@ -3,6 +3,7 @@ use crewmoor::{
     app::{self, Binding},
     config::{AgentKind, Runtime},
     engine,
+    host::spec::HostConfig,
     native::{Native, strings},
     process,
     record::Record,
@@ -24,6 +25,13 @@ pub(super) fn binding(base: &std::path::Path) -> Binding {
         tab_id: Some("tb-existing".into()),
     }
 }
+pub(super) fn core_spec(app: Binding) -> Option<HostConfig> {
+    Some(HostConfig::HerdrCore {
+        app: Some(app),
+        app_target: None,
+        team_project: None,
+    })
+}
 #[test]
 fn app_agents_use_keep_local_labels_and_preserve_external_host_even_when_empty() {
     for agent in [AgentKind::Codex, AgentKind::Claude, AgentKind::Antigravity] {
@@ -31,13 +39,13 @@ fn app_agents_use_keep_local_labels_and_preserve_external_host_even_when_empty()
             let (dir, mut cfg, fake) = common::setup(Runtime::Core);
             cfg.agent = agent.clone();
             cfg.agent_args = strings(&["--model", "two words ' ; $(data)"]);
-            cfg.app = Some(binding(dir.path()));
+            cfg.host_spec = core_spec(binding(dir.path()));
             *fake.extra.borrow_mut() = extra;
             let mut r = engine::launch(cfg, &dir.path().join("i"), &fake).unwrap();
             assert_eq!(r.session, "app-stable");
             assert!(!r.server_owned);
             assert_eq!(r.binding_scope, "terminal");
-            assert_eq!(r.app_terminal.as_deref(), Some("user-machine/t7"));
+            assert_eq!(r.core_app_terminal(), Some("user-machine/t7"));
             assert!(r.process_verified);
             let args = crewmoor::core::launch_args(&r).unwrap();
             assert!(args.contains(&"--keep".to_owned()));
@@ -99,7 +107,7 @@ fn app_ids_are_explicit_local_or_exact_machine_prefix_and_never_guess_other_targ
 fn external_socket_missing_never_calls_runtime_cli_or_creates_host_configuration() {
     let dir = common::directory();
     let mut cfg = common::config(dir.path(), Runtime::Core);
-    cfg.app = Some(binding(dir.path()));
+    cfg.host_spec = core_spec(binding(dir.path()));
     cfg.runtime_binary = "/definitely-not-a-runtime".into();
     let root = dir.path().join("i");
     assert!(engine::launch(cfg, &root, &Native).is_err());
@@ -113,7 +121,7 @@ fn external_socket_missing_never_calls_runtime_cli_or_creates_host_configuration
 fn app_rpc_allows_only_existing_socket_terminal_operations_and_decodes_real_errors() {
     let dir = common::directory();
     let mut cfg = common::config(dir.path(), Runtime::Core);
-    cfg.app = Some(binding(dir.path()));
+    cfg.host_spec = core_spec(binding(dir.path()));
     let r = Record::prepare(cfg, &dir.path().join("i")).unwrap();
     for action in [
         strings(&["server", "start"]),
@@ -165,7 +173,7 @@ fn end(child: &mut Child) {
 fn host_markers_do_not_block_child_isolation_but_core_and_process_identity_remain_required() {
     let dir = common::directory();
     let mut cfg = common::config(dir.path(), Runtime::Core);
-    cfg.app = Some(binding(dir.path()));
+    cfg.host_spec = core_spec(binding(dir.path()));
     let mut r = Record::prepare(cfg, &dir.path().join("i")).unwrap();
     let mut clean = clean_child(dir.path(), false);
     let mut dirty = clean_child(dir.path(), true);
@@ -190,7 +198,7 @@ fn host_markers_do_not_block_child_isolation_but_core_and_process_identity_remai
 #[test]
 fn external_unknown_terminal_cannot_release_binding_or_claim_target_stopped() {
     let (dir, mut cfg, fake) = common::setup(Runtime::Core);
-    cfg.app = Some(binding(dir.path()));
+    cfg.host_spec = core_spec(binding(dir.path()));
     let mut r = engine::launch(cfg, &dir.path().join("i"), &fake).unwrap();
     r.handle = None;
     assert!(engine::stop(&mut r, &fake).is_err());
@@ -212,7 +220,7 @@ fn app_missing_layout_or_space_withholds_without_creating_layout() {
     let (dir, mut cfg, fake) = common::setup(Runtime::Core);
     let mut app = binding(dir.path());
     app.space_id = Some("missing-explicit-space".into());
-    cfg.app = Some(app);
+    cfg.host_spec = core_spec(app);
     let root = dir.path().join("i");
     assert!(engine::launch(cfg, &root, &fake).is_err());
     let r = Record::load(&root).unwrap();
@@ -226,7 +234,7 @@ fn app_new_target_tab_is_validated_and_labelled_while_space_remains_required() {
     let (dir, mut cfg, fake) = common::setup(Runtime::Core);
     let mut target = binding(dir.path());
     target.tab_id = Some("user-machine/tb-new-target".into());
-    cfg.app = Some(target);
+    cfg.host_spec = core_spec(target);
     let mut record = engine::launch(cfg, &dir.path().join("i"), &fake).unwrap();
     assert!(record.request_issued);
     let (_, params) =
@@ -240,7 +248,7 @@ fn app_new_target_tab_is_validated_and_labelled_while_space_remains_required() {
 fn wrong_existing_core_rpc_identity_refuses_before_run() {
     let dir = common::directory();
     let mut cfg = common::config(dir.path(), Runtime::Core);
-    cfg.app = Some(binding(dir.path()));
+    cfg.host_spec = core_spec(binding(dir.path()));
     let r = Record::prepare(cfg, &dir.path().join("i")).unwrap();
     let listener = UnixListener::bind(r.socket()).unwrap();
     let fixture = std::thread::spawn(move || {
@@ -268,14 +276,14 @@ pub(super) fn native_transport(kind: AgentKind, auto: bool) {
     let mut cfg = common::config(dir.path(), Runtime::Core);
     cfg.runtime_version = "hc 0.1.15".into();
     cfg.runtime_binary = "/no-cli-spawn-allowed".into();
-    cfg.app = Some(binding(dir.path()));
+    cfg.host_spec = core_spec(binding(dir.path()));
     cfg.agent = kind;
     if auto {
-        let app = cfg.app.as_mut().unwrap();
+        let app = cfg.core_app_mut().unwrap();
         app.space_id = None;
         app.tab_id = None;
     }
-    let listener = UnixListener::bind(&cfg.app.as_ref().unwrap().socket).unwrap();
+    let listener = UnixListener::bind(&cfg.core_app().unwrap().socket).unwrap();
     let mut server = clean_child(dir.path(), false);
     let mut holder = clean_child(dir.path(), false);
     let server_pid = server.id();
@@ -286,7 +294,7 @@ pub(super) fn native_transport(kind: AgentKind, auto: bool) {
     let mut r = engine::launch(cfg, &dir.path().join("i"), &Native).unwrap();
     assert!(r.process_verified);
     assert_eq!(r.accepted, Some(true));
-    assert_eq!(r.project.is_some(), auto);
+    assert_eq!(r.core_project().is_some(), auto);
     engine::stop(&mut r, &Native).unwrap();
     assert_eq!(r.phase, crewmoor::record::Phase::TargetStoppedHostRetained);
     assert!(r.binding().is_err());

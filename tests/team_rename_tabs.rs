@@ -80,7 +80,11 @@ impl TeamFixture {
         );
         let mut record = Record::prepare(config, &launch_dir).unwrap();
         if phase == "no-app" {
-            record.config.app = None;
+            record.config.host_spec = Some(crewmoor::host::spec::HostConfig::HerdrCore {
+                app: None,
+                app_target: None,
+                team_project: None,
+            });
             record.phase = crewmoor::record::Phase::Observed;
         } else {
             record.phase = serde_json::from_value(json!(phase)).unwrap();
@@ -180,25 +184,24 @@ fn sample_role_config(
         agent_executable: FIXTURE.into(),
         agent_version: Some("1.5.31".into()),
         agent_args: Vec::new(),
-        app: Some(app::Binding {
-            session: "default".into(),
-            socket: socket.into(),
-            core_id: "core-85".into(),
-            machine: "box".into(),
-            space_id: Some("sp-team".into()),
-            tab_id: Some(tab_id.into()),
+        host_spec: Some(crewmoor::host::spec::HostConfig::HerdrCore {
+            app: Some(app::Binding {
+                session: "default".into(),
+                socket: socket.into(),
+                core_id: "core-85".into(),
+                machine: "box".into(),
+                space_id: Some("sp-team".into()),
+                tab_id: Some(tab_id.into()),
+            }),
+            app_target: None,
+            team_project: None,
         }),
-        app_target: None,
-        host: None,
         feedback_instance: None,
         initial_prompt: None,
         opencode: None,
         feedback_registry: Some(base.join("registry")),
         tool_guard: None,
-        workspace_label: None,
         label: label.map(String::from),
-        team_workspace: None,
-        team_project: None,
         trust_cwd: false,
         defer_initial_prompt: false,
         auto_compact_override: None,

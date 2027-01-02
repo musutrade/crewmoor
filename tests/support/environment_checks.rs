@@ -130,7 +130,7 @@ fn app_direct_exec_strips_inherited_metadata_preserves_native_scope_and_execs_ex
         for instance in [None, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")] {
             let (dir, mut config, _) = common::setup(Runtime::Core);
             config.agent = agent.clone();
-            config.app = Some(super::app_checks::binding(dir.path()));
+            config.host_spec = super::app_checks::core_spec(super::app_checks::binding(dir.path()));
             config.feedback_instance = instance.map(Into::into);
             config.agent_args = strings(&["--model", "two words ' ; $(not-a-shell)\n保留"]);
             let record = Record::prepare(config, &dir.path().join("app-env")).unwrap();
@@ -213,7 +213,7 @@ fn assert_app_auto_compact_override_isolation() {
 
     config.agent = AgentKind::Antigravity;
     config.agent_executable = probe;
-    config.app = Some(super::app_checks::binding(dir.path()));
+    config.host_spec = super::app_checks::core_spec(super::app_checks::binding(dir.path()));
 
     // Configured Antigravity role overrides poisoned parent marker with its own value.
     config.auto_compact_override = Some("120K".into());

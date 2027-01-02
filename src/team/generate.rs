@@ -1,17 +1,17 @@
 //! Read-only discovery fills factual fields; task choices come only from the template.
 use super::{Role, Team};
 use crate::{
-    Result, app, app_target,
-    config::{self, AgentKind, Host, Runtime},
+    Result, app_target,
+    config::{self, AgentKind, Runtime},
     feedback::{Evidence, model},
-    native, transport,
+    host::{HostAdapter, spec::RoleHostPlacement},
+    native,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml]";
@@ -69,12 +69,6 @@ struct RoleInput {
     workspace_mode: crate::config::WorkspaceMode,
 }
 
-struct Discovered {
-    host: Option<Host>,
-    server_version: String,
-    layout: Option<Value>,
-}
-
 pub fn validate_template(path: &Path) -> Result<()> {
     let _: Template = toml::from_str(&fs::read_to_string(path)?)?;
     Ok(())
@@ -90,13 +84,17 @@ pub(super) fn cli(args: &[String]) -> Result<()> {
     app_target::write_output(&output, &content)
 }
 fn generate(input: Template) -> Result<String> {
-    let command = match input.runtime {
-        Runtime::Tui => "herdr",
-        Runtime::Core => "hc",
-    };
-    let runtime_binary = executable(input.runtime_binary.as_deref(), command)?;
+    let adapter = HostAdapter::for_runtime(&input.runtime);
+    let runtime_binary = executable(input.runtime_binary.as_deref(), adapter.cli_name())?;
     let runtime_version = version(&runtime_binary)?;
-    let found = connection(&input, &runtime_binary, &runtime_version)?;
+    let (host_spec, server_version, layout) = adapter.discover_team(
+        &runtime_binary,
+        &runtime_version,
+        input.host.as_ref().map(|h| h.socket.as_path()),
+        input.host.as_ref().and_then(|h| h.workspace_id.clone()),
+        input.workspace_label,
+        input.app_target.as_deref(),
+    )?;
     let roles = input
         .roles
         .into_iter()
@@ -109,15 +107,13 @@ fn generate(input: Template) -> Result<String> {
         runtime: input.runtime,
         runtime_binary,
         runtime_version,
-        host: found.host,
-        app_target: input.app_target,
         feedback_registry: input.feedback_registry,
         evidence: input.evidence,
         dispatcher: input.dispatcher,
-        workspace_label: input.workspace_label,
+        host_spec: Some(host_spec),
         roles,
     };
-    render(team, found.server_version, found.layout)
+    render(team, server_version, layout)
 }
 fn render(team: Team, server_version: String, layout: Option<Value>) -> Result<String> {
     team.validate_for_launch()?;
@@ -130,99 +126,15 @@ fn render(team: Team, server_version: String, layout: Option<Value>) -> Result<S
         server_version, serialized
     ))
 }
-fn connection(input: &Template, binary: &Path, client: &str) -> Result<Discovered> {
-    match (&input.runtime, &input.host, &input.app_target) {
-        (Runtime::Tui, Some(host), None) => {
-            let mut found = tui(binary, &host.socket)?;
-            found.workspace_id = host.workspace_id.clone();
-            let version = found.server_version.clone();
-            Ok(Discovered {
-                host: Some(found),
-                server_version: version,
-                layout: None,
-            })
-        }
-        (Runtime::Core, None, Some(target)) => {
-            let (server_version, layout) = core(target, client)?;
-            Ok(Discovered {
-                host: None,
-                server_version,
-                layout: Some(layout),
-            })
-        }
-        _ => Err("template needs tui + host.socket, or core + existing app_target".into()),
-    }
-}
-fn tui(binary: &Path, socket: &Path) -> Result<Host> {
-    config::absolute(socket)?;
-    let status = tui_status(binary, socket)?;
-    tui_host(socket, &status)
-}
-fn tui_status(binary: &Path, socket: &Path) -> Result<Value> {
-    let mut command = native::endpoint_command(binary, socket);
-    let output = transport::output(
-        command.args(["status", "server", "--json"]),
-        Duration::from_secs(10),
-    )?;
-    if !output.status.success() {
-        return Err("TUI status server query failed; no team generated".into());
-    }
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-fn tui_host(socket: &Path, status: &Value) -> Result<Host> {
-    if status["running"] != true {
-        return Err("selected TUI server is not running".into());
-    }
-    let actual_socket = PathBuf::from(native::text(status, "/socket")?);
-    same_socket(socket, &actual_socket)?;
-    let server_version = native::text(status, "/version")?;
-    model::identifier(&server_version)?;
-    Ok(Host {
-        socket: actual_socket,
-        server_version,
-        workspace_id: None,
-    })
-}
-fn same_socket(selected: &Path, actual: &Path) -> Result<()> {
-    config::absolute(actual)?;
-    if actual.canonicalize()? != selected.canonicalize()? {
-        return Err("TUI status returned a different socket".into());
-    }
-    Ok(())
-}
-fn core(target: &Path, client: &str) -> Result<(String, Value)> {
-    let app = core_target(target)?;
-    let (status, doc) = app_target::discover(&app.socket)?;
-    let server = core_version(&app, &status, client)?;
-    app::check_host_processes(&native::identity_from(&status)?, &status)?;
-    if app.space_id.is_some() {
-        app::existing_layout(&app, &doc)?;
-    }
-    Ok((server, doc))
-}
-fn core_target(target: &Path) -> Result<app::Binding> {
-    app::Binding::load(target, &Runtime::Core)
-}
-fn core_version(app: &app::Binding, status: &Value, client: &str) -> Result<String> {
-    if native::text(status, "/core/id")? != app.core_id {
-        return Err("existing app_target core identity is stale; regenerate it explicitly".into());
-    }
-    let server = native::text(status, "/version")?;
-    model::identifier(&server)?;
-    if client.strip_prefix("hc ") != Some(server.as_str()) {
-        return Err(
-            "core client/server versions differ; current team start/bind requires equal versions"
-                .into(),
-        );
-    }
-    Ok(server)
-}
 fn role(input: RoleInput) -> Result<Role> {
     validate_role_input(&input)?;
     let agent_executable = agent_executable(
         input.agent_executable.as_deref(),
         input.agent.executable_name(),
     )?;
+    let host_placement = input.tab_id.map(|tab_id| RoleHostPlacement::HerdrCore {
+        tab_id: Some(tab_id),
+    });
     Ok(Role {
         role: input.role,
         cwd: input.cwd,
@@ -232,13 +144,13 @@ fn role(input: RoleInput) -> Result<Role> {
         agent_args: input.agent_args,
         initial_prompt: input.initial_prompt,
         message_constraint: input.message_constraint,
-        tool_policy: input.tool_policy,
-        tab_id: input.tab_id,
-        opencode: input.opencode,
         label: input.label,
         trust_cwd: input.trust_cwd,
         auto_compact_override: input.auto_compact_override,
         workspace_mode: input.workspace_mode,
+        tool_policy: input.tool_policy,
+        opencode: input.opencode,
+        host_placement,
     })
 }
 fn validate_role_input(input: &RoleInput) -> Result<()> {

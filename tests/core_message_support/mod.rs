@@ -37,13 +37,15 @@ impl Fixture {
         let [dispatcher, worker] = peers;
         let mut config = Config {
             runtime: Runtime::Core,
-            core_id: Some("test-core".into()),
-            core_version: Some("0.1.15".into()),
             runtime_binary: "/bin/false".into(),
             socket: dir.path().join("core.sock"),
             feedback_registry: dir.path().into(),
             worker_constraint: None,
             team_config: None,
+            host_spec: Some(crewmoor::host::spec::HostMessageConfig::HerdrCore {
+                core_id: Some("test-core".into()),
+                core_version: Some("0.1.15".into()),
+            }),
             dispatcher,
             worker,
         };

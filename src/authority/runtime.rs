@@ -8,6 +8,12 @@
 use super::client::RattleAuthorityClient;
 use super::codec::{self, Decoder, ensure_parity_eq};
 use super::{ENV_AUTHORITY_BIN, ENV_AUTHORITY_MODE, ENV_AUTHORITY_SHA256, RattleAuthorityError};
+use crate::decisions::capability_matrix::{
+    self, CapsCompactAdmission, CapsCompactAdmissionFacts, CapsReconcileFacts,
+    CapsReconcileVerdict, DeliveryGuardFacts, DeliveryGuardVerdict, ResendAdmission,
+    ResendAdmissionFacts, UniversalConfigError, UniversalConfigFacts, UniversalTeamError,
+    UniversalTeamFacts,
+};
 use crate::decisions::journal_repair::{
     self, BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
 };
@@ -934,6 +940,86 @@ pub fn decide_blocked_quarantine_action(
         &req,
         || journal_repair::decide_blocked_quarantine_action(existing_same_hash_quarantine),
         codec::dec_blocked_quarantine_action,
+    )
+}
+
+// ── //capability_matrix runtime entrypoints (`0x60..=0x65`) ──────────────────
+
+pub fn decide_compact_admission_by_caps(
+    facts: CapsCompactAdmissionFacts,
+) -> Result<CapsCompactAdmission, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(15);
+    codec::enc_decide_compact_admission_by_caps(&mut req, facts);
+    eval_global(
+        "decide_compact_admission_by_caps",
+        &req,
+        || capability_matrix::decide_compact_admission_by_caps(facts),
+        codec::dec_caps_compact_admission,
+    )
+}
+
+pub fn decide_resend_admission_by_caps(
+    facts: ResendAdmissionFacts,
+) -> Result<ResendAdmission, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(13);
+    codec::enc_decide_resend_admission_by_caps(&mut req, facts);
+    eval_global(
+        "decide_resend_admission_by_caps",
+        &req,
+        || capability_matrix::decide_resend_admission_by_caps(facts),
+        codec::dec_resend_admission,
+    )
+}
+
+pub fn decide_reconcile_by_caps(
+    facts: CapsReconcileFacts,
+) -> Result<CapsReconcileVerdict, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(54);
+    codec::enc_decide_reconcile_by_caps(&mut req, facts);
+    eval_global(
+        "decide_reconcile_by_caps",
+        &req,
+        || capability_matrix::decide_reconcile_by_caps(facts),
+        codec::dec_caps_reconcile_verdict,
+    )
+}
+
+pub fn decide_delivery_guard_by_caps(
+    facts: DeliveryGuardFacts,
+) -> Result<DeliveryGuardVerdict, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(13);
+    codec::enc_decide_delivery_guard_by_caps(&mut req, facts);
+    eval_global(
+        "decide_delivery_guard_by_caps",
+        &req,
+        || capability_matrix::decide_delivery_guard_by_caps(facts),
+        codec::dec_delivery_guard_verdict,
+    )
+}
+
+pub fn validate_universal_config_facts(
+    facts: UniversalConfigFacts,
+) -> Result<UniversalConfigError, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(8);
+    codec::enc_validate_universal_config_facts(&mut req, facts);
+    eval_global(
+        "validate_universal_config_facts",
+        &req,
+        || capability_matrix::validate_universal_config_facts(facts),
+        codec::dec_universal_config_error,
+    )
+}
+
+pub fn validate_universal_team_facts(
+    facts: UniversalTeamFacts,
+) -> Result<UniversalTeamError, RattleAuthorityError> {
+    let mut req = Vec::with_capacity(20);
+    codec::enc_validate_universal_team_facts(&mut req, facts);
+    eval_global(
+        "validate_universal_team_facts",
+        &req,
+        || capability_matrix::validate_universal_team_facts(facts),
+        codec::dec_universal_team_error,
     )
 }
 

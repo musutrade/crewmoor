@@ -257,8 +257,8 @@ fn core_team_start_launches_each_role_in_the_existing_app_core_with_markers() {
         assert_eq!(record.session, "app-stable");
         assert_eq!(record.handle, Some(fake.address()));
         assert!(record.process_verified);
-        assert!(record.config.app.is_some());
-        assert!(record.config.host.is_none());
+        assert!(record.config.core_app().is_some());
+        assert!(record.config.tui_host().is_none());
         record.binding().unwrap();
         assert!(dir.join(format!("roles/{role}/core.json")).exists());
         let calls = fake.calls.borrow();
@@ -329,8 +329,8 @@ fn opencode_core_team_app_target_retains_the_private_launch_argv_and_identity() 
         );
         assert!(record.process_verified);
         assert!(!record.server_owned);
-        assert!(record.config.app_target.is_none());
-        assert!(record.config.app.is_some());
+        assert!(record.config.core_app_target().is_none());
+        assert!(record.config.core_app().is_some());
     }
 }
 #[test]
@@ -360,11 +360,11 @@ fn core_team_bind_uses_the_app_target_identity_and_messages_through_core() {
     }
     let binding: Binding =
         serde_json::from_slice(&fs::read(dir.join("roles/worker/binding.json")).unwrap()).unwrap();
-    assert_eq!(binding.config.core_id.as_deref(), Some("own-core"));
-    assert_eq!(binding.config.core_version.as_deref(), Some("0.1.15"));
-    assert!(binding.worker.terminal_id.is_none());
-    assert!(binding.worker.process.is_none());
-    assert_eq!(binding.worker.core.as_ref().unwrap().created_ms, 42);
+    assert_eq!(binding.config.core_id(), Some("own-core"));
+    assert_eq!(binding.config.core_version(), Some("0.1.15"));
+    assert!(binding.worker.tui_terminal_id().is_none());
+    assert!(binding.worker.tui_process().is_none());
+    assert_eq!(binding.worker.core_identity().unwrap().created_ms, 42);
     let registry = setup.base().join("registry");
     let reference = feedback::load_binding_ref(&registry, &setup.instance("worker"))
         .unwrap()
@@ -434,18 +434,23 @@ fn core_team_example_and_target_rules() {
     team::read(&example).unwrap().validate().unwrap();
     let setup = Setup::new();
     let mut team = setup.team();
-    team.app_target = None;
+    team.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore { app_target: None });
     assert!(team.validate().is_err());
     let mut team = setup.team();
-    team.host = Some(crewmoor::config::Host {
-        socket: setup.socket.clone(),
-        server_version: "0.9.4".into(),
-        workspace_id: None,
+    team.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+        host: Some(crewmoor::config::Host {
+            socket: setup.socket.clone(),
+            server_version: "0.9.4".into(),
+            workspace_id: None,
+        }),
+        workspace_label: None,
     });
     assert!(team.validate().is_err());
     // An unreadable target fails explicit placement preflight before any write/core call.
     let mut team = setup.team();
-    team.app_target = Some(setup.dir.path().join("missing.toml"));
+    team.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+        app_target: Some(setup.dir.path().join("missing.toml")),
+    });
     team.validate().unwrap();
     team::start(
         team,
@@ -503,15 +508,19 @@ fn core_team_role_tab_id_overrides_the_target_tab_for_that_role_only() {
         *fake.app_doc.borrow_mut() = Some(tab_doc());
     }
     let mut team = setup.team();
-    team.roles[0].tab_id = Some("tb-worker".into());
-    team.roles[1].tab_id = Some("user-machine/tb-lead".into());
+    team.roles[0].host_placement = Some(crewmoor::host::spec::RoleHostPlacement::HerdrCore {
+        tab_id: Some("tb-worker".into()),
+    });
+    team.roles[1].host_placement = Some(crewmoor::host::spec::RoleHostPlacement::HerdrCore {
+        tab_id: Some("user-machine/tb-lead".into()),
+    });
     start_team(&setup, team).unwrap();
     for (role, tab) in [("lead", "tb-lead"), ("worker", "tb-worker")] {
         assert_eq!(tab_labels(&setup, role), (json!("sp-existing"), json!(tab)));
         let record = setup.record(role);
-        let app = record.config.app.as_ref().unwrap();
+        let app = record.config.core_app().unwrap();
         assert_eq!(app.space_id.as_deref(), Some("user-machine/sp-existing"));
-        assert!(record.config.app_target.is_none());
+        assert!(record.config.core_app_target().is_none());
     }
 }
 
@@ -525,7 +534,8 @@ fn core_team_without_role_tab_id_keeps_the_target_tab() {
     }
     let snapshot: Value =
         serde_json::from_slice(&fs::read(setup.team_dir().join("team.json")).unwrap()).unwrap();
-    assert_eq!(snapshot["roles"][0]["tab_id"], Value::Null);
+    assert_eq!(snapshot["schema_version"], json!(2));
+    assert_eq!(snapshot["roles"][0].get("host_placement"), None);
 }
 
 #[test]
@@ -537,12 +547,14 @@ fn core_team_new_target_tab_and_new_role_override_preserve_each_source() {
         .replace("tb-existing", "tb-new-target");
     fs::write(target, text).unwrap();
     let mut team = setup.team();
-    team.roles[0].tab_id = Some("tb-new-worker".into());
+    team.roles[0].host_placement = Some(crewmoor::host::spec::RoleHostPlacement::HerdrCore {
+        tab_id: Some("tb-new-worker".into()),
+    });
     start_team(&setup, team).unwrap();
     assert_eq!(tab_labels(&setup, "lead").1, json!("tb-new-target"));
     assert_eq!(tab_labels(&setup, "worker").1, json!("tb-new-worker"));
-    assert!(setup.record("lead").project.is_none());
-    assert!(setup.record("worker").project.is_none());
+    assert!(setup.record("lead").core_project().is_none());
+    assert!(setup.record("worker").core_project().is_none());
     setup.stop().unwrap();
 }
 
@@ -556,7 +568,9 @@ fn core_team_role_tab_id_rules_are_checked_before_any_write() {
         "user-machine/tb/extra",
         "",
     ] {
-        team.roles[0].tab_id = Some(bad.into());
+        team.roles[0].host_placement = Some(crewmoor::host::spec::RoleHostPlacement::HerdrCore {
+            tab_id: Some(bad.into()),
+        });
         assert!(start_team(&setup, team.clone()).is_err());
         assert!(!setup.team_dir().exists());
     }
@@ -570,8 +584,12 @@ fn core_team_role_tab_id_rules_are_checked_before_any_write() {
     )
     .unwrap();
     let mut team = setup.team();
-    team.app_target = Some(setup.dir.path().join("project-target.toml"));
-    team.roles[0].tab_id = Some("tb-worker".into());
+    team.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+        app_target: Some(setup.dir.path().join("project-target.toml")),
+    });
+    team.roles[0].host_placement = Some(crewmoor::host::spec::RoleHostPlacement::HerdrCore {
+        tab_id: Some("tb-worker".into()),
+    });
     let error = start_team(&setup, team).unwrap_err().to_string();
     assert!(error.contains("needs space_id"));
     assert!(!setup.team_dir().exists());
@@ -583,12 +601,14 @@ fn core_team_new_role_tabs_are_forwarded_without_precreation() {
     let setup = Setup::new();
     let mut team = setup.team();
     for role in &mut team.roles {
-        role.tab_id = Some(format!("user-machine/tb-new-{}", role.role));
+        role.host_placement = Some(crewmoor::host::spec::RoleHostPlacement::HerdrCore {
+            tab_id: Some(format!("user-machine/tb-new-{}", role.role)),
+        });
     }
     start_team(&setup, team).unwrap();
     assert_eq!(setup.layout_reads.get(), 1);
     for role in ["lead", "worker"] {
-        assert!(setup.record(role).project.is_none());
+        assert!(setup.record(role).core_project().is_none());
         assert_eq!(
             tab_labels(&setup, role),
             (json!("sp-existing"), json!(format!("tb-new-{role}")))
@@ -619,7 +639,8 @@ fn core_team_missing_explicit_space_withholds_before_any_write_with_or_without_r
         {"id":"other-space","tabs":[]}]}}));
     for tab in [None, Some("tb-new".into())] {
         let mut team = setup.team();
-        team.roles[0].tab_id = tab;
+        team.roles[0].host_placement =
+            tab.map(|t| crewmoor::host::spec::RoleHostPlacement::HerdrCore { tab_id: Some(t) });
         let error = start_team(&setup, team).unwrap_err().to_string();
         assert!(error.contains("space does not exist"));
         assert!(!setup.team_dir().exists());
@@ -645,8 +666,8 @@ fn core_team_project_placement_without_role_tabs_skips_preflight_layout_read() {
     fs::write(target, toml::to_string(&app).unwrap()).unwrap();
     start_team(&setup, setup.team()).unwrap();
     assert_eq!(setup.layout_reads.get(), 0);
-    assert!(setup.record("lead").project.is_some());
-    assert!(setup.record("worker").project.is_some());
+    assert!(setup.record("lead").core_project().is_some());
+    assert!(setup.record("worker").core_project().is_some());
     setup.stop().unwrap();
 }
 

@@ -1,0 +1,118 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.capability_matrix.specs use
+    AgentKind, CapabilityMatrix, CapsCompactAdmission, CapsCompactAdmissionFacts,
+    CapsReconcileFacts, CapsReconcileVerdict, DeliveryGuardFacts, DeliveryGuardVerdict,
+    IdleGate, IntakeIdempotency, ResendAdmission, ResendAdmissionFacts, SessionIntegrity,
+    UniversalConfigError, UniversalConfigFacts, UniversalTeamError, UniversalTeamFacts,
+    decide-compact-admission-by-caps, decide-delivery-guard-by-caps, decide-reconcile-by-caps,
+    decide-resend-admission-by-caps, validate-universal-config-facts,
+    validate-universal-team-facts
+from Rattle.core.specs.Lemmas.Auto use auto
+from RattleGenerated.Prelude use Bool, false, refl, true, ℕ, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌
+
+pub ruleset default_tactic = (auto)
+
+-- Theorem 1 (0x60): Unsupported compact, busy container, non-idle hook, or IdleGate.None ALWAYS denies.
+pub thm_compact_unsupported_always_denies :
+    (f : CapsCompactAdmissionFacts) →
+    f.caps.supports_interactive_compact ≡ false →
+    decide-compact-admission-by-caps f ≡ CapsCompactAdmission.DenyUnsupported
+thm_compact_unsupported_always_denies f h = grind_qf only (h)
+
+pub thm_compact_busy_never_allows :
+    (f : CapsCompactAdmissionFacts) →
+    f.container_busy ≡ true →
+    (decide-compact-admission-by-caps f ≢ CapsCompactAdmission.AllowHookVerified)
+    × (decide-compact-admission-by-caps f ≢ CapsCompactAdmission.AllowNativeIfIdle)
+thm_compact_busy_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_compact_hook_not_idle_never_allows :
+    (f : CapsCompactAdmissionFacts) →
+    f.hook_reports_idle ≡ false →
+    (decide-compact-admission-by-caps f ≢ CapsCompactAdmission.AllowHookVerified)
+    × (decide-compact-admission-by-caps f ≢ CapsCompactAdmission.AllowNativeIfIdle)
+thm_compact_hook_not_idle_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+pub thm_compact_idle_gate_none_never_allows :
+    (f : CapsCompactAdmissionFacts) →
+    f.caps.idle_gate ≡ IdleGate.None →
+    (decide-compact-admission-by-caps f ≢ CapsCompactAdmission.AllowHookVerified)
+    × (decide-compact-admission-by-caps f ≢ CapsCompactAdmission.AllowNativeIfIdle)
+thm_compact_idle_gate_none_never_allows f h = (grind_qf only (h), grind_qf only (h))
+
+-- Theorem 2 (0x60): HookOnly idle gate NEVER returns AllowNativeIfIdle.
+pub thm_compact_hook_only_never_native_if_idle :
+    (f : CapsCompactAdmissionFacts) →
+    f.caps.idle_gate ≡ IdleGate.HookOnly →
+    decide-compact-admission-by-caps f ≢ CapsCompactAdmission.AllowNativeIfIdle
+thm_compact_hook_only_never_native_if_idle f h = grind_qf only (h)
+
+-- Theorem 3 (0x61): AtMostOnce ALWAYS returns DenyAtMostOnce; non-explicit operator request NEVER allows resend.
+pub thm_resend_at_most_once_always_denies :
+    (f : ResendAdmissionFacts) →
+    f.caps.intake_idempotency ≡ IntakeIdempotency.AtMostOnce →
+    decide-resend-admission-by-caps f ≡ ResendAdmission.DenyAtMostOnce
+thm_resend_at_most_once_always_denies f h = grind_qf only (h)
+
+pub thm_resend_auto_retry_always_forbidden :
+    (f : ResendAdmissionFacts) →
+    f.explicit_operator_request ≡ false →
+    decide-resend-admission-by-caps f ≢ ResendAdmission.AllowExplicitDedupResend
+thm_resend_auto_retry_always_forbidden f h = grind_qf only (h)
+
+-- Theorem 4 (0x62): Non-expired reconcile with active invocation and no delivery hold window NEVER allows.
+pub thm_reconcile_no_hold_window_active_inv_denies :
+    (f : CapsReconcileFacts) →
+    f.now_ms < f.expires_ms →
+    f.caps.has_delivery_hold_window ≡ false →
+    f.has_active_invocation ≡ true →
+    (decide-reconcile-by-caps f ≢ CapsReconcileVerdict.AllowNativeIdle)
+    × (decide-reconcile-by-caps f ≢ CapsReconcileVerdict.AllowHookIdle)
+    × (decide-reconcile-by-caps f ≢ CapsReconcileVerdict.AllowExpired)
+thm_reconcile_no_hold_window_active_inv_denies f hlt hhold hact =
+    (grind only (hlt, hhold, hact), grind only (hlt, hhold, hact), grind only (hlt, hhold, hact))
+
+pub thm_reconcile_latest_stop_non_idle_denies :
+    (f : CapsReconcileFacts) →
+    f.now_ms < f.expires_ms →
+    f.latest_stop_non_idle ≡ true →
+    (decide-reconcile-by-caps f ≢ CapsReconcileVerdict.AllowNativeIdle)
+    × (decide-reconcile-by-caps f ≢ CapsReconcileVerdict.AllowHookIdle)
+    × (decide-reconcile-by-caps f ≢ CapsReconcileVerdict.AllowExpired)
+thm_reconcile_latest_stop_non_idle_denies f hlt hstop =
+    (grind only (hlt, hstop), grind only (hlt, hstop), grind only (hlt, hstop))
+
+-- Theorem 5 (0x63): PreSubmitCheck NEVER promotes to AtomicPreInvocation; None always refuses.
+pub thm_delivery_guard_presubmit_never_atomic :
+    (f : DeliveryGuardFacts) →
+    f.caps.session_integrity ≡ SessionIntegrity.PreSubmitCheck →
+    decide-delivery-guard-by-caps f ≢ DeliveryGuardVerdict.AtomicPreInvocation
+thm_delivery_guard_presubmit_never_atomic f h = grind_qf only (h)
+
+pub thm_delivery_guard_none_always_refuses :
+    (f : DeliveryGuardFacts) →
+    f.caps.session_integrity ≡ SessionIntegrity.None →
+    decide-delivery-guard-by-caps f ≡ DeliveryGuardVerdict.UnverifiedRefused
+thm_delivery_guard_none_always_refuses f h = grind_qf only (h)
+
+-- Theorem 6 (0x64 & 0x65): Host spec mismatch and missing dispatcher / single role fail closed.
+pub thm_universal_config_host_mismatch_rejected :
+    (f : UniversalConfigFacts) →
+    f.has_host_spec ≡ true →
+    f.host_spec_matches_runtime ≡ false →
+    validate-universal-config-facts f ≡ UniversalConfigError.HostSpecRuntimeMismatch
+thm_universal_config_host_mismatch_rejected f hh hm = grind_qf only (hh, hm)
+
+pub thm_universal_team_single_role_rejected :
+    (f : UniversalTeamFacts) →
+    f.distinct_role_count < 2 →
+    validate-universal-team-facts f ≢ UniversalTeamError.Ok
+thm_universal_team_single_role_rejected f hlt = grind only (hlt)
+
+pub thm_universal_team_missing_dispatcher_rejected :
+    (f : UniversalTeamFacts) →
+    f.dispatcher_in_roles ≡ false →
+    validate-universal-team-facts f ≢ UniversalTeamError.Ok
+thm_universal_team_missing_dispatcher_rejected f hd = grind_qf only (hd)

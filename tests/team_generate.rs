@@ -307,6 +307,7 @@ fn parse(output: &Output) -> Team {
 }
 fn assert_choices(team: &Team, input: &Value) {
     let actual = serde_json::to_value(team).unwrap();
+    assert_eq!(actual["schema_version"], 2);
     for key in [
         "team",
         "task",
@@ -314,10 +315,17 @@ fn assert_choices(team: &Team, input: &Value) {
         "feedback_registry",
         "evidence",
         "dispatcher",
-        "app_target",
     ] {
         assert_eq!(actual[key], input[key], "{key}");
     }
+    assert_eq!(
+        actual["host_spec"]
+            .get("app_target")
+            .cloned()
+            .unwrap_or(Value::Null),
+        input.get("app_target").cloned().unwrap_or(Value::Null),
+        "app_target"
+    );
     for (actual, expected) in actual["roles"]
         .as_array()
         .unwrap()
@@ -331,10 +339,18 @@ fn assert_choices(team: &Team, input: &Value) {
             "agent_args",
             "initial_prompt",
             "message_constraint",
-            "tab_id",
         ] {
             assert_eq!(actual[key], expected[key], "role {key}");
         }
+        assert_eq!(
+            actual
+                .get("host_placement")
+                .and_then(|hp| hp.get("tab_id"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            expected.get("tab_id").cloned().unwrap_or(Value::Null),
+            "role tab_id"
+        );
     }
 }
 fn failed(output: &Output) {
@@ -357,7 +373,7 @@ fn tui_stdout_keeps_client_and_server_distinct_and_preserves_exact_task_choices(
     let team = parse(&out);
     assert_choices(&team, &f.input);
     assert_eq!(team.runtime_version, "herdr 0.9.5");
-    assert_eq!(team.host.unwrap().server_version, "0.9.4");
+    assert_eq!(team.tui_host().unwrap().server_version, "0.9.4");
     assert_eq!(team.roles[0].agent_version, None);
     assert_eq!(team.roles[1].agent_version, None);
     assert_eq!(team.roles[0].agent_executable, binary_alias);
@@ -377,8 +393,8 @@ fn tui_generation_preserves_workspace_and_role_labels_and_an_external_workspace(
     f.input["host"]["workspace_id"] = json!("w3");
     f.input["roles"][0]["label"] = json!("调度 lead");
     let team = parse(&f.run(&[]));
-    assert_eq!(team.workspace_label.as_deref(), Some("FQ 455 团队"));
-    assert_eq!(team.host.unwrap().workspace_id.as_deref(), Some("w3"));
+    assert_eq!(team.tui_workspace_label(), Some("FQ 455 团队"));
+    assert_eq!(team.tui_host().unwrap().workspace_id.as_deref(), Some("w3"));
     assert_eq!(team.roles[0].label.as_deref(), Some("调度 lead"));
     assert_eq!(team.roles[1].label, None);
     let mut f = Fixture::new();

@@ -5,25 +5,36 @@ This document specifies the explicit `schema_version` field and compatibility gu
 - **`Config`** (`src/config.rs`, single-role launch configuration)
 - **`Team`** (`src/team/model.rs`, `team.json` / generated `team.toml`)
 - **`Record`** (`src/record.rs`, `record.json` launch ownership state)
+- **`message::Binding`** (`src/message/binding.rs`, `binding.json` fixed-pair message channel binding)
 
-## 1. Current Version & Backward Compatibility
+## 1. Current Version (`schema_version = 2`) & Strict v1 Read Compatibility
 
-- **`CURRENT_SCHEMA_VERSION = 1`** (`crewmoor::config::CURRENT_SCHEMA_VERSION`).
-- All three structs declare:
+- **`CURRENT_SCHEMA_VERSION = 2`** (`crewmoor::config::CURRENT_SCHEMA_VERSION`, introduced in Issue #153 / Phase 1 of #146).
+- All four persisted models declare:
   ```rust
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub schema_version: Option<u32>,
   ```
-- **Reading legacy v1 artifacts**: Existing `config.json`, `team.json`, `team.toml`, and `record.json` files written prior to Issue #142 omit `schema_version` (`None`). CrewMoor treats `None` and `Some(1)` identically as schema v1.
-- **Writing new records**: `Record::prepare` stamps `schema_version: Some(1)` on every newly created `record.json`; `Team` and `Config` preserve any caller-specified `Some(1)` or omit it when `None`.
-- **Fail-closed forward protection**: `validate_schema_version(version, label)` runs in `Config::validate()`, `Team::validate_schema()`, and `Record::load()`. Any document carrying `schema_version: 0` or `schema_version > CURRENT_SCHEMA_VERSION` fails closed with an explicit error instead of silently misinterpreting future fields.
+- **Nested host envelopes in Schema v2** (`src/host/spec.rs`):
+  - `Config.host_spec: Option<HostConfig>` isolates Herdr TUI (`host`, `workspace_label`, `team_workspace`) and Herdr Core (`app`, `app_target`, `team_project`) fields.
+  - `Team.host_spec: Option<HostTeamConfig>` and `Role.host_placement: Option<RoleHostPlacement>` isolate Herdr TUI (`host`, `workspace_label`) and Herdr Core (`app_target`, `tab_id`) fields.
+  - `Record.host_state: HostRecordState` isolates Herdr TUI (`socket_inode`, `terminal_id`, `workspace_id`, `tab_id`, `workspace_owned`) and Herdr Core (`socket_inode`, `core_holders`, `app_terminal`, `project`) fields.
+  - `message::Binding.host_binding: HostBindingState`, `message::Config.host_spec: Option<HostMessageConfig>`, and `message::Member.host_member: HostMemberState` isolate Herdr TUI (`socket_device`, `socket_inode`, `terminal_id`, `workspace_id`, `process`) and Herdr Core (`socket_device`, `socket_inode`, `core_id`, `core_version`, `core`) fields.
+- **Strict v1 → v2 read-adapter (`schema_version: None | Some(1)`)**:
+  - Legacy `config.toml`/`config.json`, classic flat `team.toml`/`team.json`, `record.json`, and `binding.json` written with omitted `schema_version` or `schema_version = 1` are deserialized through strict `#[serde(deny_unknown_fields)]` v1 adapter structs and deterministically converted into the in-memory v2 model.
+  - Unknown fields are rejected in both v1 and v2; v2-only nested fields are rejected without `schema_version = 2`, and legacy flat host fields are rejected under `schema_version = 2`.
+- **Writing new files & read-only zero-mutation guarantee**:
+  - Newly written `record.json` (`Record::prepare`), `binding.json` (`Binding::bind`), generated `team.toml` (`team generate`), and `team.json` (`team start`) always serialize in v2 format with `schema_version: 2`.
+  - Read-only commands (`team status`, `trace`, `message query`) never mutate legacy v1 files on disk.
+- **Fail-closed forward protection**:
+  - Deserialization and `validate_schema_version(version, label)` reject `schema_version: 0` or any `schema_version > CURRENT_SCHEMA_VERSION` (`>= 3`) fail-closed instead of silently misinterpreting future fields or downgrading higher-version documents.
 
 ## 2. Evolution Rules
 
-1. **Additive optional fields (stay on v1)**:
+1. **Additive optional fields (stay on current version)**:
    - New optional fields MUST use `#[serde(default, skip_serializing_if = "Option::is_none")]` (or a safe boolean default) and preserve exact semantics when absent.
-   - Older v1 files remain 100% readable without migration.
-2. **Breaking semantic or structural changes (bump to v2+)**:
+   - Existing files on the same major schema remain 100% readable without migration.
+2. **Breaking semantic or structural changes (bump major version)**:
    - Changing required field meanings, removing fields, or changing state-machine invariants MUST increment `CURRENT_SCHEMA_VERSION`.
-   - Newer CrewMoor binaries may include an explicit read-adapter for `(v1 -> v2)` while older binaries fail closed on `schema_version: 2` via `validate_schema_version`.
+   - Newer CrewMoor binaries provide an explicit `#[serde(deny_unknown_fields)]` read-adapter from prior versions while older binaries fail closed on newer `schema_version` values.
    - Persisted state transitions never silently downgrade a higher `schema_version` on disk.

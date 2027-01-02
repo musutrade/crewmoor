@@ -38,8 +38,8 @@ use std::{
 const ENV_BIN: &str = "CREWMOOR_RATTLE_AUTHORITY";
 const ENV_SHA256: &str = "CREWMOOR_RATTLE_AUTHORITY_SHA256";
 const ENV_MODE: &str = "CREWMOOR_RATTLE_AUTHORITY_MODE";
-const PROTOCOL_VERSION: u16 = 3;
-const REQUIRED_CAPABILITIES: u16 = 0x000F;
+const PROTOCOL_VERSION: u16 = 4;
+const REQUIRED_CAPABILITIES: u16 = 0x001F;
 const MAX_FRAME_LEN: usize = 1_052_672;
 const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(4);
@@ -167,7 +167,7 @@ fn run_shadow<T: PartialEq + std::fmt::Debug>(
 fn encode_frame(ops: &[u8], op_count: u16) -> Result<Vec<u8>> {
     let frame_len = ops.len().saturating_add(2);
     if frame_len > MAX_FRAME_LEN {
-        return Err("CMRA v3 request frame exceeds maximum length".into());
+        return Err("CMRA v4 request frame exceeds maximum length".into());
     }
     let mut out = Vec::with_capacity(12 + frame_len);
     out.extend_from_slice(b"CMRA");
@@ -1055,8 +1055,8 @@ mod tests {
         assert!(encode_frame(&vec![0u8; MAX_FRAME_LEN], 1).is_err());
         let ok_frame = encode_frame(&[0x43, 1, 0, b'a'], 1).unwrap();
         assert_eq!(&ok_frame[0..4], b"CMRA");
-        assert!(validate_ack(b"CMRK\x03\x00\x0f\x00").is_ok());
-        assert!(validate_ack(b"BAD!\x03\x00\x0f\x00").is_err());
+        assert!(validate_ack(b"CMRK\x04\x00\x1f\x00").is_ok());
+        assert!(validate_ack(b"BAD!\x04\x00\x1f\x00").is_err());
         assert!(validate_resp_len(1).is_err());
         assert_eq!(validate_resp_len(2).unwrap(), 2);
         assert!(unwrap_response_body(&[0], 1).is_err());
@@ -1154,7 +1154,7 @@ mod tests {
     fn poll_exchange_deadlines_and_io_helpers_cover_all_branches() {
         let frame = encode_frame(&[0x43, 0, 0], 1).unwrap();
         let ok_child = spawn_sh(
-            "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000'",
+            "cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\003\\000\\000\\000\\001\\000\\000'",
         );
         assert_eq!(
             run_child_one_shot(ok_child, &frame, 1, Duration::from_secs(2)).unwrap(),
@@ -1169,12 +1169,12 @@ mod tests {
         assert!(run_child_one_shot(no_pipes, &frame, 1, Duration::from_secs(2)).is_err());
 
         let trailing = spawn_sh(
-            "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000X'",
+            "cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\003\\000\\000\\000\\001\\000\\000X'",
         );
         assert!(run_child_one_shot(trailing, &frame, 1, Duration::from_secs(2)).is_err());
 
         let fail_child = spawn_sh(
-            "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000'; exit 1",
+            "cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\003\\000\\000\\000\\001\\000\\000'; exit 1",
         );
         assert!(run_child_one_shot(fail_child, &frame, 1, Duration::from_secs(2)).is_err());
 
@@ -1188,7 +1188,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
 
         let hung_exit = spawn_sh(
-            "cat >/dev/null; printf 'CMRK\\003\\000\\017\\000\\003\\000\\000\\000\\001\\000\\000'; exec >/dev/null; sleep 5",
+            "cat >/dev/null; printf 'CMRK\\004\\000\\037\\000\\003\\000\\000\\000\\001\\000\\000'; exec >/dev/null; sleep 5",
         );
         assert!(run_child_one_shot(hung_exit, &frame, 1, Duration::from_millis(60)).is_err());
 

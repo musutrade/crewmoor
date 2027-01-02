@@ -1,22 +1,90 @@
-use crate::Result;
-use serde::{Deserialize, Serialize};
+use crate::{
+    Result,
+    host::{HostAdapter, spec::HostConfig},
+};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::PathBuf;
 
 /// Antigravity CLI per-session auto-compaction threshold override environment variable.
 pub const ANTIGRAVITY_AUTO_COMPACT_OVERRIDE_ENV: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 
-/// Current schema version for `Config`, `Team`, and `Record` persisted files (Issue #142).
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// Current schema version for `Config`, `Team`, `Record`, and `message::Binding` (Issue #153).
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Validates an optional `schema_version` field: omitted (`None`, legacy v1) and
-/// `Some(CURRENT_SCHEMA_VERSION)` are accepted; `0` or future versions fail closed.
+/// `Some(1..=CURRENT_SCHEMA_VERSION)` are accepted; `0` or future versions fail closed.
 pub fn validate_schema_version(version: Option<u32>, label: &str) -> Result<()> {
     match version {
-        None | Some(CURRENT_SCHEMA_VERSION) => Ok(()),
+        None | Some(1..=CURRENT_SCHEMA_VERSION) => Ok(()),
         Some(other) => Err(format!(
-            "unsupported {label} schema_version {other} (supported: {CURRENT_SCHEMA_VERSION})"
+            "unsupported {label} schema_version {other} (supported: 1..={CURRENT_SCHEMA_VERSION})"
         )
         .into()),
+    }
+}
+
+pub(crate) fn serialize_schema_version(version: Option<u32>) -> Option<u32> {
+    match version {
+        None | Some(1..=CURRENT_SCHEMA_VERSION) => Some(CURRENT_SCHEMA_VERSION),
+        Some(other) => Some(other),
+    }
+}
+
+pub(crate) fn extract_schema_version(
+    value: &serde_json::Value,
+    label: &str,
+) -> std::result::Result<Option<u32>, String> {
+    let Some(map) = value.as_object() else {
+        return Err(format!("{label} must be a JSON/TOML object"));
+    };
+    let Some(raw) = map.get("schema_version") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let version = raw
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| format!("invalid {label} schema_version"))?;
+    Ok(Some(version))
+}
+
+pub(crate) fn deserialize_versioned<'de, D, V1, V2, T>(
+    deserializer: D,
+    label: &str,
+    from_v1: fn(V1) -> std::result::Result<T, String>,
+    from_v2: fn(V2) -> std::result::Result<T, String>,
+) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    V1: serde::de::DeserializeOwned,
+    V2: serde::de::DeserializeOwned,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let version = extract_schema_version(&raw, label).map_err(serde::de::Error::custom)?;
+    decode_versioned_value(raw, version, label, from_v1, from_v2).map_err(serde::de::Error::custom)
+}
+
+fn decode_versioned_value<V1, V2, T>(
+    raw: serde_json::Value,
+    version: Option<u32>,
+    label: &str,
+    from_v1: fn(V1) -> std::result::Result<T, String>,
+    from_v2: fn(V2) -> std::result::Result<T, String>,
+) -> std::result::Result<T, String>
+where
+    V1: serde::de::DeserializeOwned,
+    V2: serde::de::DeserializeOwned,
+{
+    match version {
+        None | Some(1) => from_v1(serde_json::from_value(raw).map_err(|e| e.to_string())?),
+        Some(CURRENT_SCHEMA_VERSION) => {
+            from_v2(serde_json::from_value(raw).map_err(|e| e.to_string())?)
+        }
+        Some(other) => Err(format!(
+            "unsupported {label} schema_version {other} (supported: 1..={CURRENT_SCHEMA_VERSION})"
+        )),
     }
 }
 
@@ -82,10 +150,9 @@ impl AgentKind {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+
+#[derive(Clone, Debug)]
 pub struct Config {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<u32>,
     pub team: String,
     pub role: String,
@@ -97,44 +164,251 @@ pub struct Config {
     pub runtime_version: String,
     pub agent: AgentKind,
     pub agent_executable: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_version: Option<String>,
-    #[serde(default)]
     pub agent_args: Vec<String>,
-    pub app: Option<crate::app::Binding>,
-    pub app_target: Option<PathBuf>,
-    pub host: Option<Host>,
     pub feedback_instance: Option<String>,
     pub initial_prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode: Option<crate::opencode::Options>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback_registry: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_guard: Option<crate::tool_policy::Guard>,
-    /// TUI label of a newly created workspace; defaults to the team name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_label: Option<String>,
-    /// TUI tab/pane label of this role; defaults to `<role> · <agent>`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Role tab/pane label; defaults to `<role> · <agent>`.
     pub label: Option<String>,
-    /// TUI workspace this team already created; the role opens its own tab there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team_workspace: Option<String>,
-    /// Core project placement shared by the team; the role keeps its own tab.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team_project: Option<crate::project::Project>,
     /// Explicitly pass native session-only folder trust for `cwd` (Antigravity/Codex).
-    #[serde(default, skip_serializing_if = "is_false")]
     pub trust_cwd: bool,
     /// Omit Antigravity `--prompt-interactive` from launch argv so `team start` can submit
     /// `initial_prompt` once after startup settles.
-    #[serde(default, skip_serializing_if = "is_false")]
     pub defer_initial_prompt: bool,
     /// Antigravity-only per-session `AGY_CLI_AUTO_COMPACT_OVERRIDE` value.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_override: Option<String>,
+    /// Nested host-specific configuration (Schema v2).
+    pub host_spec: Option<HostConfig>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigV1 {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    team: String,
+    role: String,
+    runtime: Runtime,
+    cwd: PathBuf,
+    store: PathBuf,
+    #[serde(default)]
+    endpoint_dir: Option<PathBuf>,
+    runtime_binary: PathBuf,
+    runtime_version: String,
+    agent: AgentKind,
+    agent_executable: PathBuf,
+    #[serde(default)]
+    agent_version: Option<String>,
+    #[serde(default)]
+    agent_args: Vec<String>,
+    #[serde(default)]
+    app: Option<crate::app::Binding>,
+    #[serde(default)]
+    app_target: Option<PathBuf>,
+    #[serde(default)]
+    host: Option<Host>,
+    #[serde(default)]
+    feedback_instance: Option<String>,
+    #[serde(default)]
+    initial_prompt: Option<String>,
+    #[serde(default)]
+    opencode: Option<crate::opencode::Options>,
+    #[serde(default)]
+    feedback_registry: Option<PathBuf>,
+    #[serde(default)]
+    tool_guard: Option<crate::tool_policy::Guard>,
+    #[serde(default)]
+    workspace_label: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    team_workspace: Option<String>,
+    #[serde(default)]
+    team_project: Option<crate::project::Project>,
+    #[serde(default)]
+    trust_cwd: bool,
+    #[serde(default)]
+    defer_initial_prompt: bool,
+    #[serde(default)]
+    auto_compact_override: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u32>,
+    team: String,
+    role: String,
+    runtime: Runtime,
+    cwd: PathBuf,
+    store: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint_dir: Option<PathBuf>,
+    runtime_binary: PathBuf,
+    runtime_version: String,
+    agent: AgentKind,
+    agent_executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_version: Option<String>,
+    #[serde(default)]
+    agent_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feedback_instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feedback_registry: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    trust_cwd: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    defer_initial_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_compact_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opencode: Option<crate::opencode::Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_guard: Option<crate::tool_policy::Guard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_spec: Option<HostConfig>,
+}
+
+fn config_host_spec_from_v1(
+    host: Option<Host>,
+    workspace_label: Option<String>,
+    team_workspace: Option<String>,
+    app: Option<crate::app::Binding>,
+    app_target: Option<PathBuf>,
+    team_project: Option<crate::project::Project>,
+) -> std::result::Result<Option<HostConfig>, String> {
+    let has_tui = host.is_some() || workspace_label.is_some() || team_workspace.is_some();
+    let has_core = app.is_some() || app_target.is_some() || team_project.is_some();
+    if has_tui && has_core {
+        return Err("host and app cannot both be configured".into());
+    }
+    if has_tui {
+        return Ok(Some(HostConfig::HerdrTui {
+            host,
+            workspace_label,
+            team_workspace,
+        }));
+    }
+    if has_core {
+        return Ok(Some(HostConfig::HerdrCore {
+            app,
+            app_target,
+            team_project,
+        }));
+    }
+    Ok(None)
+}
+
+fn config_from_v1(v1: ConfigV1) -> std::result::Result<Config, String> {
+    let host_spec = config_host_spec_from_v1(
+        v1.host,
+        v1.workspace_label,
+        v1.team_workspace,
+        v1.app,
+        v1.app_target,
+        v1.team_project,
+    )?;
+    Ok(Config {
+        schema_version: v1.schema_version,
+        team: v1.team,
+        role: v1.role,
+        runtime: v1.runtime,
+        cwd: v1.cwd,
+        store: v1.store,
+        endpoint_dir: v1.endpoint_dir,
+        runtime_binary: v1.runtime_binary,
+        runtime_version: v1.runtime_version,
+        agent: v1.agent,
+        agent_executable: v1.agent_executable,
+        agent_version: v1.agent_version,
+        agent_args: v1.agent_args,
+        feedback_instance: v1.feedback_instance,
+        initial_prompt: v1.initial_prompt,
+        opencode: v1.opencode,
+        feedback_registry: v1.feedback_registry,
+        tool_guard: v1.tool_guard,
+        label: v1.label,
+        trust_cwd: v1.trust_cwd,
+        defer_initial_prompt: v1.defer_initial_prompt,
+        auto_compact_override: v1.auto_compact_override,
+        host_spec,
+    })
+}
+
+fn config_from_v2(v2: ConfigV2) -> std::result::Result<Config, String> {
+    Ok(Config {
+        schema_version: v2.schema_version,
+        team: v2.team,
+        role: v2.role,
+        runtime: v2.runtime,
+        cwd: v2.cwd,
+        store: v2.store,
+        endpoint_dir: v2.endpoint_dir,
+        runtime_binary: v2.runtime_binary,
+        runtime_version: v2.runtime_version,
+        agent: v2.agent,
+        agent_executable: v2.agent_executable,
+        agent_version: v2.agent_version,
+        agent_args: v2.agent_args,
+        feedback_instance: v2.feedback_instance,
+        initial_prompt: v2.initial_prompt,
+        opencode: v2.opencode,
+        feedback_registry: v2.feedback_registry,
+        tool_guard: v2.tool_guard,
+        label: v2.label,
+        trust_cwd: v2.trust_cwd,
+        defer_initial_prompt: v2.defer_initial_prompt,
+        auto_compact_override: v2.auto_compact_override,
+        host_spec: v2.host_spec,
+    })
+}
+
+impl Serialize for Config {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let wire = ConfigV2 {
+            schema_version: serialize_schema_version(self.schema_version),
+            team: self.team.clone(),
+            role: self.role.clone(),
+            runtime: self.runtime.clone(),
+            cwd: self.cwd.clone(),
+            store: self.store.clone(),
+            endpoint_dir: self.endpoint_dir.clone(),
+            runtime_binary: self.runtime_binary.clone(),
+            runtime_version: self.runtime_version.clone(),
+            agent: self.agent.clone(),
+            agent_executable: self.agent_executable.clone(),
+            agent_version: self.agent_version.clone(),
+            agent_args: self.agent_args.clone(),
+            feedback_instance: self.feedback_instance.clone(),
+            initial_prompt: self.initial_prompt.clone(),
+            feedback_registry: self.feedback_registry.clone(),
+            label: self.label.clone(),
+            trust_cwd: self.trust_cwd,
+            defer_initial_prompt: self.defer_initial_prompt,
+            auto_compact_override: self.auto_compact_override.clone(),
+            opencode: self.opencode.clone(),
+            tool_guard: self.tool_guard.clone(),
+            host_spec: self.host_spec.clone(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserialize_versioned(deserializer, "config", config_from_v1, config_from_v2)
+    }
+}
+
 pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -208,62 +482,85 @@ pub fn name(value: &str) -> Result<()> {
     Ok(())
 }
 impl Config {
+    pub fn adapter(&self) -> HostAdapter {
+        HostAdapter::for_runtime(&self.runtime)
+    }
+
+    pub fn tui_host(&self) -> Option<&Host> {
+        self.host_spec.as_ref().and_then(HostConfig::tui_host)
+    }
+
+    pub fn tui_workspace_label(&self) -> Option<&str> {
+        self.host_spec
+            .as_ref()
+            .and_then(HostConfig::tui_workspace_label)
+    }
+
+    pub fn tui_team_workspace(&self) -> Option<&str> {
+        self.host_spec
+            .as_ref()
+            .and_then(HostConfig::tui_team_workspace)
+    }
+
+    pub fn core_app(&self) -> Option<&crate::app::Binding> {
+        self.host_spec.as_ref().and_then(HostConfig::core_app)
+    }
+
+    pub fn core_app_mut(&mut self) -> Option<&mut crate::app::Binding> {
+        self.host_spec.as_mut().and_then(HostConfig::core_app_mut)
+    }
+
+    pub fn core_app_target(&self) -> Option<&PathBuf> {
+        self.host_spec
+            .as_ref()
+            .and_then(HostConfig::core_app_target)
+    }
+
+    pub fn core_team_project(&self) -> Option<&crate::project::Project> {
+        self.host_spec
+            .as_ref()
+            .and_then(HostConfig::core_team_project)
+    }
+
+    pub fn is_external_host(&self) -> bool {
+        self.tui_host().is_some() || self.core_app().is_some()
+    }
+
     pub fn resolve_target(&mut self) -> Result<()> {
-        let Some(path) = self.app_target.take() else {
+        let Some(HostConfig::HerdrCore {
+            app, app_target, ..
+        }) = self.host_spec.as_mut()
+        else {
             return Ok(());
         };
-        if self.app.is_some() {
+        let Some(path) = app_target.take() else {
+            return Ok(());
+        };
+        if app.is_some() {
             return Err("choose app or app_target, not both".into());
         }
-        self.app = Some(crate::app::Binding::load(&path, &self.runtime)?);
+        *app = Some(crate::app::Binding::load(&path, &self.runtime)?);
         Ok(())
     }
+
     pub fn validate(&self) -> Result<()> {
         validate_schema_version(self.schema_version, "config")?;
         name(&self.team)?;
         name(&self.role)?;
-        self.validate_cross_fields()?;
+        self.adapter().validate_config(self)?;
         self.validate_paths()?;
-        if let Some(app) = &self.app {
-            app.validate(&self.runtime)?;
-        }
-        if self.runtime == Runtime::Tui {
-            self.validate_tui()?;
-        }
         self.validate_options()
     }
-    fn validate_cross_fields(&self) -> Result<()> {
-        let reserved = crate::authority::runtime::is_reserved_core_team_name(self.team.as_bytes())?;
-        let facts = self.cross_field_facts(reserved);
-        let verdict = crate::authority::runtime::validate_config_cross_fields(facts)?;
-        config_cross_field_result(verdict)
-    }
-    fn cross_field_facts(&self, reserved: bool) -> crate::decisions::lifecycle::ConfigFacts {
-        crate::decisions::lifecycle::ConfigFacts {
-            runtime: self.runtime.as_decision(),
-            agent: self.agent.as_decision(),
-            has_app: self.app.is_some(),
-            has_app_target: self.app_target.is_some(),
-            has_host: self.host.is_some(),
-            host_has_workspace_id: self.host.as_ref().is_some_and(|h| h.workspace_id.is_some()),
-            has_workspace_label: self.workspace_label.is_some(),
-            has_team_workspace: self.team_workspace.is_some(),
-            has_team_project: self.team_project.is_some(),
-            app_has_space_id: self.app.as_ref().is_some_and(|a| a.space_id.is_some()),
-            has_opencode_options: self.opencode.is_some(),
-            has_feedback_instance: self.feedback_instance.is_some(),
-            trust_cwd: self.trust_cwd,
-            has_explicit_settings_arg: self.agent_args.iter().any(|a| a == "--settings"),
-            has_auto_compact_override: self.auto_compact_override.is_some(),
-            team_name_reserved_for_core: reserved,
-        }
-    }
+
     fn validate_options(&self) -> Result<()> {
-        self.validate_host()?;
+        if let Some(value) = &self.label {
+            label(value)?;
+        }
         self.validate_marker()?;
         self.validate_opencode()?;
         self.validate_agent_options()
     }
+
     fn validate_agent_options(&self) -> Result<()> {
         validate_optional_version(self.agent_version.as_deref())?;
         self.validate_tool_guard()?;
@@ -272,22 +569,22 @@ impl Config {
         self.validate_optional_auto_compact()?;
         initial_prompt(&self.agent, self.initial_prompt.as_deref())
     }
+
     fn validate_optional_auto_compact(&self) -> Result<()> {
         let Some(value) = &self.auto_compact_override else {
             return Ok(());
         };
         validate_auto_compact_override(&self.agent, value)?;
-        if self.runtime == Runtime::Core {
-            crate::app::check_env_program()?;
-        }
-        Ok(())
+        self.adapter().validate_auto_compact_env()
     }
+
     fn validate_optional_trust(&self) -> Result<()> {
         if self.trust_cwd {
             validate_trust_cwd(&self.agent, &self.agent_args, &self.cwd)?;
         }
         Ok(())
     }
+
     fn validate_tool_guard(&self) -> Result<()> {
         let Some(guard) = &self.tool_guard else {
             return Ok(());
@@ -298,6 +595,7 @@ impl Config {
         }
         Ok(())
     }
+
     fn validate_opencode(&self) -> Result<()> {
         if let Some(options) = &self.opencode {
             options.validate()?;
@@ -307,58 +605,33 @@ impl Config {
         }
         Ok(())
     }
-    fn validate_host_endpoint(&self) -> Result<()> {
-        let Some(host) = &self.host else {
-            return Ok(());
-        };
-        absolute(&host.socket)?;
-        if let Some(id) = &host.workspace_id {
-            native_id(id)?;
-        }
-        crate::feedback::model::identifier(&host.server_version)
-    }
-    fn validate_host(&self) -> Result<()> {
-        self.validate_host_endpoint()?;
-        self.validate_placement()
-    }
-    /// Labels and shared placement belong to one runtime; a role joins one workspace only.
-    fn validate_placement(&self) -> Result<()> {
-        if let Some(value) = &self.label {
-            label(value)?;
-        }
-        for value in [&self.workspace_label, &self.team_workspace]
-            .into_iter()
-            .flatten()
-        {
-            label(value)?;
-        }
-        if let Some(id) = &self.team_workspace {
-            native_id(id)?;
-        }
-        Ok(())
-    }
+
     /// Team-scoped native name of this role's live Agent or terminal.
     pub fn scoped_name(&self) -> String {
         scoped_name(&self.team, &self.role)
     }
+
     /// Tab and pane label shown for this role.
     pub fn role_label(&self) -> String {
         self.label
             .clone()
             .unwrap_or_else(|| format!("{} · {}", self.role, self.agent.executable_name()))
     }
+
     /// Label of a workspace this role creates: readable, never an owner UUID.
     pub fn workspace_title(&self) -> String {
-        self.workspace_label
-            .clone()
+        self.tui_workspace_label()
+            .map(str::to_owned)
             .unwrap_or_else(|| self.team.clone())
     }
+
     fn validate_marker(&self) -> Result<()> {
         let Some(instance) = &self.feedback_instance else {
             return Ok(());
         };
         crate::feedback::model::instance_dir(std::path::Path::new("/"), instance).map(|_| ())
     }
+
     fn validate_paths(&self) -> Result<()> {
         validate_cwd(&self.cwd)?;
         absolute(&self.store)?;
@@ -366,6 +639,7 @@ impl Config {
         absolute(&self.runtime_binary)?;
         validate_agent_executable(&self.agent_executable)
     }
+
     pub fn argv(&self) -> Vec<String> {
         let mut args = vec![self.agent_executable.display().to_string()];
         if self.agent == AgentKind::OpenCode {
@@ -373,15 +647,11 @@ impl Config {
             return args;
         }
         let native_args = self.interactive_args();
-        if self.runtime == Runtime::Core
-            && self.agent == AgentKind::Codex
-            && !native_args.iter().any(|a| a == "--no-daemon")
-        {
-            args.push("--no-daemon".into());
-        }
+        args.extend(self.adapter().config_extra_argv(self, &native_args));
         args.extend(native_args);
         args
     }
+
     pub fn native_args(&self) -> Vec<String> {
         let mut args = self.agent_args.clone();
         if let Some(guard) = &self.tool_guard {
@@ -392,6 +662,7 @@ impl Config {
         }
         args
     }
+
     fn push_trust_cwd(&self, args: &mut Vec<String>) {
         let Some(cwd) = self.cwd.to_str() else {
             return;
@@ -411,6 +682,7 @@ impl Config {
             AgentKind::Claude | AgentKind::OpenCode => {}
         }
     }
+
     pub(crate) fn codex_defers_prompt(&self) -> bool {
         self.initial_prompt.is_some()
             && self
@@ -418,6 +690,7 @@ impl Config {
                 .as_ref()
                 .is_some_and(|guard| guard.codex_uses_store(&self.agent))
     }
+
     pub(crate) fn interactive_args(&self) -> Vec<String> {
         let mut args = self.native_args();
         if let Some(prompt) = &self.initial_prompt {
@@ -430,19 +703,6 @@ impl Config {
             args.push(prompt.clone());
         }
         args
-    }
-    fn validate_tui(&self) -> Result<()> {
-        if !self.role.starts_with(|c: char| c.is_ascii_lowercase()) {
-            return Err("official agent name must start with a lowercase letter".into());
-        }
-        if self
-            .agent_args
-            .iter()
-            .any(|arg| arg.chars().any(char::is_control))
-        {
-            return Err("official agent start rejects control bytes in arguments".into());
-        }
-        Ok(())
     }
 }
 fn validate_optional_version(version: Option<&str>) -> Result<()> {
@@ -665,31 +925,6 @@ fn model(value: Option<&String>) -> Result<()> {
         return Err("invalid model".into());
     }
     Ok(())
-}
-const CONFIG_CROSS_FIELD_MESSAGES: &[&str] = &[
-    "",
-    "choose app or app_target, not both",
-    "external host mode requires tui",
-    "app binding requires core runtime",
-    "host and app cannot both be configured",
-    "workspace labels and team workspace require tui",
-    "team workspace needs a host without workspace_id",
-    "team project requires core project placement",
-    "opencode options require agent=opencode",
-    "core feedback marker needs an existing App/core target",
-    "trust_cwd is supported for antigravity and codex only",
-    "trust_cwd conflicts with explicit Antigravity --settings",
-    "auto_compact_override is supported for antigravity only",
-    "core team name collides with reserved role artifact filename",
-];
-
-fn config_cross_field_result(
-    err: crate::decisions::lifecycle::ConfigCrossFieldError,
-) -> Result<()> {
-    if err == crate::decisions::lifecycle::ConfigCrossFieldError::Ok {
-        return Ok(());
-    }
-    Err(CONFIG_CROSS_FIELD_MESSAGES[err as usize].into())
 }
 
 /// CrewMoor input limits for one native startup prompt, shared by all supported Agents.

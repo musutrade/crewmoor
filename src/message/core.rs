@@ -2,7 +2,6 @@
 use super::{Binding, Config, Member, Peer, Transport};
 use crate::{
     Result,
-    config::Runtime,
     feedback::Context,
     native::{pid, strings, text},
     process,
@@ -10,7 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     pub created_ms: u64,
@@ -18,14 +17,11 @@ pub struct Identity {
     pub process: process::Identity,
 }
 pub fn instance(config: &Config, transport: &impl Transport) -> Result<()> {
-    if config.runtime != Runtime::Core {
-        return Ok(());
-    }
     let status = transport.call(config, &strings(&["server", "status"]))?;
-    if status["core"]["id"].as_str() != config.core_id.as_deref() {
+    if status["core"]["id"].as_str() != config.core_id() {
         return Err("configured core instance changed".into());
     }
-    if status["version"].as_str() != config.core_version.as_deref() {
+    if status["version"].as_str() != config.core_version() {
         return Err("configured core version changed".into());
     }
     Ok(())
@@ -43,12 +39,11 @@ pub fn capture(
     let member = Member {
         context,
         handle: peer.handle.clone(),
-        terminal_id: None,
-        workspace_id: None,
-        core: Some(identity),
         native_session: None,
-        process: None,
         opencode: None,
+        host_member: crate::host::spec::HostMemberState::HerdrCore {
+            core: Some(identity),
+        },
     };
     verify(&member, value)?;
     Ok(member)
@@ -124,8 +119,7 @@ fn legacy_argv(identity: &Identity, executable: &std::path::Path) -> Result<()> 
 }
 pub fn verify(member: &Member, value: &Value) -> Result<()> {
     let identity = member
-        .core
-        .as_ref()
+        .core_identity()
         .ok_or("missing bound core terminal identity")?;
     verify_location(member, identity, value)?;
     if value["argv"] != serde_json::to_value(&identity.argv)? {
@@ -172,7 +166,7 @@ pub fn submitted(
     binding.guard()?;
     Ok(turn)
 }
-pub(super) fn antigravity_trigger(
+pub(crate) fn antigravity_trigger(
     binding: &Binding,
     recipient: &Member,
     ticket: &str,

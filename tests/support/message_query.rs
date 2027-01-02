@@ -980,8 +980,10 @@ fn core_binding_for_receipt_test(
     let disp_pid = procs["w1:p1"][0]["pid"].as_u64().unwrap() as u32;
     let work_pid = procs["w1:p2"][0]["pid"].as_u64().unwrap() as u32;
     fixture.config.runtime = crewmoor::config::Runtime::Core;
-    fixture.config.core_id = Some("core-74".into());
-    fixture.config.core_version = Some("0.1.23".into());
+    fixture.config.host_spec = Some(crewmoor::host::spec::HostMessageConfig::HerdrCore {
+        core_id: Some("core-74".into()),
+        core_version: Some("0.1.23".into()),
+    });
     fixture.config.dispatcher.handle = "t1".into();
     fixture.config.worker.handle = "t2".into();
     super::running_team::configure(&mut fixture.config, "message-test", "dispatcher", "worker");

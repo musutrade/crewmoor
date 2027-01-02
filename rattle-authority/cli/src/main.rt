@@ -1,12 +1,13 @@
-//! CrewMoor Rattle Authority (`CMRA` v3) pure Linux x86-64 ELF binary.
+//! CrewMoor Rattle Authority (`CMRA` v4) pure Linux x86-64 ELF binary.
 //!
 //! Short-lived, one-shot framed binary RPC over `stdin -> stdout` (zero daemon):
 //!   Request:
-//!     Header (8B): b"CMRA" + 3u16 LE + 0u16 LE
+//!     Header (8B): b"CMRA" + 4u16 LE + 0u16 LE
 //!     Frame:       frame_len (u32 LE, 2..=1052672) + op_count (u16 LE) + ops...
 //!   Response:
-//!     Header (8B): b"CMRK" + 3u16 LE + 0x000Fu16 LE
-//!                  (bit0=lifecycle, bit1=message_protocol, bit2=policy_kernel, bit3=journal_repair)
+//!     Header (8B): b"CMRK" + 4u16 LE + 0x001Fu16 LE
+//!                  (bit0=lifecycle, bit1=message_protocol, bit2=policy_kernel,
+//!                   bit3=journal_repair, bit4=capability_matrix)
 //!     Frame:       resp_len (u32 LE) + op_count (u16 LE) + resps...
 //!
 //! Exits cleanly with code 0 immediately after flushing the single batch response.
@@ -18,6 +19,15 @@
 
 #![dialect(Rust)]
 
+use capability_matrix::{
+    CapabilityMatrix, CapsCompactAdmissionFacts, CapsReconcileFacts, DeliveryGuardFacts,
+    ResendAdmissionFacts, UniversalConfigFacts, UniversalTeamFacts,
+    decide_compact_admission_by_caps, decide_delivery_guard_by_caps, decide_reconcile_by_caps,
+    decide_resend_admission_by_caps, decode_agent_kind as decode_caps_agent_kind,
+    decode_context_meter, decode_endpoint_identity, decode_idle_gate, decode_intake_idempotency,
+    decode_session_integrity, decode_tool_policy_host, validate_universal_config_facts,
+    validate_universal_team_facts,
+};
 use journal_repair::{
     RepairDecisionFacts, Span, compute_unrecovered_gaps, decide_blocked_quarantine_action,
     decide_repair_verdict, has_rejection_fragment, scan_object_spans,
@@ -671,13 +681,99 @@ fn handle_journal_repair(op: u8, req: &[u8], pos: &mut usize, resp: &mut Vec<u8>
     }
 }
 
+fn take_capability_matrix(req: &[u8], pos: &mut usize) -> CapabilityMatrix {
+    CapabilityMatrix {
+        session_integrity: unwrap_or_proto(decode_session_integrity(take_u8(req, pos))),
+        idle_gate: unwrap_or_proto(decode_idle_gate(take_u8(req, pos))),
+        tool_policy_host: unwrap_or_proto(decode_tool_policy_host(take_u8(req, pos))),
+        context_meter: unwrap_or_proto(decode_context_meter(take_u8(req, pos))),
+        intake_idempotency: unwrap_or_proto(decode_intake_idempotency(take_u8(req, pos))),
+        endpoint_identity: unwrap_or_proto(decode_endpoint_identity(take_u8(req, pos))),
+        has_delivery_hold_window: take_bool(req, pos),
+        supports_native_working_report: take_bool(req, pos),
+        supports_interactive_compact: take_bool(req, pos),
+    }
+}
+
+fn handle_capability_matrix(op: u8, req: &[u8], pos: &mut usize, resp: &mut Vec<u8>) {
+    match op {
+        0x60 => {
+            let facts = CapsCompactAdmissionFacts {
+                caps: take_capability_matrix(req, pos),
+                container_busy: take_bool(req, pos),
+                hook_reports_idle: take_bool(req, pos),
+                native_reported: take_bool(req, pos),
+                native_reports_idle: take_bool(req, pos),
+                native_reports_done: take_bool(req, pos),
+            };
+            resp.push(decide_compact_admission_by_caps(facts) as u8);
+        }
+        0x61 => {
+            let facts = ResendAdmissionFacts {
+                caps: take_capability_matrix(req, pos),
+                explicit_operator_request: take_bool(req, pos),
+                has_receipt_idempotency_key: take_bool(req, pos),
+                previous_delivery_unconfirmed: take_bool(req, pos),
+            };
+            resp.push(decide_resend_admission_by_caps(facts) as u8);
+        }
+        0x62 => {
+            let facts = CapsReconcileFacts {
+                caps: take_capability_matrix(req, pos),
+                now_ms: take_u64_le(req, pos),
+                created_ms: take_u64_le(req, pos),
+                expires_ms: take_u64_le(req, pos),
+                required_wait_ms: take_u64_le(req, pos),
+                native_reports_idle_or_done: take_bool(req, pos),
+                hook_reports_idle: take_bool(req, pos),
+                has_active_invocation: take_bool(req, pos),
+                invocation_received_ms: take_u64_le(req, pos),
+                latest_stop_non_idle: take_bool(req, pos),
+            };
+            resp.push(decide_reconcile_by_caps(facts) as u8);
+        }
+        0x63 => {
+            let facts = DeliveryGuardFacts {
+                caps: take_capability_matrix(req, pos),
+                pre_submit_verified: take_bool(req, pos),
+                session_unchanged: take_bool(req, pos),
+                endpoint_verified: take_bool(req, pos),
+            };
+            resp.push(decide_delivery_guard_by_caps(facts) as u8);
+        }
+        0x64 => {
+            let facts = UniversalConfigFacts {
+                agent: unwrap_or_proto(decode_caps_agent_kind(take_u8(req, pos))),
+                has_opencode_options: take_bool(req, pos),
+                trust_cwd: take_bool(req, pos),
+                has_explicit_settings_arg: take_bool(req, pos),
+                has_auto_compact_override: take_bool(req, pos),
+                has_host_spec: take_bool(req, pos),
+                host_spec_matches_runtime: take_bool(req, pos),
+            };
+            resp.push(validate_universal_config_facts(facts) as u8);
+        }
+        0x65 => {
+            let facts = UniversalTeamFacts {
+                total_role_count: take_u64_le(req, pos),
+                distinct_role_count: take_u64_le(req, pos),
+                dispatcher_in_roles: take_bool(req, pos),
+                host_spec_matches_runtime: take_bool(req, pos),
+                all_roles_host_placement_match_runtime: take_bool(req, pos),
+            };
+            resp.push(validate_universal_team_facts(facts) as u8);
+        }
+        _ => std::process::exit(2),
+    }
+}
+
 fn main() {
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
 
     let mut hs = [0u8; 8];
     read_exact_or_exit(&mut stdin, &mut hs);
-    let expected_hs: [u8; 8] = [b'C', b'M', b'R', b'A', 3, 0, 0, 0];
+    let expected_hs: [u8; 8] = [b'C', b'M', b'R', b'A', 4, 0, 0, 0];
     if !eq_bytes_8(&hs, &expected_hs) {
         std::process::exit(2);
     }
@@ -710,6 +806,8 @@ fn main() {
             handle_policy_kernel(op, &req_buf, &mut pos, &mut resp_payload);
         } else if op >= 0x50 && op <= 0x54 {
             handle_journal_repair(op, &req_buf, &mut pos, &mut resp_payload);
+        } else if op >= 0x60 && op <= 0x65 {
+            handle_capability_matrix(op, &req_buf, &mut pos, &mut resp_payload);
         } else {
             std::process::exit(2);
         }
@@ -720,7 +818,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let ack: [u8; 8] = [b'C', b'M', b'R', b'K', 3, 0, 0x0F, 0x00];
+    let ack: [u8; 8] = [b'C', b'M', b'R', b'K', 4, 0, 0x1F, 0x00];
     let resp_len = (resp_payload.len() as u32).to_le_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(12 + resp_payload.len());
     let mut i = 0usize;

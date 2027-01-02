@@ -237,8 +237,8 @@ fn capture_rotation_state(
 }
 
 fn resolve_team_socket(team: &Team) -> Result<(PathBuf, u64)> {
-    let (socket, _, _) = bind::endpoint(team)?;
-    let canonical = socket.canonicalize()?;
+    let ep = bind::endpoint(team)?;
+    let canonical = ep.socket.canonicalize()?;
     let inode = fs::metadata(&canonical)?.ino();
     Ok((canonical, inode))
 }
@@ -408,7 +408,7 @@ fn verify_record_socket(
     label: &str,
 ) -> Result<()> {
     let actual_socket = record.socket().canonicalize()?;
-    if actual_socket != team_socket || record.socket_inode != Some(socket_inode) {
+    if actual_socket != team_socket || record.socket_inode() != Some(socket_inode) {
         return Err(format!("{label} container endpoint/socket changed; refusing rotation").into());
     }
     Ok(())

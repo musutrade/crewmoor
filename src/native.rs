@@ -24,7 +24,7 @@ pub fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).into()).collect()
 }
 pub fn command(record: &Record) -> Command {
-    if let Some(host) = &record.config.host {
+    if let Some(host) = record.config.tui_host() {
         let mut cmd = endpoint_command(&record.config.runtime_binary, &host.socket);
         cmd.current_dir(&record.config.cwd);
         return cmd;
@@ -34,16 +34,7 @@ pub fn command(record: &Record) -> Command {
     cmd.current_dir(&record.config.cwd);
     cmd.env("XDG_CONFIG_HOME", record.root.join("config"));
     cmd.env("XDG_STATE_HOME", record.root.join("state"));
-    match record.config.runtime {
-        Runtime::Tui => {
-            cmd.args(["--session", &record.session]);
-        }
-        Runtime::Core => {
-            cmd.env("HC_SESSION", &record.session)
-                .env("HC_SOCKET", record.socket());
-            cmd.arg("--json");
-        }
-    }
+    record.config.adapter().native_command(record, &mut cmd);
     cmd
 }
 fn sanitize(cmd: &mut Command) {
@@ -106,7 +97,7 @@ pub fn check_runtime_version(config: &crate::config::Config, actual: &str) -> Re
 }
 impl Runner for Native {
     fn call(&self, record: &Record, args: &[String]) -> Result<Value> {
-        if record.config.app.is_some() {
+        if record.config.core_app().is_some() {
             return crate::app::call(record, args);
         }
         let output = crate::transport::output(command(record).args(args), Duration::from_secs(10))?;
@@ -114,33 +105,19 @@ impl Runner for Native {
             return Err(crate::failure::NativeFailure::decode_stderr(&output.stderr).into());
         }
         // Herdr 0.9.5 pane run/rename and tab rename use send_ok_request: no success JSON.
-        if record.config.runtime == Runtime::Tui && empty_success(args) && output.stdout.is_empty()
-        {
+        if record.config.adapter().allows_empty_success(args) && output.stdout.is_empty() {
             return Ok(Value::Null);
         }
         let value: Value = serde_json::from_slice(&output.stdout)?;
         payload(value, &record.config.runtime)
     }
     fn boot(&self, record: &Record) -> Result<Identity> {
-        if record.config.app.is_some() {
+        if record.config.core_app().is_some() {
             return crate::app::connect(record);
         }
         setup(record)?;
-        boot_native(record)
+        record.config.adapter().boot_native(record)
     }
-}
-fn boot_native(record: &Record) -> Result<Identity> {
-    match record.config.runtime {
-        Runtime::Tui => tui_boot(record),
-        Runtime::Core => core_boot(record),
-    }
-}
-fn core_boot(record: &Record) -> Result<Identity> {
-    Native.call(record, &strings(&["server", "start"]))?;
-    core_identity(record)
-}
-fn core_identity(record: &Record) -> Result<Identity> {
-    identity_from(&Native.call(record, &strings(&["server", "status"]))?)
 }
 /// TUI commands whose official CLI success is an `ok` response with empty stdout.
 pub fn empty_success(args: &[String]) -> bool {
@@ -159,10 +136,7 @@ pub fn payload(value: Value, runtime: &Runtime) -> Result<Value> {
     if value.get("error").is_some() {
         return Err(crate::failure::NativeFailure::decode(&value).into());
     }
-    match runtime {
-        Runtime::Core => Ok(value),
-        Runtime::Tui => Ok(value.get("result").cloned().unwrap_or(value)),
-    }
+    crate::host::HostAdapter::for_runtime(runtime).unwrap_payload(value)
 }
 fn setup(record: &Record) -> Result<()> {
     if record.socket().exists() {
@@ -179,14 +153,6 @@ fn setup(record: &Record) -> Result<()> {
         "onboarding = false\n[update]\nversion_check = false\nmanifest_check = false\n",
     )?;
     Ok(())
-}
-fn tui_boot(record: &Record) -> Result<Identity> {
-    let child = spawn_server(record)?;
-    wait_socket(&record.socket())?;
-    process::identity(child.id())
-}
-fn spawn_server(record: &Record) -> Result<std::process::Child> {
-    Ok(server_command(record)?.spawn()?)
 }
 pub fn server_command(record: &Record) -> Result<Command> {
     use std::os::unix::process::CommandExt;

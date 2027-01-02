@@ -10,6 +10,12 @@
 use crewmoor::authority::client::RattleAuthorityClient;
 use crewmoor::authority::codec::{self, Decoder};
 use crewmoor::authority::runtime::{self, AuthorityDispatcher, AuthorityMode};
+use crewmoor::decisions::capability_matrix::{
+    self, CapabilityMatrix, CapsCompactAdmission, CapsCompactAdmissionFacts, CapsReconcileFacts,
+    ContextMeter, DeliveryGuardFacts, DeliveryGuardVerdict, EndpointIdentity, IdleGate,
+    IntakeIdempotency, ResendAdmission, ResendAdmissionFacts, SessionIntegrity, ToolPolicyHost,
+    UniversalConfigFacts, UniversalTeamFacts,
+};
 use crewmoor::decisions::journal_repair::{
     self, BlockedQuarantineAction, RepairDecisionFacts, RepairVerdict, Span,
 };
@@ -1338,4 +1344,386 @@ fn check_journal_quarantine_action(disp: &AuthorityDispatcher) {
         assert_eq!(action, expected);
     }
     assert!(journal_repair::compute_unrecovered_gaps(5, &[Span { start: 3, end: 2 }]).is_none());
+}
+
+#[test]
+fn capability_matrix_all_ops_differential_parity() {
+    let disp = active_shadow_dispatcher();
+    check_caps_compact_and_resend(&disp);
+    check_caps_reconcile_and_guard(&disp);
+    check_universal_config_and_team(&disp);
+}
+
+fn core_matrix() -> CapabilityMatrix {
+    CapabilityMatrix {
+        session_integrity: SessionIntegrity::PreInvocationAtomic,
+        idle_gate: IdleGate::NativeIfIdle,
+        tool_policy_host: ToolPolicyHost::FailClosed,
+        context_meter: ContextMeter::NativeStepTokens,
+        intake_idempotency: IntakeIdempotency::AtMostOnce,
+        endpoint_identity: EndpointIdentity::UnixSocketInode,
+        has_delivery_hold_window: true,
+        supports_native_working_report: true,
+        supports_interactive_compact: true,
+    }
+}
+
+fn tui_matrix() -> CapabilityMatrix {
+    CapabilityMatrix {
+        session_integrity: SessionIntegrity::PreSubmitCheck,
+        idle_gate: IdleGate::HookOnly,
+        tool_policy_host: ToolPolicyHost::FailClosed,
+        context_meter: ContextMeter::Unknown,
+        intake_idempotency: IntakeIdempotency::AtMostOnce,
+        endpoint_identity: EndpointIdentity::UnixSocketInode,
+        has_delivery_hold_window: false,
+        supports_native_working_report: false,
+        supports_interactive_compact: true,
+    }
+}
+
+fn check_caps_compact_and_resend(disp: &AuthorityDispatcher) {
+    let core = core_matrix();
+    let tui = tui_matrix();
+    let no_gate = CapabilityMatrix {
+        idle_gate: IdleGate::None,
+        ..tui
+    };
+    let no_compact = CapabilityMatrix {
+        supports_interactive_compact: false,
+        ..core
+    };
+    let cases = [
+        CapsCompactAdmissionFacts {
+            caps: no_compact,
+            container_busy: false,
+            hook_reports_idle: true,
+            native_reported: true,
+            native_reports_idle: true,
+            native_reports_done: false,
+        },
+        CapsCompactAdmissionFacts {
+            caps: core,
+            container_busy: true,
+            hook_reports_idle: true,
+            native_reported: true,
+            native_reports_idle: true,
+            native_reports_done: false,
+        },
+        CapsCompactAdmissionFacts {
+            caps: core,
+            container_busy: false,
+            hook_reports_idle: false,
+            native_reported: true,
+            native_reports_idle: true,
+            native_reports_done: false,
+        },
+        CapsCompactAdmissionFacts {
+            caps: no_gate,
+            container_busy: false,
+            hook_reports_idle: true,
+            native_reported: false,
+            native_reports_idle: false,
+            native_reports_done: false,
+        },
+        CapsCompactAdmissionFacts {
+            caps: tui,
+            container_busy: false,
+            hook_reports_idle: true,
+            native_reported: false,
+            native_reports_idle: false,
+            native_reports_done: false,
+        },
+        CapsCompactAdmissionFacts {
+            caps: core,
+            container_busy: false,
+            hook_reports_idle: true,
+            native_reported: true,
+            native_reports_idle: true,
+            native_reports_done: false,
+        },
+        CapsCompactAdmissionFacts {
+            caps: core,
+            container_busy: false,
+            hook_reports_idle: true,
+            native_reported: true,
+            native_reports_idle: false,
+            native_reports_done: false,
+        },
+        CapsCompactAdmissionFacts {
+            caps: core,
+            container_busy: false,
+            hook_reports_idle: true,
+            native_reported: true,
+            native_reports_idle: false,
+            native_reports_done: true,
+        },
+    ];
+    for facts in cases {
+        let mut buf = Vec::new();
+        codec::enc_decide_compact_admission_by_caps(&mut buf, facts);
+        let got = disp
+            .dispatch(
+                "decide_compact_admission_by_caps",
+                &buf,
+                || capability_matrix::decide_compact_admission_by_caps(facts),
+                codec::dec_caps_compact_admission,
+            )
+            .unwrap();
+        if !facts.caps.supports_interactive_compact {
+            assert_eq!(got, CapsCompactAdmission::DenyUnsupported);
+        }
+    }
+    check_caps_resend(disp);
+}
+
+fn check_caps_resend(disp: &AuthorityDispatcher) {
+    let at_most_once = core_matrix();
+    let dedup = CapabilityMatrix {
+        intake_idempotency: IntakeIdempotency::ReceiverDedup,
+        ..at_most_once
+    };
+    let cases = [
+        ResendAdmissionFacts {
+            caps: at_most_once,
+            explicit_operator_request: true,
+            has_receipt_idempotency_key: true,
+            previous_delivery_unconfirmed: true,
+        },
+        ResendAdmissionFacts {
+            caps: dedup,
+            explicit_operator_request: false,
+            has_receipt_idempotency_key: true,
+            previous_delivery_unconfirmed: true,
+        },
+        ResendAdmissionFacts {
+            caps: dedup,
+            explicit_operator_request: true,
+            has_receipt_idempotency_key: false,
+            previous_delivery_unconfirmed: true,
+        },
+        ResendAdmissionFacts {
+            caps: dedup,
+            explicit_operator_request: true,
+            has_receipt_idempotency_key: true,
+            previous_delivery_unconfirmed: false,
+        },
+        ResendAdmissionFacts {
+            caps: dedup,
+            explicit_operator_request: true,
+            has_receipt_idempotency_key: true,
+            previous_delivery_unconfirmed: true,
+        },
+    ];
+    for facts in cases {
+        let mut buf = Vec::new();
+        codec::enc_decide_resend_admission_by_caps(&mut buf, facts);
+        let got = disp
+            .dispatch(
+                "decide_resend_admission_by_caps",
+                &buf,
+                || capability_matrix::decide_resend_admission_by_caps(facts),
+                codec::dec_resend_admission,
+            )
+            .unwrap();
+        if !facts.explicit_operator_request {
+            assert_ne!(got, ResendAdmission::AllowExplicitDedupResend);
+        }
+    }
+}
+
+fn check_caps_reconcile_and_guard(disp: &AuthorityDispatcher) {
+    let base = CapsReconcileFacts {
+        caps: core_matrix(),
+        now_ms: 100_000,
+        created_ms: 10_000,
+        expires_ms: 200_000,
+        required_wait_ms: 65_000,
+        native_reports_idle_or_done: true,
+        hook_reports_idle: false,
+        has_active_invocation: true,
+        invocation_received_ms: 20_000,
+        latest_stop_non_idle: false,
+    };
+    let cases = [
+        base,
+        CapsReconcileFacts {
+            expires_ms: 100_000,
+            ..base
+        },
+        CapsReconcileFacts {
+            created_ms: 90_000,
+            ..base
+        },
+        CapsReconcileFacts {
+            latest_stop_non_idle: true,
+            ..base
+        },
+        CapsReconcileFacts {
+            native_reports_idle_or_done: false,
+            ..base
+        },
+        CapsReconcileFacts {
+            invocation_received_ms: 99_000,
+            ..base
+        },
+        CapsReconcileFacts {
+            caps: tui_matrix(),
+            hook_reports_idle: true,
+            has_active_invocation: false,
+            ..base
+        },
+        CapsReconcileFacts {
+            caps: tui_matrix(),
+            hook_reports_idle: true,
+            has_active_invocation: true,
+            ..base
+        },
+    ];
+    for facts in cases {
+        let mut buf = Vec::new();
+        codec::enc_decide_reconcile_by_caps(&mut buf, facts);
+        disp.dispatch(
+            "decide_reconcile_by_caps",
+            &buf,
+            || capability_matrix::decide_reconcile_by_caps(facts),
+            codec::dec_caps_reconcile_verdict,
+        )
+        .unwrap();
+    }
+    check_caps_delivery_guard(disp);
+}
+
+fn check_caps_delivery_guard(disp: &AuthorityDispatcher) {
+    let none = CapabilityMatrix {
+        session_integrity: SessionIntegrity::None,
+        ..tui_matrix()
+    };
+    let cases = [
+        DeliveryGuardFacts {
+            caps: core_matrix(),
+            pre_submit_verified: true,
+            session_unchanged: true,
+            endpoint_verified: true,
+        },
+        DeliveryGuardFacts {
+            caps: tui_matrix(),
+            pre_submit_verified: true,
+            session_unchanged: true,
+            endpoint_verified: true,
+        },
+        DeliveryGuardFacts {
+            caps: none,
+            pre_submit_verified: true,
+            session_unchanged: true,
+            endpoint_verified: true,
+        },
+        DeliveryGuardFacts {
+            caps: core_matrix(),
+            pre_submit_verified: true,
+            session_unchanged: false,
+            endpoint_verified: true,
+        },
+    ];
+    for facts in cases {
+        let mut buf = Vec::new();
+        codec::enc_decide_delivery_guard_by_caps(&mut buf, facts);
+        let got = disp
+            .dispatch(
+                "decide_delivery_guard_by_caps",
+                &buf,
+                || capability_matrix::decide_delivery_guard_by_caps(facts),
+                codec::dec_delivery_guard_verdict,
+            )
+            .unwrap();
+        if facts.caps.session_integrity == SessionIntegrity::PreSubmitCheck {
+            assert_ne!(got, DeliveryGuardVerdict::AtomicPreInvocation);
+        }
+    }
+}
+
+fn check_universal_config_and_team(disp: &AuthorityDispatcher) {
+    let cfg_ok = UniversalConfigFacts {
+        agent: AgentKind::Codex,
+        has_opencode_options: false,
+        trust_cwd: false,
+        has_explicit_settings_arg: false,
+        has_auto_compact_override: false,
+        has_host_spec: true,
+        host_spec_matches_runtime: true,
+    };
+    let cfg_cases = [
+        cfg_ok,
+        UniversalConfigFacts {
+            host_spec_matches_runtime: false,
+            ..cfg_ok
+        },
+        UniversalConfigFacts {
+            has_opencode_options: true,
+            ..cfg_ok
+        },
+        UniversalConfigFacts {
+            agent: AgentKind::Claude,
+            trust_cwd: true,
+            ..cfg_ok
+        },
+        UniversalConfigFacts {
+            agent: AgentKind::Antigravity,
+            trust_cwd: true,
+            has_explicit_settings_arg: true,
+            ..cfg_ok
+        },
+        UniversalConfigFacts {
+            has_auto_compact_override: true,
+            ..cfg_ok
+        },
+    ];
+    for facts in cfg_cases {
+        let mut buf = Vec::new();
+        codec::enc_validate_universal_config_facts(&mut buf, facts);
+        disp.dispatch(
+            "validate_universal_config_facts",
+            &buf,
+            || capability_matrix::validate_universal_config_facts(facts),
+            codec::dec_universal_config_error,
+        )
+        .unwrap();
+    }
+    let team_ok = UniversalTeamFacts {
+        total_role_count: 2,
+        distinct_role_count: 2,
+        dispatcher_in_roles: true,
+        host_spec_matches_runtime: true,
+        all_roles_host_placement_match_runtime: true,
+    };
+    let team_cases = [
+        team_ok,
+        UniversalTeamFacts {
+            host_spec_matches_runtime: false,
+            ..team_ok
+        },
+        UniversalTeamFacts {
+            all_roles_host_placement_match_runtime: false,
+            ..team_ok
+        },
+        UniversalTeamFacts {
+            distinct_role_count: 1,
+            ..team_ok
+        },
+        UniversalTeamFacts {
+            dispatcher_in_roles: false,
+            ..team_ok
+        },
+    ];
+    for facts in team_cases {
+        let mut buf = Vec::new();
+        codec::enc_validate_universal_team_facts(&mut buf, facts);
+        disp.dispatch(
+            "validate_universal_team_facts",
+            &buf,
+            || capability_matrix::validate_universal_team_facts(facts),
+            codec::dec_universal_team_error,
+        )
+        .unwrap();
+    }
 }

@@ -34,7 +34,7 @@ fn configure_opencode_entry(r: &mut Record, runner: &impl Runner) -> Result<()> 
     Ok(())
 }
 fn expected_version(r: &Record) -> Result<&str> {
-    if let Some(host) = &r.config.host {
+    if let Some(host) = r.config.tui_host() {
         return Ok(&host.server_version);
     }
     Ok(r.config
@@ -44,7 +44,7 @@ fn expected_version(r: &Record) -> Result<&str> {
 }
 /// Private mode: our own session. Host mode: the existing server's socket, never owned.
 fn container(r: &Record, server: &Value) -> Result<String> {
-    let Some(host) = &r.config.host else {
+    let Some(host) = r.config.tui_host() else {
         return Ok(r.session.clone());
     };
     if server["socket"].as_str() != host.socket.to_str() {
@@ -64,12 +64,12 @@ fn place(r: &mut Record, runner: &impl Runner) -> Result<()> {
     Ok(())
 }
 fn open_target(r: &mut Record, runner: &impl Runner) -> Result<()> {
-    let external = r.config.host.as_ref().and_then(|h| h.workspace_id.clone());
+    let external = r.config.tui_host().and_then(|h| h.workspace_id.clone());
     if let Some(id) = external {
         existing_workspace(r, runner, &id)?;
         return create_tab(r, runner, &id, true);
     }
-    match r.config.team_workspace.clone() {
+    match r.config.tui_team_workspace().map(str::to_owned) {
         Some(id) => create_tab(r, runner, &id, false),
         None => create_labeled_workspace(r, runner),
     }
@@ -77,7 +77,10 @@ fn open_target(r: &mut Record, runner: &impl Runner) -> Result<()> {
 /// A new workspace's first tab has a default label; rename it to the role.
 fn create_labeled_workspace(r: &mut Record, runner: &impl Runner) -> Result<()> {
     create_workspace(r, runner)?;
-    let tab = r.tab_id.clone().ok_or("missing returned tab")?;
+    let tab = r
+        .tui_tab_id()
+        .map(str::to_owned)
+        .ok_or("missing returned tab")?;
     runner.call(
         r,
         &strings(&["tab", "rename", &tab, &r.config.role_label()]),
@@ -109,7 +112,7 @@ const HOST_SKIPPED_EMPTY_VARS: &[&str] = &[
 fn env_args(r: &Record) -> Vec<String> {
     let mut args = Vec::new();
     let guard_env = role_guard_env(r);
-    if r.config.host.is_some() {
+    if r.config.tui_host().is_some() {
         append_host_marker_clears(r, &guard_env, &mut args);
     }
     if let Some(instance) = &r.config.feedback_instance {
@@ -179,15 +182,33 @@ pub fn tab_args(r: &Record, workspace: &str) -> Vec<String> {
     args.extend(env_args(r));
     args
 }
+fn set_tui_placement(
+    r: &mut Record,
+    terminal: String,
+    workspace: String,
+    tab: String,
+    owned: bool,
+) {
+    let socket_inode = r.socket_inode();
+    r.host_state = crate::host::spec::HostRecordState::HerdrTui {
+        socket_inode,
+        terminal_id: Some(terminal),
+        workspace_id: Some(workspace),
+        tab_id: Some(tab),
+        workspace_owned: Some(owned),
+    };
+}
 fn create_workspace(r: &mut Record, runner: &impl Runner) -> Result<()> {
     let value = runner.call(r, &workspace_args(r))?;
     r.handle = Some(text(&value, "/root_pane/pane_id")?);
-    r.terminal_id = Some(text(&value, "/root_pane/terminal_id")?);
-    r.workspace_id = Some(text(&value, "/workspace/workspace_id")?);
-    r.tab_id = Some(text(&value, "/tab/tab_id")?);
-    r.workspace_owned = Some(crate::authority::runtime::decide_tui_workspace_owned(
-        false, false, true,
-    )?);
+    let owned = crate::authority::runtime::decide_tui_workspace_owned(false, false, true)?;
+    set_tui_placement(
+        r,
+        text(&value, "/root_pane/terminal_id")?,
+        text(&value, "/workspace/workspace_id")?,
+        text(&value, "/tab/tab_id")?,
+        owned,
+    );
     r.phase = crate::record::Phase::WorkspaceCreated;
     r.save()
 }
@@ -205,10 +226,13 @@ fn create_tab(
         actual_workspace == workspace,
     )?;
     r.handle = Some(text(&value, "/root_pane/pane_id")?);
-    r.terminal_id = Some(text(&value, "/root_pane/terminal_id")?);
-    r.tab_id = Some(text(&value, "/tab/tab_id")?);
-    r.workspace_id = Some(actual_workspace.clone());
-    r.workspace_owned = Some(owned);
+    set_tui_placement(
+        r,
+        text(&value, "/root_pane/terminal_id")?,
+        actual_workspace.clone(),
+        text(&value, "/tab/tab_id")?,
+        owned,
+    );
     r.phase = crate::record::Phase::TabCreated;
     r.save()?;
     if actual_workspace != workspace {
@@ -268,10 +292,10 @@ pub fn verify_target(r: &Record, value: &Value) -> Result<()> {
     if value["pane_id"].as_str() != r.handle.as_deref() {
         return Err("pane changed".into());
     }
-    if value["terminal_id"].as_str() != r.terminal_id.as_deref() {
+    if value["terminal_id"].as_str() != r.tui_terminal_id() {
         return Err("terminal changed".into());
     }
-    if value["workspace_id"].as_str() != r.workspace_id.as_deref() {
+    if value["workspace_id"].as_str() != r.tui_workspace_id() {
         return Err("workspace changed".into());
     }
     Ok(())
@@ -317,7 +341,7 @@ fn observed_agent(r: &Record, info: &Value) -> Result<Option<process::Identity>>
 pub fn stop(r: &mut Record, runner: &impl Runner) -> Result<bool> {
     if let Some(pane) = r.handle.clone() {
         // Only CrewMoor-created workspaces may close; older records always created theirs.
-        let may_close = r.workspace_owned != Some(false) && workspace_may_close(r, runner)?;
+        let may_close = r.tui_workspace_owned() != Some(false) && workspace_may_close(r, runner)?;
         close_target(r, &pane, runner)?;
         close_empty_workspace(r, runner, may_close)?;
     }
@@ -339,10 +363,7 @@ fn stop_empty(r: &Record, runner: &impl Runner) -> Result<bool> {
     Ok(true)
 }
 fn workspace_may_close(r: &Record, runner: &impl Runner) -> Result<bool> {
-    let id = r
-        .workspace_id
-        .as_deref()
-        .ok_or("missing returned workspace")?;
+    let id = r.tui_workspace_id().ok_or("missing returned workspace")?;
     let value = runner.call(r, &strings(&["workspace", "get", id]))?;
     if value["workspace"]["workspace_id"].as_str() != Some(id) {
         return Err("workspace changed".into());
@@ -360,17 +381,14 @@ fn close_empty_workspace(r: &Record, runner: &impl Runner, eligible: bool) -> Re
         .ok_or("missing workspace inventory")?;
     let Some(own) = list
         .iter()
-        .find(|w| w["workspace_id"].as_str() == r.workspace_id.as_deref())
+        .find(|w| w["workspace_id"].as_str() == r.tui_workspace_id())
     else {
         return Ok(());
     };
     if !empty_workspace(own) {
         return Ok(());
     }
-    let id = r
-        .workspace_id
-        .as_deref()
-        .ok_or("missing returned workspace")?;
+    let id = r.tui_workspace_id().ok_or("missing returned workspace")?;
     runner.call(r, &strings(&["workspace", "close", id]))?;
     Ok(())
 }

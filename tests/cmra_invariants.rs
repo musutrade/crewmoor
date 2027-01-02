@@ -82,22 +82,21 @@ fn sample_tui_config(dir: &Path, socket: &Path) -> Config {
         agent_executable: bin,
         agent_version: None,
         agent_args: Vec::new(),
-        app: None,
-        app_target: None,
-        host: Some(Host {
-            socket: socket.to_path_buf(),
-            server_version: "0.9.5".into(),
-            workspace_id: None,
+        host_spec: Some(crewmoor::host::spec::HostConfig::HerdrTui {
+            host: Some(Host {
+                socket: socket.to_path_buf(),
+                server_version: "0.9.5".into(),
+                workspace_id: None,
+            }),
+            workspace_label: None,
+            team_workspace: Some("w-team".into()),
         }),
         feedback_instance: None,
         initial_prompt: None,
         opencode: None,
         feedback_registry: None,
         tool_guard: None,
-        workspace_label: None,
         label: None,
-        team_workspace: Some("w-team".into()),
-        team_project: None,
         trust_cwd: false,
         defer_initial_prompt: false,
         auto_compact_override: None,
@@ -181,7 +180,7 @@ fn tui_workspace_mismatch_never_persists_workspace_owned_true() {
         .to_string();
     assert!(err.contains("outside the team workspace"), "{err}");
     let saved = Record::load(&root).unwrap();
-    assert_eq!(saved.workspace_owned, Some(false));
+    assert_eq!(saved.tui_workspace_owned(), Some(false));
 }
 
 #[test]
@@ -200,9 +199,11 @@ fn core_reserved_team_names_rejected_in_config_and_team_validation() {
     ] {
         let mut cfg = sample_tui_config(&base, &base.join("s.sock"));
         cfg.runtime = Runtime::Core;
-        cfg.host = None;
-        cfg.team_workspace = None;
-        cfg.app_target = Some(base.join("app.toml"));
+        cfg.host_spec = Some(crewmoor::host::spec::HostConfig::HerdrCore {
+            app: None,
+            app_target: Some(base.join("app.toml")),
+            team_project: None,
+        });
         cfg.team = reserved.into();
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("reserved"), "{reserved}: {err}");
@@ -221,12 +222,12 @@ fn sample_core_team(base: &Path, bin: &Path, name: &str) -> team::Team {
         runtime: Runtime::Core,
         runtime_binary: bin.to_path_buf(),
         runtime_version: "hc 0.1.23".into(),
-        host: None,
-        app_target: Some(base.join("app.toml")),
+        host_spec: Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+            app_target: Some(base.join("app.toml")),
+        }),
         feedback_registry: base.join("reg"),
         evidence: feedback::Evidence::Synthetic,
         dispatcher: "lead".into(),
-        workspace_label: None,
         roles: vec![
             sample_role("lead", base, bin),
             sample_role("worker", base, bin),
@@ -245,7 +246,7 @@ fn sample_role(name: &str, base: &Path, bin: &Path) -> team::Role {
         initial_prompt: None,
         message_constraint: None,
         tool_policy: None,
-        tab_id: None,
+        host_placement: None,
         opencode: None,
         label: None,
         trust_cwd: false,
@@ -267,11 +268,13 @@ fn team_stop_orders_workers_before_dispatcher_and_skips_cleanup_on_stop_failure(
     let _listener = UnixListener::bind(&sock).unwrap();
     let mut t = sample_core_team(&base, &bin, "alpha");
     t.runtime = Runtime::Tui;
-    t.app_target = None;
-    t.host = Some(Host {
-        socket: sock.clone(),
-        server_version: "0.9.5".into(),
-        workspace_id: None,
+    t.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+        host: Some(Host {
+            socket: sock.clone(),
+            server_version: "0.9.5".into(),
+            workspace_id: None,
+        }),
+        workspace_label: None,
     });
     t.roles[1].agent = AgentKind::Antigravity;
     fs::write(team_dir.join("team.json"), serde_json::to_vec(&t).unwrap()).unwrap();
@@ -367,7 +370,9 @@ fn team_tabs_rejects_non_terminal_node_and_reports_shared_role_conflict() {
     let team_dir = base.join("teams/tabteam");
     fs::create_dir_all(team_dir.join("roles")).unwrap();
     let mut t = sample_core_team(&base, &bin, "tabteam");
-    t.app_target = Some(app_target.clone());
+    t.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrCore {
+        app_target: Some(app_target.clone()),
+    });
     fs::write(team_dir.join("team.json"), serde_json::to_vec(&t).unwrap()).unwrap();
     write_core_tab_record(
         &base,
@@ -442,9 +447,11 @@ fn write_core_tab_record(
     cfg.runtime = Runtime::Core;
     cfg.runtime_binary = bin.to_path_buf();
     cfg.agent_executable = bin.to_path_buf();
-    cfg.host = None;
-    cfg.team_workspace = None;
-    cfg.app = Some(app);
+    cfg.host_spec = Some(crewmoor::host::spec::HostConfig::HerdrCore {
+        app: Some(app),
+        app_target: None,
+        team_project: None,
+    });
     cfg.store = team_dir.join("roles").join(role);
     let root = team::launch_root(team_dir, role);
     fs::create_dir_all(root.parent().unwrap()).unwrap();
@@ -537,11 +544,12 @@ fn sample_binding(base: &Path) -> Binding {
             },
         },
         handle: handle.into(),
-        terminal_id: None,
-        workspace_id: None,
-        core: None,
+        host_member: crewmoor::host::spec::HostMemberState::HerdrTui {
+            terminal_id: None,
+            workspace_id: None,
+            process: None,
+        },
         native_session: Some("s1".into()),
-        process: None,
         opencode: None,
     };
     let disp = mk_member("lead", "disp-1", "p-disp");
@@ -553,13 +561,15 @@ fn sample_binding(base: &Path) -> Binding {
         launch: None,
     };
     Binding {
+        schema_version: Some(crewmoor::config::CURRENT_SCHEMA_VERSION),
         team: "alpha".into(),
-        socket_device: 0,
-        socket_inode: 0,
+        host_binding: crewmoor::host::spec::HostBindingState::HerdrTui {
+            socket_device: 0,
+            socket_inode: 0,
+        },
         config: message::Config {
             runtime: Runtime::Tui,
-            core_id: None,
-            core_version: None,
+            host_spec: Some(crewmoor::host::spec::HostMessageConfig::HerdrTui {}),
             runtime_binary: base.join("herdr"),
             socket: base.join("s.sock"),
             feedback_registry: reg,
@@ -703,11 +713,13 @@ fn team_status_missing_launch_handle_never_reports_binding_consistent() {
 
     let mut t = sample_core_team(&base, &bin, "alpha");
     t.runtime = Runtime::Tui;
-    t.app_target = None;
-    t.host = Some(Host {
-        socket: sock.clone(),
-        server_version: "0.9.5".into(),
-        workspace_id: None,
+    t.host_spec = Some(crewmoor::host::spec::HostTeamConfig::HerdrTui {
+        host: Some(Host {
+            socket: sock.clone(),
+            server_version: "0.9.5".into(),
+            workspace_id: None,
+        }),
+        workspace_label: None,
     });
     fs::write(team_dir.join("team.json"), serde_json::to_vec(&t).unwrap()).unwrap();
 
@@ -868,8 +880,10 @@ fn antigravity_expired_orphan_ticket_reconciles_despite_stale_invocation() {
     let work_ctx = register_agy(&reg, &base, "worker", "conv-work");
     let mut binding = sample_binding(&base);
     use std::os::unix::fs::MetadataExt;
-    binding.socket_device = sock_meta.dev();
-    binding.socket_inode = sock_meta.ino();
+    binding.host_binding = crewmoor::host::spec::HostBindingState::HerdrTui {
+        socket_device: sock_meta.dev(),
+        socket_inode: sock_meta.ino(),
+    };
     binding.config.socket = sock;
     binding.config.feedback_registry = reg.clone();
     binding.dispatcher.context = disp_ctx.clone();
@@ -935,16 +949,18 @@ fn register_agy(reg: &Path, base: &Path, role: &str, conv: &str) -> feedback::Co
 }
 
 #[test]
-fn schema_version_accepts_legacy_and_v1_and_rejects_zero_or_future_versions() {
+fn schema_version_accepts_legacy_v1_and_v2_and_rejects_zero_or_future_versions() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let sock = base.join("host.sock");
 
     let mut cfg = sample_tui_config(&base, &sock);
     assert!(cfg.validate().is_ok());
+    cfg.schema_version = Some(1);
+    assert!(cfg.validate().is_ok());
     cfg.schema_version = Some(crewmoor::config::CURRENT_SCHEMA_VERSION);
     assert!(cfg.validate().is_ok());
-    for bad in [0, 2, 99] {
+    for bad in [0, crewmoor::config::CURRENT_SCHEMA_VERSION + 1, 99] {
         cfg.schema_version = Some(bad);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("schema_version"), "{err}");
@@ -953,12 +969,14 @@ fn schema_version_accepts_legacy_and_v1_and_rejects_zero_or_future_versions() {
     let bin = make_exec(&base.join("team-bin"));
     let mut team = sample_core_team(&base, &bin, "alpha");
     assert!(team.validate().is_ok());
+    team.schema_version = Some(1);
+    assert!(team.validate().is_ok());
     team.schema_version = Some(crewmoor::config::CURRENT_SCHEMA_VERSION);
     assert!(team.validate().is_ok());
-    team.schema_version = Some(2);
+    team.schema_version = Some(crewmoor::config::CURRENT_SCHEMA_VERSION + 1);
     assert!(team.validate().is_err());
 
-    // Record::prepare stamps schema_version=1; Record::load accepts omitted (legacy) and 1, rejects 2.
+    // Record::prepare stamps CURRENT_SCHEMA_VERSION (2); Record::load accepts v2, rejects >2.
     cfg.schema_version = None;
     let launch_dir = base.join("launch");
     let rec = Record::prepare(cfg, &launch_dir).unwrap();
@@ -970,12 +988,13 @@ fn schema_version_accepts_legacy_and_v1_and_rejects_zero_or_future_versions() {
 
     let rec_path = launch_dir.join("record.json");
     let mut raw: Value = serde_json::from_slice(&fs::read(&rec_path).unwrap()).unwrap();
-    raw.as_object_mut().unwrap().remove("schema_version");
-    fs::write(&rec_path, serde_json::to_vec(&raw).unwrap()).unwrap();
-    assert_eq!(Record::load(&launch_dir).unwrap().schema_version, None);
-
-    raw["schema_version"] = json!(2);
+    raw["schema_version"] = json!(crewmoor::config::CURRENT_SCHEMA_VERSION + 1);
     fs::write(&rec_path, serde_json::to_vec(&raw).unwrap()).unwrap();
     let err = Record::load(&launch_dir).unwrap_err().to_string();
     assert!(err.contains("schema_version"), "{err}");
+
+    raw["schema_version"] = json!(0);
+    fs::write(&rec_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let err0 = Record::load(&launch_dir).unwrap_err().to_string();
+    assert!(err0.contains("schema_version"), "{err0}");
 }

@@ -29,21 +29,16 @@ pub fn config(base: &Path, runtime: Runtime) -> Config {
         agent_executable: env!("CARGO_BIN_EXE_transport-fixture").into(),
         agent_version: Some("fixture 1".into()),
         agent_args: Vec::new(),
-        app: None,
-        app_target: None,
-        host: None,
         feedback_instance: None,
         initial_prompt: None,
         opencode: None,
         feedback_registry: None,
         tool_guard: None,
-        workspace_label: None,
         label: None,
-        team_workspace: None,
-        team_project: None,
         trust_cwd: false,
         defer_initial_prompt: false,
         auto_compact_override: None,
+        host_spec: None,
     }
 }
 #[derive(Default)]
@@ -85,7 +80,7 @@ pub struct Fake {
 fn spawn(r: &Record) -> Result<Child> {
     use std::io::Read;
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_transport-fixture"));
-    if r.config.app.is_some() {
+    if r.config.core_app().is_some() {
         for marker in crewmoor::app::CHILD_MARKERS {
             command.env_remove(marker);
         }
@@ -149,7 +144,7 @@ impl Fake {
     fn start(&self, r: &Record) -> Result<()> {
         let saved = Record::load(&r.root)?;
         assert!(saved.request_issued);
-        assert_eq!(saved.project, r.project);
+        assert_eq!(saved.core_project(), r.core_project());
         if !*self.no_agent.borrow() {
             *self.agent.borrow_mut() = Some(spawn(r)?);
         }
@@ -249,7 +244,7 @@ impl Fake {
         }
     }
     fn status(&self, r: &Record) -> Value {
-        match &r.config.host {
+        match r.config.tui_host() {
             Some(host) => {
                 let reported = self.reported_socket.borrow().clone();
                 let socket = reported.unwrap_or_else(|| host.socket.clone());
