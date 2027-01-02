@@ -1017,12 +1017,15 @@ fn antigravity_intake_ledger_enforces_at_most_once_and_allows_explicit_resend() 
     let receipt = message::resend(&binding_path, &binding, &msg, &tr).unwrap();
     assert_eq!(receipt.transport, "hook-injected");
 
-    // 4. Ledger now has (binding_id, m-agy-1) -> second resend MUST be refused!
+    // 4. Ledger now has (binding_id, m-agy-1) with real payload_sha256 (not "legacy") -> second resend MUST be refused!
     let bid = message::binding_id(&binding);
-    assert!(
+    let committed =
         message::dedup::is_accepted(&reg, &binding.worker.context.instance, &bid, &msg.id)
             .unwrap()
-            .is_some()
+            .expect("ledger entry must exist");
+    assert_eq!(
+        committed.payload_sha256,
+        message::payload_sha256(&msg).unwrap()
     );
     let dup_err = message::resend(&binding_path, &binding, &msg, &tr)
         .unwrap_err()
@@ -1643,4 +1646,300 @@ fn escalation_validation_and_cli_options_fail_closed() {
         br#"{"id":"m1","from":"lead","to":"worker","content":"hi"}"#,
     );
     assert!(!valid_secs.status.success());
+}
+
+#[test]
+fn large_payload_sink_respects_timeout_without_blocking_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let hang_script = make_exec(&base.join("ignore-stdin.sh"), "#!/bin/sh\nsleep 30\n");
+    let cfg = EscalationSinkConfig::Command {
+        argv: vec![hang_script.display().to_string()],
+        timeout_ms: 150,
+    };
+    let big_blob = "x".repeat(160_000);
+    let started = Instant::now();
+    let out = escalation::raise(
+        &base,
+        RaiseInput {
+            team: "alpha".into(),
+            kind: EscalationKind::OpencodePermission,
+            dedup_key: "big-payload-timeout".into(),
+            role: "worker".into(),
+            instance: None,
+            message_id: None,
+            summary: "large payload timeout regression".into(),
+            detail: json!({"blob": big_blob}),
+        },
+        Some(&cfg),
+    )
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let RaiseOutcome::Raised { sink_result, .. } = out else {
+        panic!("expected raised");
+    };
+    assert_eq!(sink_result.unwrap().status, SinkDeliveryStatus::TimedOut);
+}
+
+struct OrcaOldHostResendTransport {
+    send_calls: Cell<usize>,
+}
+
+impl Transport for OrcaOldHostResendTransport {
+    fn call(&self, _cfg: &MsgConfig, args: &[String]) -> crewmoor::Result<Value> {
+        if args.first().map(String::as_str) == Some("status") {
+            return Ok(json!({
+                "ok": true,
+                "result": {"runtime": {"state":"ready","reachable":true,"runtimeId":"rt-orca-1","capabilities":["terminal.prompt-delivery.v1"]}},
+                "_meta": {"runtimeId": "rt-orca-1"}
+            }));
+        }
+        if args.get(1).map(String::as_str) == Some("show") {
+            let handle = args[3].as_str();
+            let (inc, pty) = if handle == "term_lead" {
+                ("inc-lead", "pty-lead")
+            } else {
+                ("inc-w1", "pty-worker")
+            };
+            return Ok(json!({
+                "ok": true,
+                "result": {"terminal": {"handle":handle,"incarnationId":inc,"worktreeId":"wt-1","ptyId":pty,"executionHostId":"local","connected":true,"writable":true,"orphaned":false}},
+                "_meta": {"runtimeId": "rt-orca-1"}
+            }));
+        }
+        self.send_calls.set(self.send_calls.get() + 1);
+        Err(crewmoor::failure::NativeFailure {
+            code: "old_host".into(),
+            message: "older host does not support wait-submit".into(),
+        }
+        .into())
+    }
+}
+
+#[test]
+fn orca_resend_old_host_wait_submit_refusal_never_falls_back_or_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let bin = make_exec(&base.join("orca-ide"), "#!/bin/sh\nexit 0\n");
+    let reg = base.join("reg");
+    let disp = register_peer(&reg, &base, "alpha", "lead", AgentKind::Codex, "s-lead");
+    let work = register_peer(&reg, &base, "alpha", "worker", AgentKind::Codex, "s-worker");
+    let team_dir = write_team_dir(
+        &base,
+        "alpha",
+        Runtime::Orca,
+        &bin,
+        &reg,
+        vec![
+            make_role("lead", &base, AgentKind::Codex, &bin),
+            make_role("worker", &base, AgentKind::Codex, &bin),
+        ],
+        None,
+    );
+    let (binding_path, binding) =
+        build_orca_binding(&team_dir, "alpha", &bin, &reg, disp, work, "inc-w1");
+    let msg = Message {
+        id: "m-orca-old-resend".into(),
+        from: "lead".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "retry guard".into(),
+        handoff: None,
+        reply_by: None,
+        sla_hint: None,
+    };
+    let receipt_log = message::receipt_log_path(&binding_path).unwrap();
+    let rec = json!({
+        "recorded_ms": 500,
+        "team": "alpha",
+        "dispatcher_instance": binding.dispatcher.context.instance,
+        "worker_instance": binding.worker.context.instance,
+        "id": "m-orca-old-resend",
+        "from": "lead",
+        "to": "worker",
+        "delivery": "unconfirmed",
+        "failure_kind": "submission_unconfirmed",
+        "idempotency_key": "11111111-2222-4333-8444-555555555555",
+        "payload_sha256": message::payload_sha256(&msg).unwrap(),
+        "target_session": "s-worker",
+        "target_incarnation": "inc-w1"
+    });
+    fs::write(&receipt_log, format!("{rec}\n")).unwrap();
+
+    let tr = OrcaOldHostResendTransport {
+        send_calls: Cell::new(0),
+    };
+    assert!(message::resend(&binding_path, &binding, &msg, &tr).is_err());
+    assert_eq!(
+        tr.send_calls.get(),
+        1,
+        "resend must never fall back or auto-retry on old_host refusal"
+    );
+}
+
+#[test]
+fn orca_antigravity_agent_prompt_blocked_raises_orca_prompt_blocked_escalation() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let bin = make_exec(&base.join("orca-ide"), "#!/bin/sh\nexit 0\n");
+    let reg = base.join("reg");
+    let disp = register_peer(&reg, &base, "alpha", "lead", AgentKind::Codex, "s-lead");
+    let work = register_peer(
+        &reg,
+        &base,
+        "alpha",
+        "worker",
+        AgentKind::Antigravity,
+        "s-worker",
+    );
+    let team_dir = write_team_dir(
+        &base,
+        "alpha",
+        Runtime::Orca,
+        &bin,
+        &reg,
+        vec![
+            make_role("lead", &base, AgentKind::Codex, &bin),
+            make_role("worker", &base, AgentKind::Antigravity, &bin),
+        ],
+        None,
+    );
+    let (binding_path, binding) =
+        build_orca_binding(&team_dir, "alpha", &bin, &reg, disp, work, "inc-w1");
+    let msg = Message {
+        id: "m-orca-agy-blk".into(),
+        from: "lead".into(),
+        to: "worker".into(),
+        reply_to: None,
+        content: "agy blocked".into(),
+        handoff: None,
+        reply_by: None,
+        sla_hint: None,
+    };
+    let tr = FakeOrcaTransport {
+        send_mode: Cell::new(4),
+        old_host_status: Cell::new(false),
+        saw_retry_req: std::cell::RefCell::new(None),
+    };
+    assert!(message::send_with_receipts(&binding_path, &binding, &msg, &tr).is_err());
+
+    let report = message::query(&binding_path, &binding, "m-orca-agy-blk").unwrap();
+    assert_eq!(
+        report.delivery.failure_kind.as_deref(),
+        Some("agent_blocked")
+    );
+    let esc = escalation::list(&team_dir, true).unwrap();
+    assert_eq!(esc.open_count, 1);
+    assert_eq!(esc.escalations[0].kind, EscalationKind::OrcaPromptBlocked);
+    assert_eq!(
+        esc.escalations[0].message_id.as_deref(),
+        Some("m-orca-agy-blk")
+    );
+}
+
+#[test]
+fn liveness_chronological_revoked_then_unconfirmed_and_corrupt_escalation_tolerance() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let sock = base.join("herdr.sock");
+    let _listener = UnixListener::bind(&sock).unwrap();
+    let bin = make_exec(&base.join("bin"), "#!/bin/sh\nexit 0\n");
+    let reg = base.join("reg");
+    let disp = register_peer(&reg, &base, "alpha", "lead", AgentKind::Codex, "s-lead");
+    let work = register_peer(&reg, &base, "alpha", "worker", AgentKind::Codex, "s-worker");
+    let team_dir = write_team_dir(
+        &base,
+        "alpha",
+        Runtime::Tui,
+        &bin,
+        &reg,
+        vec![
+            make_role("lead", &base, AgentKind::Codex, &bin),
+            make_role("worker", &base, AgentKind::Codex, &bin),
+        ],
+        None,
+    );
+    let (binding_path, binding) =
+        build_tui_binding(&team_dir, "alpha", &bin, &sock, &reg, disp, work);
+    let receipt_log = message::receipt_log_path(&binding_path).unwrap();
+    let r1 = json!({
+        "recorded_ms": 1_000,
+        "team": "alpha",
+        "dispatcher_instance": binding.dispatcher.context.instance,
+        "worker_instance": binding.worker.context.instance,
+        "id": "m-seq",
+        "from": "lead",
+        "to": "worker",
+        "delivery": "unconfirmed",
+        "failure_kind": "timeout"
+    });
+    let r2 = json!({
+        "recorded_ms": 2_000,
+        "team": "alpha",
+        "dispatcher_instance": binding.dispatcher.context.instance,
+        "worker_instance": binding.worker.context.instance,
+        "id": "m-seq",
+        "from": "lead",
+        "to": "worker",
+        "delivery": "ticket_revoked",
+        "failure_kind": "orphan_ticket_revoked"
+    });
+    let r3 = json!({
+        "recorded_ms": 3_000,
+        "team": "alpha",
+        "dispatcher_instance": binding.dispatcher.context.instance,
+        "worker_instance": binding.worker.context.instance,
+        "id": "m-seq",
+        "from": "lead",
+        "to": "worker",
+        "delivery": "unconfirmed",
+        "failure_kind": "timeout"
+    });
+    // [Unconfirmed, TicketRevoked] -> revoked.
+    fs::write(&receipt_log, format!("{r1}\n{r2}\n")).unwrap();
+    let st_rev = team::status_with_clock(&team_dir, None, 4_000).unwrap();
+    let w_rev = st_rev.roles.iter().find(|r| r.role == "worker").unwrap();
+    assert_eq!(w_rev.liveness.dispatch_status, "revoked");
+
+    // [Unconfirmed, TicketRevoked, Unconfirmed] -> newer Unconfirmed MUST win over earlier TicketRevoked!
+    fs::write(&receipt_log, format!("{r1}\n{r2}\n{r3}\n")).unwrap();
+    let st_unc = team::status_with_clock(&team_dir, None, 4_000).unwrap();
+    let w_unc = st_unc.roles.iter().find(|r| r.role == "worker").unwrap();
+    assert_eq!(w_unc.liveness.dispatch_status, "unconfirmed");
+
+    // Corrupt line in escalations.jsonl must NOT hide valid open escalations and must flag incomplete (zero writes!).
+    let _ = escalation::raise(
+        &team_dir,
+        RaiseInput {
+            team: "alpha".into(),
+            kind: EscalationKind::DeliveryBlocker,
+            dedup_key: "valid-open".into(),
+            role: "worker".into(),
+            instance: None,
+            message_id: None,
+            summary: "still open".into(),
+            detail: json!({}),
+        },
+        None,
+    )
+    .unwrap();
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(escalation::log_path(&team_dir))
+        .unwrap()
+        .write_all(b"{corrupt json line\n")
+        .unwrap();
+    let before = tree_snapshot(&team_dir);
+    let st_corrupt = team::status_with_clock(&team_dir, None, 5_000).unwrap();
+    assert_eq!(before, tree_snapshot(&team_dir));
+    assert_eq!(st_corrupt.pending_escalations, 1);
+    assert!(st_corrupt.incomplete);
+    assert!(!st_corrupt.escalation_errors.is_empty());
+    let w_corrupt = st_corrupt
+        .roles
+        .iter()
+        .find(|r| r.role == "worker")
+        .unwrap();
+    assert_eq!(w_corrupt.liveness.pending_escalations, 1);
 }

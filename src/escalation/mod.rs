@@ -418,10 +418,58 @@ fn collect_views(mut state: ReplayState, pending_only: bool) -> Vec<EscalationVi
         .collect()
 }
 
-/// Strictly zero-write pending escalation counts `(total_open, per_role_open)` for `team status`.
-pub fn pending_counts_readonly(dir: &Path) -> Result<(usize, BTreeMap<String, usize>)> {
-    let (entries, _) = read_entries_readonly(dir)?;
-    let state = replay_entries(entries);
+/// Tolerant read-only pending escalation summary for `team status` (zero writes, zero locks).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingCountsReport {
+    pub total_open: usize,
+    pub by_role: BTreeMap<String, usize>,
+    pub warnings: Vec<String>,
+}
+
+/// Strictly zero-write pending escalation counts that skip corrupt lines rather than hiding
+/// valid open escalations, surfacing any corrupt/unterminated/unreadable issues in `warnings`.
+pub fn pending_counts_tolerant_readonly(dir: &Path) -> PendingCountsReport {
+    let path = log_path(dir);
+    let mut warnings = Vec::new();
+    let entries = scan_entries_tolerant(&path, &mut warnings);
+    let (total_open, by_role) = count_open_by_role(replay_entries(entries));
+    PendingCountsReport {
+        total_open,
+        by_role,
+        warnings,
+    }
+}
+
+fn scan_entries_tolerant(path: &Path, warnings: &mut Vec<String>) -> Vec<EscalationEntry> {
+    match is_regular_nofollow_optional(path) {
+        Ok(false) => return Vec::new(),
+        Err(err) => {
+            warnings.push(err.to_string());
+            return Vec::new();
+        }
+        Ok(true) => {}
+    }
+    let mut entries = Vec::new();
+    let scan = journal::scan_completed_lines(path, |line_no, raw| {
+        match parse_entry_line(path, line_no, raw) {
+            Ok(entry) => entries.push(entry),
+            Err(err) => warnings.push(err.to_string()),
+        }
+        Ok(())
+    });
+    record_tolerant_scan_outcome(path, scan, warnings);
+    entries
+}
+
+fn record_tolerant_scan_outcome(path: &Path, scan: Result<bool>, warnings: &mut Vec<String>) {
+    match scan {
+        Ok(true) => warnings.push(format!("unterminated trailing line in {}", path.display())),
+        Ok(false) => {}
+        Err(err) => warnings.push(format!("failed reading {}: {err}", path.display())),
+    }
+}
+
+fn count_open_by_role(state: ReplayState) -> (usize, BTreeMap<String, usize>) {
     let mut by_role: BTreeMap<String, usize> = BTreeMap::new();
     let mut total = 0usize;
     for view in state.views.values() {
@@ -430,7 +478,13 @@ pub fn pending_counts_readonly(dir: &Path) -> Result<(usize, BTreeMap<String, us
             *by_role.entry(view.role.clone()).or_insert(0) += 1;
         }
     }
-    Ok((total, by_role))
+    (total, by_role)
+}
+
+/// Strictly zero-write pending escalation counts `(total_open, per_role_open)` for `team status`.
+pub fn pending_counts_readonly(dir: &Path) -> Result<(usize, BTreeMap<String, usize>)> {
+    let (entries, _) = read_entries_readonly(dir)?;
+    Ok(count_open_by_role(replay_entries(entries)))
 }
 
 /// Strictly zero-write, symlink-safe, FIFO-safe scan of completed entries in `escalations.jsonl`.

@@ -60,16 +60,6 @@ struct TerminatedBatch {
     tokens: Vec<String>,
 }
 
-pub(super) fn send(
-    binding: &Binding,
-    recipient: &Member,
-    message_id: &str,
-    envelope: &str,
-    transport: &impl Transport,
-) -> Result<Outcome> {
-    send_with_hash(binding, recipient, message_id, envelope, None, transport)
-}
-
 pub(super) fn send_with_hash(
     binding: &Binding,
     recipient: &Member,

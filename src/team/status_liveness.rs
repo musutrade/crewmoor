@@ -222,17 +222,22 @@ fn classify_dispatch_status(
 fn classify_unreplied_deliveries<'a>(
     records: impl Iterator<Item = &'a ReceiptRecord>,
 ) -> &'static str {
-    let (mut has_accepted, mut has_revoked) = (false, false);
+    let mut has_accepted = false;
+    let mut latest: Option<(u64, DeliveryStatus)> = None;
     for rec in records {
-        has_accepted |= rec.delivery == DeliveryStatus::ChannelAccepted;
-        has_revoked |= rec.delivery == DeliveryStatus::TicketRevoked;
+        if rec.delivery == DeliveryStatus::ChannelAccepted {
+            has_accepted = true;
+        }
+        if latest.is_none_or(|(ts, _)| rec.recorded_ms >= ts) {
+            latest = Some((rec.recorded_ms, rec.delivery));
+        }
     }
     if has_accepted {
-        "awaiting_reply"
-    } else if has_revoked {
-        "revoked"
-    } else {
-        "unconfirmed"
+        return "awaiting_reply";
+    }
+    match latest.map(|(_, status)| status) {
+        Some(DeliveryStatus::TicketRevoked) => "revoked",
+        _ => "unconfirmed",
     }
 }
 

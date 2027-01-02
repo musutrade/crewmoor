@@ -84,8 +84,12 @@ fn run_one_shot(
             );
         }
     };
-    write_and_close_stdin(&mut child, payload);
-    wait_bounded(escalation_id, attempted_ms, &mut child, timeout)
+    let writer = spawn_stdin_writer(child.stdin.take(), payload.to_vec());
+    let outcome = wait_bounded(escalation_id, attempted_ms, &mut child, timeout);
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    outcome
 }
 
 fn spawn_isolated(program: &str, args: &[String]) -> std::io::Result<Child> {
@@ -98,10 +102,14 @@ fn spawn_isolated(program: &str, args: &[String]) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-fn write_and_close_stdin(child: &mut Child, payload: &[u8]) {
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload);
-    }
+fn spawn_stdin_writer(
+    stdin: Option<std::process::ChildStdin>,
+    payload: Vec<u8>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let mut pipe = stdin?;
+    Some(std::thread::spawn(move || {
+        let _ = pipe.write_all(&payload);
+    }))
 }
 
 fn wait_bounded(

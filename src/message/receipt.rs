@@ -593,6 +593,9 @@ fn classify_unconfirmed(text: &str) -> &'static str {
 }
 
 const REFUSAL_PATTERNS: &[(&str, &str)] = &[
+    ("native agent_prompt_blocked:", "agent_blocked"),
+    ("native agent_blocked:", "agent_blocked"),
+    ("native blocked:", "agent_blocked"),
     ("corrupt feedback journal", "journal_corrupt"),
     ("herdr-core config", "core_not_submitted"),
     ("session", "session_changed"),

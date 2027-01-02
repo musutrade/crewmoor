@@ -775,9 +775,10 @@ pub(super) fn deliver(
     transport_impl: &impl Transport,
 ) -> Result<Value> {
     let with_env = attach_config_environment(config, args);
+    let is_retry = with_env.iter().any(|a| a == "--retry-request");
     match transport_impl.call(config, &with_env) {
         Ok(value) => Ok(value),
-        Err(error) if is_old_host_wait_submit_refusal(error.as_ref()) => {
+        Err(error) if !is_retry && is_old_host_wait_submit_refusal(error.as_ref()) => {
             let Some(fallback) = strip_wait_submit(&with_env) else {
                 return Err(error);
             };

@@ -39,6 +39,8 @@ pub struct TeamStatus {
     pub note: &'static str,
     pub incomplete: bool,
     pub pending_escalations: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub escalation_errors: Vec<String>,
     pub roles: Vec<RoleStatus>,
 }
 
@@ -354,10 +356,16 @@ pub fn status_with_clock(
     now_ms: u64,
 ) -> Result<TeamStatus> {
     let (canonical_dir, team) = load_owned_team(dir)?;
-    let (pending_escalations, esc_by_role) =
-        crate::escalation::pending_counts_readonly(&canonical_dir).unwrap_or_default();
-    let roles = inspect_all_roles(&team, &canonical_dir, trusted_checker, now_ms, &esc_by_role);
-    let incomplete = roles.iter().any(|role| !role.errors.is_empty());
+    let esc_report = crate::escalation::pending_counts_tolerant_readonly(&canonical_dir);
+    let roles = inspect_all_roles(
+        &team,
+        &canonical_dir,
+        trusted_checker,
+        now_ms,
+        &esc_report.by_role,
+    );
+    let incomplete =
+        roles.iter().any(|role| !role.errors.is_empty()) || !esc_report.warnings.is_empty();
     Ok(TeamStatus {
         team_dir: dir.to_path_buf(),
         team: team.team,
@@ -367,7 +375,8 @@ pub fn status_with_clock(
         feedback_registry: team.feedback_registry,
         note: STATUS_NOTE,
         incomplete,
-        pending_escalations,
+        pending_escalations: esc_report.total_open,
+        escalation_errors: esc_report.warnings,
         roles,
     })
 }

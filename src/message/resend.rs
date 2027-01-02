@@ -288,7 +288,15 @@ fn resend_antigravity<'a>(
     text: &str,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
-    let outcome = antigravity::send(binding, recipient, &envelope.message.id, text, transport)?;
+    let payload_hash = dedup::payload_sha256(envelope.message).ok();
+    let outcome = antigravity::send_with_hash(
+        binding,
+        recipient,
+        &envelope.message.id,
+        text,
+        payload_hash,
+        transport,
+    )?;
     Ok(Receipt {
         envelope,
         transport: outcome.transport(),
