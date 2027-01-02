@@ -468,6 +468,7 @@ fn same_socket(selected: &Path, actual: &Path) -> Result<()> {
 }
 
 pub(super) fn validate_message_config(config: &message::Config) -> Result<()> {
+    crate::config::absolute(&config.socket)?;
     if let Some(spec) = &config.host_spec
         && !spec.matches_runtime(&config.runtime)
     {

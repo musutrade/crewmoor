@@ -8,21 +8,21 @@ Herdr 0.9.5 and hc 0.1.17. Its recorded OSC/Herdr reports keep their native scop
 they are not process-derived Agent state. The Issue #2 version table below is the
 historical baseline, not a claim that core remains installed at 0.1.15.
 
-## HostAdapter boundary, CapabilityMatrix & Schema v2 (Issue #153)
+## HostAdapter boundary, CapabilityMatrix & Schema v2 (Issues #153, #154)
 
-All Herdr TUI and Herdr Core execution differences are consolidated behind the static
+All Herdr TUI, Herdr Core, and Orca execution differences are consolidated behind the static
 zero-overhead `HostAdapter` enum (`src/host/mod.rs`, `src/host/herdr_tui.rs`,
-`src/host/herdr_core.rs`) without introducing a dynamic plugin framework. Each
+`src/host/herdr_core.rs`, `src/host/orca.rs`) without introducing a dynamic plugin framework. Each
 `(HostAdapter, AgentKind)` pair exposes an explicit `CapabilityMatrix`
 (`src/decisions/capability_matrix.rs`, formally verified in `CMRA` v4 /
 `rattle-authority/capability_matrix`, opcodes `0x60..=0x65`) declaring:
 
 - `session_integrity`: `pre_invocation_atomic` (Antigravity ticket + PreInvocation Hook) vs `pre_submit_check`
-- `idle_gate`: `native_if_idle` (Herdr Core `--if idle`) vs `hook_only` (Herdr TUI) vs `none` (OpenCode)
+- `idle_gate`: `native_if_idle` (Herdr Core `--if idle`) vs `hook_only` (Herdr TUI and Orca) vs `none` (Herdr OpenCode)
 - `tool_policy_host`: `fail_closed`
 - `context_meter`: `native_step_tokens` (Antigravity transcript) vs `unknown`
-- `intake_idempotency`: `at_most_once` (until receiver-side dedup ledger in Phase 3)
-- `endpoint_identity`: `unix_socket_inode`
+- `intake_idempotency`: `at_most_once` (Herdr TUI/Core and legacy Orca `provider: old-host`) vs `receiver_dedup` (modern Orca `v1.4.329+` with `terminal.prompt-delivery.v1`)
+- `endpoint_identity`: `unix_socket_inode` (Herdr TUI/Core) vs `runtime_handle` (Orca `terminalHandle` + `incarnationId`)
 - `has_delivery_hold_window`, `supports_native_working_report`, and `supports_interactive_compact`
 
 Read-only `crewmoor team status --json` exposes each role's resolved `capabilities` matrix
@@ -30,6 +30,26 @@ without mutating any files. Persisted `Config`, `Team`, `Record`, and `message::
 documents use `schema_version = 2` with nested host envelopes (`host_spec`, `host_placement`,
 `host_state`, `host_binding`, `host_member`) and strict `#[serde(deny_unknown_fields)]` v1
 read-adapters; see [schema-evolution.md](schema-evolution.md).
+
+## Orca Runtime (`runtime = "orca"`, `orca-ide v1.4.329+`, Issue #154 / #23)
+
+`HostAdapter::Orca` (`src/host/orca.rs`) integrates CrewMoor with a live Orca runtime via the
+official `orca-ide` CLI (`v1.4.329+`) with **no local Unix socket**:
+
+| Primitive | Official `orca-ide` CLI chain |
+|---|---|
+| Discovery / connect | `orca-ide status [--environment <sel>] --json` (verifies `result.runtime.reachable == true`, `state == "ready"`, captures `runtimeId` and `terminal.prompt-delivery.v1`) |
+| `spawn` | `orca-ide terminal create --worktree <sel> [--environment <sel>] --title <label> --command <isolated_cmd> --json` (records `handle`, `incarnationId`, `worktreeId`, `ptyId`, `tabId`, `executionHostId`) |
+| `inspect` / `guard` | `orca-ide terminal show --terminal <handle> [--environment <sel>] --json` (verifies handle, `runtimeId`, `incarnationId`, `worktreeId`, `ptyId`, and live writable state) |
+| `deliver` / `/compact` | `orca-ide terminal send --terminal <handle> [--environment <sel>] --text <payload> --enter --wait-submit 2 --json` (separates `input_accepted` vs `turn_started`; refuses `agent_prompt_blocked` pre-submit without auto-answering; handles `provider: old-host` cleanly; supports Orca-issued `--retry-request <uuid>`) |
+| `terminate` | `orca-ide terminal close --terminal <handle> [--environment <sel>] --json` (closes ONLY the single owned terminal handle, never `--all` or user workspaces) |
+
+Key Orca guarantees (`AGENTS.md` §1–§3):
+
+- **Honest Hook-only idle gating**: `idle_gate` is strictly `hook_only` for every Agent on Orca. `orca-ide terminal wait --for tui-idle` observes terminal prompt readiness, NOT native Agent state, and is never treated as `native_if_idle`.
+- **Honest `old-host` downgrade**: modern Orca hosts advertising `terminal.prompt-delivery.v1` declare `intake_idempotency = receiver_dedup`; legacy hosts lacking it or reporting `provider == "old-host"` automatically downgrade to `at_most_once` and fall back cleanly when `--wait-submit` is refused pre-write.
+- **Strict subprocess isolation**: launch commands wrap the Agent with `cd <cwd> && exec /usr/bin/env -u ...` stripping leaked `HERDR_*`, `HC_*`, `ORCA_ENVIRONMENT`, `ORCA_PAIRING_CODE`, `CREWMOOR_*`, and `TOOL_RULE_HOOK_*` variables while preserving user auth, `PATH`, proxies, and Orca's own pane hook variables (`ORCA_PANE_KEY`, `ORCA_AGENT_HOOK_*`) without modifying global configs or `~/.codex/.env`.
+- **Hook coexistence**: CrewMoor's marked hook installer (`crewmoor feedback hooks`) coexists peacefully alongside Orca's managed hooks in `~/.codex/hooks.json`, `~/.gemini/config/hooks.json`, and `~/.claude/settings.json` without clobbering Orca entries.
 
 ## Official interfaces first
 

@@ -5,6 +5,7 @@
 
 pub mod herdr_core;
 pub mod herdr_tui;
+pub mod orca;
 pub mod spec;
 
 use crate::{
@@ -54,11 +55,38 @@ pub struct HostMessageEndpoint {
     pub host_spec: Option<spec::HostMessageConfig>,
 }
 
-/// Static host adapter enum encapsulating Herdr TUI and Herdr Core differences.
+/// Host-specific endpoint guard used by `team compact` and `team rotate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostEndpointGuard {
+    Socket {
+        path: PathBuf,
+        device: u64,
+        inode: u64,
+    },
+    Orca {
+        environment: Option<String>,
+        runtime_id: Option<String>,
+    },
+}
+
+/// Inputs bundled for [`HostAdapter::discover_team`].
+pub struct DiscoverInput<'a> {
+    pub binary: &'a Path,
+    pub client_version: &'a str,
+    pub tui_socket: Option<&'a Path>,
+    pub tui_workspace_id: Option<String>,
+    pub tui_workspace_label: Option<String>,
+    pub core_app_target: Option<&'a Path>,
+    pub orca_worktree: Option<String>,
+    pub orca_environment: Option<String>,
+}
+
+/// Static host adapter enum encapsulating Herdr TUI, Herdr Core, and Orca differences.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostAdapter {
     HerdrTui,
     HerdrCore,
+    Orca,
 }
 
 impl HostAdapter {
@@ -66,6 +94,7 @@ impl HostAdapter {
         match runtime {
             Runtime::Tui => Self::HerdrTui,
             Runtime::Core => Self::HerdrCore,
+            Runtime::Orca => Self::Orca,
         }
     }
 
@@ -73,6 +102,18 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::capabilities(agent),
             Self::HerdrCore => herdr_core::capabilities(agent),
+            Self::Orca => orca::capabilities(agent),
+        }
+    }
+
+    pub fn capabilities_for_record(
+        self,
+        agent: &AgentKind,
+        record: Option<&Record>,
+    ) -> CapabilityMatrix {
+        match self {
+            Self::Orca => orca::capabilities_for_record(agent, record),
+            Self::HerdrTui | Self::HerdrCore => self.capabilities(agent),
         }
     }
 
@@ -80,7 +121,12 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => "herdr",
             Self::HerdrCore => "hc",
+            Self::Orca => "orca-ide",
         }
+    }
+
+    pub fn is_always_external_host(self) -> bool {
+        matches!(self, Self::Orca)
     }
 
     pub fn supports_tab_rename(self) -> bool {
@@ -89,17 +135,23 @@ impl HostAdapter {
 
     pub fn validate_config(self, config: &Config) -> Result<()> {
         validate_config_universal(config)?;
-        validate_config_cross_fields(config)?;
         match self {
-            Self::HerdrTui => herdr_tui::validate_config(config),
-            Self::HerdrCore => herdr_core::validate_config(config),
+            Self::HerdrTui => {
+                validate_config_cross_fields(config)?;
+                herdr_tui::validate_config(config)
+            }
+            Self::HerdrCore => {
+                validate_config_cross_fields(config)?;
+                herdr_core::validate_config(config)
+            }
+            Self::Orca => orca::validate_config(config),
         }
     }
 
     pub fn validate_auto_compact_env(self) -> Result<()> {
         match self {
             Self::HerdrTui => Ok(()),
-            Self::HerdrCore => herdr_core::validate_auto_compact_env(),
+            Self::HerdrCore | Self::Orca => herdr_core::validate_auto_compact_env(),
         }
     }
 
@@ -107,15 +159,26 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => Vec::new(),
             Self::HerdrCore => herdr_core::config_extra_argv(config, native_args),
+            Self::Orca => orca::config_extra_argv(config, native_args),
         }
     }
 
     pub fn validate_team(self, team: &Team) -> Result<()> {
-        validate_team_cross_fields(team)?;
-        validate_team_universal(team)?;
         match self {
-            Self::HerdrTui => herdr_tui::validate_team(team),
-            Self::HerdrCore => herdr_core::validate_team(team),
+            Self::HerdrTui => {
+                validate_team_cross_fields(team)?;
+                validate_team_universal(team)?;
+                herdr_tui::validate_team(team)
+            }
+            Self::HerdrCore => {
+                validate_team_cross_fields(team)?;
+                validate_team_universal(team)?;
+                herdr_core::validate_team(team)
+            }
+            Self::Orca => {
+                validate_team_universal(team)?;
+                orca::validate_team(team)
+            }
         }
     }
 
@@ -125,7 +188,7 @@ impl HostAdapter {
         layout: &mut impl FnMut(&crate::app::Binding) -> Result<Value>,
     ) -> Result<()> {
         match self {
-            Self::HerdrTui => Ok(()),
+            Self::HerdrTui | Self::Orca => Ok(()),
             Self::HerdrCore => herdr_core::check_team_placement(team, layout),
         }
     }
@@ -133,7 +196,7 @@ impl HostAdapter {
     pub fn role_store_dir(self, team_dir: &Path, role: &str) -> PathBuf {
         match self {
             Self::HerdrTui => team_dir.to_path_buf(),
-            Self::HerdrCore => team_dir.join("roles").join(role),
+            Self::HerdrCore | Self::Orca => team_dir.join("roles").join(role),
         }
     }
 
@@ -151,6 +214,7 @@ impl HostAdapter {
             Self::HerdrCore => {
                 herdr_core::build_role_host_config(team, role, shared.project.clone())
             }
+            Self::Orca => orca::build_role_host_config(team, role),
         }
     }
 
@@ -159,14 +223,23 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => shared.workspace = herdr_tui::shared_workspace(team, record)?,
             Self::HerdrCore => shared.project = herdr_core::shared_project(team, record)?,
+            Self::Orca => {}
         }
         Ok(shared)
+    }
+
+    pub fn connect_instance(self, record: &mut Record, runner: &impl Runner) -> Result<()> {
+        match self {
+            Self::HerdrTui | Self::HerdrCore => connect_socket_instance(record, runner),
+            Self::Orca => orca::connect_instance(record, runner),
+        }
     }
 
     pub fn spawn(self, record: &mut Record, runner: &impl Runner) -> Result<()> {
         match self {
             Self::HerdrTui => herdr_tui::spawn(record, runner),
             Self::HerdrCore => herdr_core::spawn(record, runner),
+            Self::Orca => orca::spawn(record, runner),
         }
     }
 
@@ -174,6 +247,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::inspect(record, runner),
             Self::HerdrCore => herdr_core::inspect(record, runner),
+            Self::Orca => orca::inspect(record, runner),
         }
     }
 
@@ -181,6 +255,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::guard_record(record),
             Self::HerdrCore => herdr_core::guard_record(record),
+            Self::Orca => orca::guard_record(record),
         }
     }
 
@@ -188,6 +263,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::terminate(record, runner),
             Self::HerdrCore => herdr_core::terminate(record, runner),
+            Self::Orca => orca::terminate(record, runner),
         }
     }
 
@@ -195,6 +271,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::record_socket(record),
             Self::HerdrCore => herdr_core::record_socket(record),
+            Self::Orca => PathBuf::new(),
         }
     }
 
@@ -202,12 +279,13 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::message_endpoint(team),
             Self::HerdrCore => herdr_core::message_endpoint(team),
+            Self::Orca => orca::message_endpoint(team),
         }
     }
 
     pub fn peer_launch_argv(self, record: &Record) -> Option<Vec<String>> {
         match self {
-            Self::HerdrTui => None,
+            Self::HerdrTui | Self::Orca => None,
             Self::HerdrCore => herdr_core::peer_launch_argv(record),
         }
     }
@@ -216,6 +294,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::same_launched_resource(record, member),
             Self::HerdrCore => herdr_core::same_launched_resource(record, member),
+            Self::Orca => orca::same_launched_resource(record, member),
         }
     }
 
@@ -223,6 +302,41 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::validate_message_config(config),
             Self::HerdrCore => herdr_core::validate_message_config(config),
+            Self::Orca => orca::validate_message_config(config),
+        }
+    }
+
+    pub fn prepare_binding_endpoint(
+        self,
+        config: &mut message::Config,
+        transport_impl: &impl Transport,
+    ) -> Result<spec::HostBindingState> {
+        match self {
+            Self::HerdrTui | Self::HerdrCore => {
+                config.socket = config.socket.canonicalize()?;
+                let metadata = fs::metadata(&config.socket)?;
+                self.verify_instance(config, transport_impl)?;
+                Ok(spec::HostBindingState::for_runtime(
+                    &config.runtime,
+                    metadata.dev(),
+                    metadata.ino(),
+                ))
+            }
+            Self::Orca => orca::prepare_binding_endpoint(config, transport_impl),
+        }
+    }
+
+    pub fn verify_binding_endpoint(
+        self,
+        config: &mut message::Config,
+        transport_impl: &impl Transport,
+    ) -> Result<()> {
+        match self {
+            Self::HerdrTui | Self::HerdrCore => {
+                config.socket = config.socket.canonicalize()?;
+                self.verify_instance(config, transport_impl)
+            }
+            Self::Orca => self.verify_instance(config, transport_impl),
         }
     }
 
@@ -234,6 +348,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => Ok(()),
             Self::HerdrCore => herdr_core::verify_instance(config, transport_impl),
+            Self::Orca => orca::verify_instance(config, transport_impl),
         }
     }
 
@@ -260,6 +375,13 @@ impl HostAdapter {
                 input.snapshot,
                 input.opencode,
             ),
+            Self::Orca => orca::bind_member(
+                input.context,
+                input.session,
+                input.peer,
+                input.snapshot,
+                input.opencode,
+            ),
         }
     }
 
@@ -267,6 +389,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::verify_member_snapshot(member, snapshot),
             Self::HerdrCore => herdr_core::verify_member(member, snapshot),
+            Self::Orca => orca::verify_member_snapshot(member, snapshot),
         }
     }
 
@@ -280,15 +403,21 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::verify_member(config, member, snapshot, transport_impl),
             Self::HerdrCore => herdr_core::verify_member(member, snapshot),
+            Self::Orca => orca::verify_member_snapshot(member, snapshot),
         }
     }
 
     pub fn guard_binding_socket(self, binding: &Binding) -> Result<()> {
-        let metadata = fs::metadata(&binding.config.socket)?;
-        if (metadata.dev(), metadata.ino()) != binding.host_binding.socket_id() {
-            return Err("container socket instance changed; refusing message".into());
+        match self {
+            Self::HerdrTui | Self::HerdrCore => {
+                let metadata = fs::metadata(&binding.config.socket)?;
+                if (metadata.dev(), metadata.ino()) != binding.host_binding.socket_id() {
+                    return Err("container socket instance changed; refusing message".into());
+                }
+                Ok(())
+            }
+            Self::Orca => orca::guard_binding_socket(binding),
         }
-        Ok(())
     }
 
     pub fn guard_binding(self, binding: &Binding, transport_impl: &impl Transport) -> Result<()> {
@@ -305,6 +434,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::get_member_snapshot(config, handle, transport_impl),
             Self::HerdrCore => herdr_core::get_member_snapshot(config, handle, transport_impl),
+            Self::Orca => orca::get_member_snapshot(config, handle, transport_impl),
         }
     }
 
@@ -319,12 +449,15 @@ impl HostAdapter {
         args: &[String],
         transport_impl: &impl Transport,
     ) -> Result<Value> {
-        transport_impl.call(&binding.config, args)
+        match self {
+            Self::HerdrTui | Self::HerdrCore => transport_impl.call(&binding.config, args),
+            Self::Orca => orca::deliver(&binding.config, args, transport_impl),
+        }
     }
 
     fn check_deliver_size(self, text: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if self == Self::HerdrTui {
+        if matches!(self, Self::HerdrTui | Self::Orca) {
             crate::message::linux_argument_size(text)?;
         }
         #[cfg(not(target_os = "linux"))]
@@ -336,6 +469,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::prompt_args(handle, text),
             Self::HerdrCore => herdr_core::prompt_args(handle, text),
+            Self::Orca => orca::prompt_args(handle, text),
         }
     }
 
@@ -356,6 +490,11 @@ impl HostAdapter {
                 crate::message::recheck_bound(binding, is_halt, transport_impl)?;
                 Ok(None)
             }
+            Self::Orca => {
+                orca::verify_prompt_acceptance(&recipient.handle, value)?;
+                crate::message::recheck_bound(binding, is_halt, transport_impl)?;
+                Ok(None)
+            }
         }
     }
 
@@ -366,6 +505,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => None,
             Self::HerdrCore => crate::message::core_pre_submit_kind(error),
+            Self::Orca => orca::pre_submit_error_kind(error),
         }
     }
 
@@ -373,6 +513,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::verify_bound_prompt_reply(reply),
             Self::HerdrCore => herdr_core::verify_bound_prompt_reply(reply),
+            Self::Orca => orca::verify_bound_prompt_reply(reply),
         }
     }
 
@@ -385,6 +526,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::deliver_deferred_prompt(record, prompt, runner),
             Self::HerdrCore => herdr_core::deliver_deferred_prompt(record, prompt, runner),
+            Self::Orca => orca::deliver_deferred_prompt(record, prompt, runner),
         }
     }
 
@@ -392,6 +534,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::is_container_busy(snapshot),
             Self::HerdrCore => herdr_core::is_container_busy(snapshot),
+            Self::Orca => false,
         }
     }
 
@@ -422,13 +565,17 @@ impl HostAdapter {
         args: &[String],
         transport_impl: &impl Transport,
     ) -> Result<Value> {
-        transport_impl.call(config, args)
+        match self {
+            Self::HerdrTui | Self::HerdrCore => transport_impl.call(config, args),
+            Self::Orca => orca::deliver(config, args, transport_impl),
+        }
     }
 
     fn compact_args(self, admission: CapsCompactAdmission, handle: &str) -> Result<Vec<String>> {
         match self {
             Self::HerdrTui => herdr_tui::compact_args(admission, handle),
             Self::HerdrCore => herdr_core::compact_args(admission, handle),
+            Self::Orca => orca::compact_args(admission, handle),
         }
     }
 
@@ -436,6 +583,74 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::verify_compact_acceptance(member, value),
             Self::HerdrCore => herdr_core::verify_compact_acceptance(value),
+            Self::Orca => orca::verify_compact_acceptance(member, value),
+        }
+    }
+
+    pub fn capture_endpoint_guard(
+        self,
+        team: &Team,
+        record: &Record,
+    ) -> Result<(HostMessageEndpoint, HostEndpointGuard)> {
+        let ep = self.message_endpoint(team)?;
+        match self {
+            Self::HerdrTui | Self::HerdrCore => capture_socket_endpoint_guard(ep, record),
+            Self::Orca => capture_orca_endpoint_guard(team, record),
+        }
+    }
+
+    pub fn verify_endpoint_guard(self, guard: &HostEndpointGuard) -> Result<()> {
+        match guard {
+            HostEndpointGuard::Socket {
+                path,
+                device,
+                inode,
+            } => {
+                let metadata = fs::metadata(path)?;
+                if (metadata.dev(), metadata.ino()) != (*device, *inode) {
+                    return Err("container socket instance changed; refusing /compact".into());
+                }
+                Ok(())
+            }
+            HostEndpointGuard::Orca { .. } => Ok(()),
+        }
+    }
+
+    pub fn resolve_team_endpoint(self, team: &Team) -> Result<HostEndpointGuard> {
+        match self {
+            Self::HerdrTui | Self::HerdrCore => {
+                let ep = self.message_endpoint(team)?;
+                let path = ep.socket.canonicalize()?;
+                let meta = fs::metadata(&path)?;
+                Ok(HostEndpointGuard::Socket {
+                    path,
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                })
+            }
+            Self::Orca => orca::resolve_team_endpoint(team),
+        }
+    }
+
+    pub fn verify_record_endpoint(
+        self,
+        record: &Record,
+        guard: &HostEndpointGuard,
+        label: &str,
+    ) -> Result<()> {
+        match (self, guard) {
+            (Self::HerdrTui | Self::HerdrCore, HostEndpointGuard::Socket { path, inode, .. }) => {
+                let actual_socket = record.socket().canonicalize()?;
+                if actual_socket != *path || record.socket_inode() != Some(*inode) {
+                    return Err(format!(
+                        "{label} container endpoint/socket changed; refusing rotation"
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            (Self::Orca, _) => orca::verify_record_endpoint(record, guard, label),
+            _ => Err(format!("{label} endpoint guard mismatch").into()),
         }
     }
 
@@ -443,6 +658,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => Ok(herdr_tui::reconcile_policy()),
             Self::HerdrCore => herdr_core::reconcile_policy(),
+            Self::Orca => Ok(orca::reconcile_policy()),
         }
     }
 
@@ -458,6 +674,7 @@ impl HostAdapter {
                 herdr_tui::require_reconcile_not_working(registry, recipient, session, snapshot)
             }
             Self::HerdrCore => herdr_core::require_reconcile_not_working(snapshot),
+            Self::Orca => orca::require_reconcile_not_working(registry, recipient, session),
         }
     }
 
@@ -470,6 +687,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::is_receiver_working(registry, recipient, snapshot),
             Self::HerdrCore => herdr_core::is_receiver_working(snapshot),
+            Self::Orca => orca::is_receiver_working(registry, recipient),
         }
     }
 
@@ -487,6 +705,7 @@ impl HostAdapter {
             Self::HerdrCore => {
                 herdr_core::trigger_antigravity(binding, recipient, ticket, transport_impl)
             }
+            Self::Orca => orca::trigger_antigravity(binding, recipient, ticket, transport_impl),
         }
     }
 
@@ -494,6 +713,14 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::native_command(record, cmd),
             Self::HerdrCore => herdr_core::native_command(record, cmd),
+            Self::Orca => {}
+        }
+    }
+
+    pub fn native_call_direct(self, record: &Record, args: &[String]) -> Option<Result<Value>> {
+        match self {
+            Self::Orca => Some(orca::native_call(record, args)),
+            Self::HerdrTui | Self::HerdrCore => None,
         }
     }
 
@@ -501,6 +728,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::boot_native(record),
             Self::HerdrCore => herdr_core::boot_native(record),
+            Self::Orca => Err("Orca runtime does not boot a private local server".into()),
         }
     }
 
@@ -508,13 +736,14 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::unwrap_payload(value),
             Self::HerdrCore => Ok(value),
+            Self::Orca => orca::unwrap_payload(value),
         }
     }
 
     pub fn allows_empty_success(self, args: &[String]) -> bool {
         match self {
             Self::HerdrTui => crate::native::empty_success(args),
-            Self::HerdrCore => false,
+            Self::HerdrCore | Self::Orca => false,
         }
     }
 
@@ -522,6 +751,7 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => Ok(herdr_tui::transport_call_limit()),
             Self::HerdrCore => herdr_core::transport_call_limit(args),
+            Self::Orca => Ok(orca::transport_call_limit(args)),
         }
     }
 
@@ -534,56 +764,129 @@ impl HostAdapter {
         match self {
             Self::HerdrTui => herdr_tui::transport_call_within(config, args, limit),
             Self::HerdrCore => herdr_core::transport_call_within(config, args, limit),
+            Self::Orca => orca::transport_call_within(config, args, limit),
         }
     }
 
     pub fn discover_team(
         self,
-        binary: &Path,
-        client_version: &str,
-        tui_socket: Option<&Path>,
-        tui_workspace_id: Option<String>,
-        tui_workspace_label: Option<String>,
-        core_app_target: Option<&Path>,
+        input: DiscoverInput<'_>,
     ) -> Result<(spec::HostTeamConfig, String, Option<Value>)> {
         match self {
-            Self::HerdrTui => discover_tui_team(
-                binary,
-                tui_socket,
-                tui_workspace_id,
-                tui_workspace_label,
-                core_app_target,
-            ),
-            Self::HerdrCore => discover_core_team(client_version, tui_socket, core_app_target),
+            Self::HerdrTui => discover_tui_team(input),
+            Self::HerdrCore => discover_core_team(input),
+            Self::Orca => discover_orca_team(input),
         }
     }
 }
 
+fn capture_socket_endpoint_guard(
+    ep: HostMessageEndpoint,
+    record: &Record,
+) -> Result<(HostMessageEndpoint, HostEndpointGuard)> {
+    let socket = ep.socket.canonicalize()?;
+    if socket != record.socket().canonicalize()? {
+        return Err("team endpoint socket differs from launched record; refusing /compact".into());
+    }
+    let metadata = fs::metadata(&socket)?;
+    if Some(metadata.ino()) != record.socket_inode() {
+        return Err("container socket instance changed; refusing /compact".into());
+    }
+    let guard = HostEndpointGuard::Socket {
+        path: socket.clone(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    Ok((
+        HostMessageEndpoint {
+            socket,
+            host_spec: ep.host_spec,
+        },
+        guard,
+    ))
+}
+
+fn capture_orca_endpoint_guard(
+    team: &Team,
+    record: &Record,
+) -> Result<(HostMessageEndpoint, HostEndpointGuard)> {
+    let guard = orca::capture_endpoint_guard(team, record)?;
+    let HostEndpointGuard::Orca {
+        environment,
+        runtime_id,
+    } = &guard
+    else {
+        return Err("unexpected Orca endpoint guard".into());
+    };
+    Ok((
+        HostMessageEndpoint {
+            socket: PathBuf::new(),
+            host_spec: Some(spec::HostMessageConfig::Orca {
+                environment: environment.clone(),
+                runtime_id: runtime_id.clone(),
+            }),
+        },
+        guard,
+    ))
+}
+
+fn connect_socket_instance(record: &mut Record, runner: &impl Runner) -> Result<()> {
+    set_connect_phase(record, true)?;
+    if record.config.tui_host().is_none() {
+        record.server = Some(runner.boot(record)?);
+        record.save()?;
+    }
+    if record.server_owned {
+        crate::native::wait_socket(&record.socket())?;
+    }
+    record.capture_socket()?;
+    set_connect_phase(record, false)
+}
+
+fn set_connect_phase(record: &mut Record, intent: bool) -> Result<()> {
+    record.phase = match (record.server_owned, intent) {
+        (true, true) => crate::record::Phase::ServerRequestIntent,
+        (false, true) => crate::record::Phase::HostConnectIntent,
+        (true, false) => crate::record::Phase::ServerStarted,
+        (false, false) => crate::record::Phase::HostConnected,
+    };
+    record.save()
+}
+
 fn discover_tui_team(
-    binary: &Path,
-    tui_socket: Option<&Path>,
-    tui_workspace_id: Option<String>,
-    tui_workspace_label: Option<String>,
-    core_app_target: Option<&Path>,
+    input: DiscoverInput<'_>,
 ) -> Result<(spec::HostTeamConfig, String, Option<Value>)> {
-    let (Some(socket), None) = (tui_socket, core_app_target) else {
+    let (Some(socket), None) = (input.tui_socket, input.core_app_target) else {
         return Err("template needs tui + host.socket, or core + existing app_target".into());
     };
-    let (spec, server_version) =
-        herdr_tui::discover_team(binary, socket, tui_workspace_id, tui_workspace_label)?;
+    let (spec, server_version) = herdr_tui::discover_team(
+        input.binary,
+        socket,
+        input.tui_workspace_id,
+        input.tui_workspace_label,
+    )?;
     Ok((spec, server_version, None))
 }
 
 fn discover_core_team(
-    client_version: &str,
-    tui_socket: Option<&Path>,
-    core_app_target: Option<&Path>,
+    input: DiscoverInput<'_>,
 ) -> Result<(spec::HostTeamConfig, String, Option<Value>)> {
-    let (None, Some(target)) = (tui_socket, core_app_target) else {
+    let (None, Some(target)) = (input.tui_socket, input.core_app_target) else {
         return Err("template needs tui + host.socket, or core + existing app_target".into());
     };
-    let (spec, server_version, layout) = herdr_core::discover_team(target, client_version)?;
+    let (spec, server_version, layout) = herdr_core::discover_team(target, input.client_version)?;
     Ok((spec, server_version, Some(layout)))
+}
+
+fn discover_orca_team(
+    input: DiscoverInput<'_>,
+) -> Result<(spec::HostTeamConfig, String, Option<Value>)> {
+    if input.tui_socket.is_some() || input.core_app_target.is_some() {
+        return Err("runtime=orca template must not configure Herdr host or app_target".into());
+    }
+    let (spec, server_version) =
+        orca::discover_team(input.binary, input.orca_worktree, input.orca_environment)?;
+    Ok((spec, server_version, None))
 }
 
 fn validate_config_universal(config: &Config) -> Result<()> {
@@ -666,9 +969,12 @@ const CONFIG_CROSS_FIELD_MESSAGES: &[&str] = &[
 ];
 
 fn validate_config_cross_fields(config: &Config) -> Result<()> {
+    let Some(runtime) = config.runtime.as_decision() else {
+        return Ok(());
+    };
     let reserved = crate::authority::runtime::is_reserved_core_team_name(config.team.as_bytes())?;
     let facts = ConfigFacts {
-        runtime: config.runtime.as_decision(),
+        runtime,
         agent: config.agent.as_decision(),
         has_app: config.core_app().is_some(),
         has_app_target: config.core_app_target().is_some(),
@@ -704,10 +1010,13 @@ const TEAM_CROSS_FIELD_MESSAGES: &[&str] = &[
 ];
 
 fn validate_team_cross_fields(team: &Team) -> Result<()> {
+    let Some(runtime) = team.runtime.as_decision() else {
+        return Ok(());
+    };
     let reserved = crate::authority::runtime::is_reserved_core_team_name(team.team.as_bytes())?;
     let distinct = distinct_role_count(&team.roles);
     let facts = TeamFacts {
-        runtime: team.runtime.as_decision(),
+        runtime,
         has_host: team.tui_host().is_some(),
         has_app_target: team.core_app_target().is_some(),
         total_role_count: team.roles.len() as u64,

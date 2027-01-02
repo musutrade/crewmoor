@@ -61,30 +61,7 @@ pub fn launched_executable(record: &Record) -> std::path::PathBuf {
     record.config.agent_executable.clone()
 }
 fn connect_instance(record: &mut Record, runner: &impl Runner) -> Result<()> {
-    record.phase = if record.server_owned {
-        Phase::ServerRequestIntent
-    } else {
-        Phase::HostConnectIntent
-    };
-    record.save()?;
-    // An external TUI host is located by its socket only; CrewMoor never boots or owns it.
-    if record.config.tui_host().is_none() {
-        record.server = Some(runner.boot(record)?);
-        record.save()?;
-    }
-    capture_endpoint(record)?;
-    record.phase = if record.server_owned {
-        Phase::ServerStarted
-    } else {
-        Phase::HostConnected
-    };
-    record.save()
-}
-fn capture_endpoint(record: &mut Record) -> Result<()> {
-    if record.server_owned {
-        crate::native::wait_socket(&record.socket())?;
-    }
-    record.capture_socket()
+    record.config.adapter().connect_instance(record, runner)
 }
 fn create(r: &mut Record, runner: &impl Runner) -> Result<()> {
     r.config.adapter().spawn(r, runner)

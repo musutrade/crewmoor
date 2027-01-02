@@ -52,6 +52,7 @@ fn native_launches_use_owned_handles_and_keep_hook_status_unknown() {
             let args = match runtime {
                 Runtime::Tui => tui::launch_args(&r).unwrap(),
                 Runtime::Core => core::launch_args(&r).unwrap(),
+                Runtime::Orca => unreachable!(),
             };
             assert!(fake.calls.borrow().contains(&args));
             assert_native_contract(&r, &fake);
@@ -70,6 +71,7 @@ fn assert_native_contract(r: &Record, fake: &common::Fake) {
     let prefix = match r.config.runtime {
         Runtime::Tui => "agent",
         Runtime::Core => "run",
+        Runtime::Orca => unreachable!(),
     };
     let call = calls
         .iter()
@@ -362,6 +364,7 @@ fn uncertain_initial_prompt(runtime: Runtime, agent: AgentKind) {
             );
             Record::load(&root).unwrap()
         }
+        Runtime::Orca => unreachable!(),
     };
     assert!(r.request_issued);
     assert_eq!(r.accepted, None);

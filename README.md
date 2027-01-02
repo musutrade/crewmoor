@@ -2,7 +2,7 @@
 
 A lightweight CLI for coordinating AI agents across runtimes: assign requirements, pass messages, record feedback, and track delivery.
 
-Supports **Herdr TUI** and **Herdr App** (via herdr-core). Orca support planned.
+Supports **Herdr TUI**, **Herdr App** (via herdr-core), and **Orca** (`orca-ide v1.4.329+`).
 
 [中文说明](docs/README.zh.md)
 
@@ -25,7 +25,7 @@ flowchart TD
 |---|---|
 | Herdr TUI | Supported |
 | Herdr App (herdr-core) | Supported |
-| Orca | Planned |
+| Orca (`orca-ide v1.4.329+`) | Supported |
 
 A team runs in one runtime instance. Different teams may use different runtimes.
 
@@ -55,6 +55,7 @@ Existing sessions are not imported into this workflow.
 > **Prerequisites**: `gh` (authenticated) for manual GitHub issue commands, plus one of:
 > - **Herdr TUI**: `herdr` running
 > - **Herdr App**: `hc` (herdr-core) running and connected to Herdr App; an `app-target.toml` pointing at the live socket
+> - **Orca**: `orca-ide` (`v1.4.329+`) running (local or paired via `--environment`) with a registered worktree selector
 
 ### 1. Install
 
@@ -106,6 +107,14 @@ crewmoor team compact /absolute/state/teams/sample-team worker
 crewmoor team generate /absolute/core-template.toml --output /absolute/team-core.toml
 crewmoor team start /absolute/team-core.toml /absolute/state
 crewmoor team bind /absolute/state/teams/sample-core-team worker
+```
+
+**Orca** (`runtime = "orca"`, `orca-ide v1.4.329+`, no local Unix socket):
+
+```bash
+crewmoor team generate /absolute/orca-template.toml --runtime orca --orca-worktree path:/absolute/worktree --output /absolute/team-orca.toml
+crewmoor team start /absolute/team-orca.toml /absolute/state
+crewmoor team bind /absolute/state/teams/sample-orca-team --all
 ```
 
 See [`examples/team-core.toml`](examples/team-core.toml) for a core-mode team config template.

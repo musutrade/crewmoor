@@ -36,6 +36,7 @@ fn parent(root: Option<&String>) -> Result<()> {
     let mut cmd = match record.config.runtime {
         Runtime::Core => native::command(&record),
         Runtime::Tui => native::server_command(&record)?,
+        Runtime::Orca => return Err("environment probe does not support private Orca boot".into()),
     };
     let report = invoke(&mut cmd, &record, 2)?;
     println!("{report}");

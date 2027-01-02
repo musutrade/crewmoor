@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -90,7 +90,8 @@ struct ConfigV2 {
     #[serde(default = "default_runtime")]
     runtime: Runtime,
     runtime_binary: PathBuf,
-    socket: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    socket: Option<PathBuf>,
     feedback_registry: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     team_config: Option<PathBuf>,
@@ -102,7 +103,7 @@ struct ConfigV2 {
     worker: Peer,
 }
 
-fn msg_config_from_v1(v1: ConfigV1) -> Config {
+fn msg_config_from_v1(v1: ConfigV1) -> std::result::Result<Config, String> {
     let host_spec = match v1.runtime {
         Runtime::Core => Some(HostMessageConfig::HerdrCore {
             core_id: v1.core_id,
@@ -115,8 +116,11 @@ fn msg_config_from_v1(v1: ConfigV1) -> Config {
             })
         }
         Runtime::Tui => Some(HostMessageConfig::HerdrTui {}),
+        Runtime::Orca => {
+            return Err("runtime=orca message config requires schema_version = 2".into());
+        }
     };
-    Config {
+    Ok(Config {
         runtime: v1.runtime,
         runtime_binary: v1.runtime_binary,
         socket: v1.socket,
@@ -126,21 +130,44 @@ fn msg_config_from_v1(v1: ConfigV1) -> Config {
         host_spec,
         dispatcher: v1.dispatcher,
         worker: v1.worker,
-    }
+    })
 }
 
-fn msg_config_from_v2(v2: ConfigV2) -> Config {
-    Config {
+fn msg_config_from_v2(v2: ConfigV2) -> std::result::Result<Config, String> {
+    let socket = resolve_v2_socket(&v2.runtime, v2.socket)?;
+    Ok(Config {
         runtime: v2.runtime,
         runtime_binary: v2.runtime_binary,
-        socket: v2.socket,
+        socket,
         feedback_registry: v2.feedback_registry,
         team_config: v2.team_config,
         worker_constraint: v2.worker_constraint,
         host_spec: v2.host_spec,
         dispatcher: v2.dispatcher,
         worker: v2.worker,
+    })
+}
+
+fn resolve_v2_socket(
+    runtime: &Runtime,
+    socket: Option<PathBuf>,
+) -> std::result::Result<PathBuf, String> {
+    if *runtime == Runtime::Orca {
+        return resolve_orca_v2_socket(socket);
     }
+    socket.ok_or_else(|| "missing field `socket` in message config".into())
+}
+
+fn resolve_orca_v2_socket(socket: Option<PathBuf>) -> std::result::Result<PathBuf, String> {
+    match socket {
+        None => Ok(PathBuf::new()),
+        Some(path) if path.as_os_str().is_empty() => Ok(PathBuf::new()),
+        Some(_) => Err("runtime=orca message config must not specify socket".into()),
+    }
+}
+
+fn wire_socket(socket: &Path) -> Option<PathBuf> {
+    (!socket.as_os_str().is_empty()).then(|| socket.to_path_buf())
 }
 
 impl Serialize for Config {
@@ -148,7 +175,7 @@ impl Serialize for Config {
         let wire = ConfigV2 {
             runtime: self.runtime.clone(),
             runtime_binary: self.runtime_binary.clone(),
-            socket: self.socket.clone(),
+            socket: wire_socket(&self.socket),
             feedback_registry: self.feedback_registry.clone(),
             team_config: self.team_config.clone(),
             worker_constraint: self.worker_constraint.clone(),
@@ -163,15 +190,16 @@ impl Serialize for Config {
 impl<'de> Deserialize<'de> for Config {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let raw = serde_json::Value::deserialize(deserializer)?;
-        let is_v2 = raw
-            .as_object()
-            .is_some_and(|map| map.contains_key("host_spec"));
+        let is_v2 = raw.as_object().is_some_and(|map| {
+            map.contains_key("host_spec")
+                || map.get("runtime").and_then(serde_json::Value::as_str) == Some("orca")
+        });
         if is_v2 {
             let v2: ConfigV2 = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
-            Ok(msg_config_from_v2(v2))
+            msg_config_from_v2(v2).map_err(serde::de::Error::custom)
         } else {
             let v1: ConfigV1 = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
-            Ok(msg_config_from_v1(v1))
+            msg_config_from_v1(v1).map_err(serde::de::Error::custom)
         }
     }
 }
@@ -191,28 +219,28 @@ impl Member {
     pub fn tui_terminal_id(&self) -> Option<&str> {
         match &self.host_member {
             HostMemberState::HerdrTui { terminal_id, .. } => terminal_id.as_deref(),
-            HostMemberState::HerdrCore { .. } => None,
+            HostMemberState::HerdrCore { .. } | HostMemberState::Orca { .. } => None,
         }
     }
 
     pub fn tui_workspace_id(&self) -> Option<&str> {
         match &self.host_member {
             HostMemberState::HerdrTui { workspace_id, .. } => workspace_id.as_deref(),
-            HostMemberState::HerdrCore { .. } => None,
+            HostMemberState::HerdrCore { .. } | HostMemberState::Orca { .. } => None,
         }
     }
 
     pub fn tui_process(&self) -> Option<&crate::process::Identity> {
         match &self.host_member {
             HostMemberState::HerdrTui { process, .. } => process.as_ref(),
-            HostMemberState::HerdrCore { .. } => None,
+            HostMemberState::HerdrCore { .. } | HostMemberState::Orca { .. } => None,
         }
     }
 
     pub fn core_identity(&self) -> Option<&super::core::Identity> {
         match &self.host_member {
             HostMemberState::HerdrCore { core } => core.as_ref(),
-            HostMemberState::HerdrTui { .. } => None,
+            HostMemberState::HerdrTui { .. } | HostMemberState::Orca { .. } => None,
         }
     }
 }
@@ -248,7 +276,7 @@ struct MemberV2 {
     host_member: HostMemberState,
 }
 
-fn member_from_v1(v1: MemberV1, runtime: &Runtime) -> Member {
+fn member_from_v1(v1: MemberV1, runtime: &Runtime) -> std::result::Result<Member, String> {
     let host_member = match runtime {
         Runtime::Tui => HostMemberState::HerdrTui {
             terminal_id: v1.terminal_id,
@@ -256,14 +284,15 @@ fn member_from_v1(v1: MemberV1, runtime: &Runtime) -> Member {
             process: v1.process,
         },
         Runtime::Core => HostMemberState::HerdrCore { core: v1.core },
+        Runtime::Orca => return Err("runtime=orca member requires schema_version = 2".into()),
     };
-    Member {
+    Ok(Member {
         context: v1.context,
         handle: v1.handle,
         native_session: v1.native_session,
         opencode: v1.opencode,
         host_member,
-    }
+    })
 }
 
 fn member_from_v2(v2: MemberV2) -> Member {
@@ -322,11 +351,11 @@ struct BindingV2 {
 }
 
 fn binding_from_v1(v1: BindingV1) -> std::result::Result<Binding, String> {
-    let config = msg_config_from_v1(v1.config);
+    let config = msg_config_from_v1(v1.config)?;
     let host_binding =
         HostBindingState::for_runtime(&config.runtime, v1.socket_device, v1.socket_inode);
-    let dispatcher = member_from_v1(v1.dispatcher, &config.runtime);
-    let worker = member_from_v1(v1.worker, &config.runtime);
+    let dispatcher = member_from_v1(v1.dispatcher, &config.runtime)?;
+    let worker = member_from_v1(v1.worker, &config.runtime)?;
     Ok(Binding {
         schema_version: v1.schema_version,
         config,
@@ -338,7 +367,7 @@ fn binding_from_v1(v1: BindingV1) -> std::result::Result<Binding, String> {
 }
 
 fn binding_from_v2(v2: BindingV2) -> std::result::Result<Binding, String> {
-    let config = msg_config_from_v2(v2.config);
+    let config = msg_config_from_v2(v2.config)?;
     check_binding_v2_runtime(
         &config,
         &v2.host_binding,
@@ -384,7 +413,7 @@ impl Serialize for Binding {
             config: ConfigV2 {
                 runtime: self.config.runtime.clone(),
                 runtime_binary: self.config.runtime_binary.clone(),
-                socket: self.config.socket.clone(),
+                socket: wire_socket(&self.config.socket),
                 feedback_registry: self.config.feedback_registry.clone(),
                 team_config: self.config.team_config.clone(),
                 worker_constraint: self.config.worker_constraint.clone(),
@@ -422,11 +451,23 @@ impl Config {
             .and_then(HostMessageConfig::core_version)
     }
 
+    pub fn orca_environment(&self) -> Option<&str> {
+        self.host_spec
+            .as_ref()
+            .and_then(HostMessageConfig::orca_environment)
+    }
+
+    pub fn orca_runtime_id(&self) -> Option<&str> {
+        self.host_spec
+            .as_ref()
+            .and_then(HostMessageConfig::orca_runtime_id)
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if let Some(path) = &self.team_config {
             crate::config::absolute(path)?;
         }
-        for path in [&self.runtime_binary, &self.socket, &self.feedback_registry] {
+        for path in [&self.runtime_binary, &self.feedback_registry] {
             crate::config::absolute(path)?;
         }
         if self.dispatcher.handle == self.worker.handle {
@@ -484,8 +525,9 @@ impl Binding {
         transport: &impl Transport,
     ) -> Result<Member> {
         config.validate()?;
-        config.socket = config.socket.canonicalize()?;
-        config.adapter().verify_instance(&config, transport)?;
+        config
+            .adapter()
+            .verify_binding_endpoint(&mut config, transport)?;
         let peer = if is_dispatcher {
             &config.dispatcher
         } else {
@@ -496,14 +538,12 @@ impl Binding {
 
     pub fn bind(mut config: Config, transport: &impl Transport) -> Result<Self> {
         config.validate()?;
-        config.socket = config.socket.canonicalize()?;
-        let metadata = fs::metadata(&config.socket)?;
-        config.adapter().verify_instance(&config, transport)?;
+        let host_binding = config
+            .adapter()
+            .prepare_binding_endpoint(&mut config, transport)?;
         let dispatcher = capture(&config, &config.dispatcher, transport)?;
         let worker = capture(&config, &config.worker, transport)?;
         same_team(&dispatcher.context, &worker.context)?;
-        let host_binding =
-            HostBindingState::for_runtime(&config.runtime, metadata.dev(), metadata.ino());
         let result = Self {
             schema_version: Some(CURRENT_SCHEMA_VERSION),
             team: dispatcher.context.registration.team.clone(),

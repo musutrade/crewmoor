@@ -94,6 +94,12 @@ impl Role {
             .as_ref()
             .and_then(RoleHostPlacement::core_tab_id)
     }
+
+    pub fn orca_worktree(&self) -> Option<&str> {
+        self.host_placement
+            .as_ref()
+            .and_then(RoleHostPlacement::orca_worktree)
+    }
 }
 
 #[derive(Deserialize)]
@@ -215,6 +221,9 @@ fn role_from_v1(v1: RoleV1) -> Role {
 }
 
 fn team_from_v1(v1: TeamV1) -> std::result::Result<Team, String> {
+    if v1.runtime == Runtime::Orca {
+        return Err("runtime=orca team requires schema_version = 2".into());
+    }
     let host_spec = team_host_spec_from_v1(v1.host, v1.workspace_label, v1.app_target)?;
     let roles = v1.roles.into_iter().map(role_from_v1).collect();
     Ok(Team {
@@ -299,6 +308,10 @@ impl Team {
         self.host_spec
             .as_ref()
             .and_then(HostTeamConfig::core_app_target)
+    }
+
+    pub fn orca_spec(&self) -> Option<(&str, Option<&str>)> {
+        self.host_spec.as_ref().and_then(HostTeamConfig::orca_spec)
     }
 
     pub fn validate(&self) -> Result<()> {

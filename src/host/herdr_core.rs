@@ -371,13 +371,22 @@ pub(super) fn same_launched_resource(record: &Record, member: &Member) -> bool {
 }
 
 pub(super) fn validate_message_config(config: &message::Config) -> Result<()> {
+    crate::config::absolute(&config.socket)?;
+    validate_core_host_spec(config)?;
+    validate_core_peers(config)
+}
+
+fn validate_core_host_spec(config: &message::Config) -> Result<()> {
     if let Some(spec) = &config.host_spec
         && !spec.matches_runtime(&config.runtime)
     {
         return Err("message config host_spec does not match runtime=core".into());
     }
     model::identifier(config.core_version().ok_or("core_version required")?)?;
-    app::component(config.core_id().ok_or("core_id required")?)?;
+    app::component(config.core_id().ok_or("core_id required")?)
+}
+
+fn validate_core_peers(config: &message::Config) -> Result<()> {
     for peer in [&config.dispatcher, &config.worker] {
         peer.validate_core()?;
     }

@@ -6,7 +6,7 @@ use crate::{Result, message, record::Record};
 use serde_json::Value;
 use std::{path::Path, time::Instant};
 
-pub(super) const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] | start CONFIG STATE | status TEAM_DIR [--compact|--json] | bind TEAM_DIR (WORKER|--all) | rotate TEAM_DIR WORKER [--compact|--json] | stop TEAM_DIR | compact TEAM_DIR ROLE | constraint TEAM_DIR ROLE TEXT_FILE | allow-rule TEAM_DIR ROLE [--skip-source] -- ARGV... | rename-tabs TEAM_DIR";
+pub(super) const USAGE: &str = "usage: crewmoor team generate TEMPLATE [--output NEW_TEAM.toml] [--runtime tui|core|orca] [--orca-worktree SELECTOR] [--orca-environment SELECTOR] | start CONFIG STATE | status TEAM_DIR [--compact|--json] | bind TEAM_DIR (WORKER|--all) | rotate TEAM_DIR WORKER [--compact|--json] | stop TEAM_DIR | compact TEAM_DIR ROLE | constraint TEAM_DIR ROLE TEXT_FILE | allow-rule TEAM_DIR ROLE [--skip-source] -- ARGV... | rename-tabs TEAM_DIR";
 
 /// Shared output format selector for `team status` and `team rotate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

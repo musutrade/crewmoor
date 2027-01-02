@@ -46,6 +46,7 @@ fn secondary(r: &Record) -> Result<Value> {
             }
             entry("holder", &list[0].process)
         }
+        Runtime::Orca => Err("live-environment probe does not support Orca".into()),
     }
 }
 fn entry(role: &str, identity: &process::Identity) -> Result<Value> {
