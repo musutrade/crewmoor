@@ -384,7 +384,7 @@ fn build_remote_receipt<'a>(
     }
 }
 
-const REMOTE_REFUSAL_KINDS: &[&str] = &[
+pub(crate) const REMOTE_REFUSAL_KINDS: &[&str] = &[
     "unauthorized_sender",
     "binding_mismatch",
     "auth_failed",
@@ -417,7 +417,7 @@ fn static_refusal_kind(raw: Option<&str>) -> &'static str {
         .unwrap_or("remote_rejected")
 }
 
-const REMOTE_UNCONFIRMED_KINDS: &[&str] = &[
+pub(crate) const REMOTE_UNCONFIRMED_KINDS: &[&str] = &[
     "timeout",
     "post_submit_identity_changed",
     "post_submit_withdrawn",
@@ -437,4 +437,26 @@ fn static_unconfirmed_kind(raw: Option<&str>) -> &'static str {
         .copied()
         .find(|&known| known == name)
         .unwrap_or("remote_unconfirmed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::receipt::{ALLOWED_REFUSAL_KINDS, ALLOWED_UNCONFIRMED_KINDS};
+
+    #[test]
+    fn remote_failure_kind_allowlists_are_subsets_of_receipt_allowlists() {
+        for kind in REMOTE_REFUSAL_KINDS {
+            assert!(
+                ALLOWED_REFUSAL_KINDS.contains(kind),
+                "missing remote refusal kind in receipt allowlist: {kind}"
+            );
+        }
+        for kind in REMOTE_UNCONFIRMED_KINDS {
+            assert!(
+                ALLOWED_UNCONFIRMED_KINDS.contains(kind),
+                "missing remote unconfirmed kind in receipt allowlist: {kind}"
+            );
+        }
+    }
 }

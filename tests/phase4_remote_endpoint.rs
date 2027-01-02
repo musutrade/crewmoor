@@ -2264,4 +2264,75 @@ fn audit_3_4_6_session_ref_mac_tampering_late_reply_gaps_and_same_role_escalatio
     assert!(rec.summary.contains("host-a/worker -> host-b/worker"));
     assert_eq!(rec.detail["from_host"], "host-a");
     assert_eq!(rec.detail["to_host"], "host-b");
+
+    // Verify new remote failure kinds round-trip cleanly through receipts.jsonl + message query.
+    let lock_busy_msg = make_business_msg(
+        "m-kind-lock-busy",
+        "lead",
+        "reviewer",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        "Lock busy refusal record",
+    );
+    let lock_busy_err: crewmoor::Result<message::Receipt<'_>> =
+        Err(Box::new(crewmoor::remote::RemoteRefusalError {
+            kind: "receive_lock_busy",
+            detail: "receive lock timed out before submit".into(),
+        }));
+    message::receipt::record_outcome(&env.bind_a_path, &bind_a, &lock_busy_msg, &lock_busy_err)
+        .unwrap();
+
+    let post_conflict_msg = make_business_msg(
+        "m-kind-post-conflict",
+        "lead",
+        "reviewer",
+        Some("host-a"),
+        Some("host-b"),
+        None,
+        "Post-submit conflict record",
+    );
+    let post_conflict_err: crewmoor::Result<message::Receipt<'_>> =
+        Err(Box::new(crewmoor::remote::RemoteUnconfirmedError {
+            kind: "payload_conflict_after_submit",
+            detail: "conflicting payload observed after submit".into(),
+        }));
+    message::receipt::record_outcome(
+        &env.bind_a_path,
+        &bind_a,
+        &post_conflict_msg,
+        &post_conflict_err,
+    )
+    .unwrap();
+
+    let q_lock = run_cli(
+        &[
+            "message",
+            "query",
+            env.bind_a_path.to_str().unwrap(),
+            "m-kind-lock-busy",
+        ],
+        &[],
+    );
+    assert!(q_lock.status.success());
+    let q_lock_doc: Value = serde_json::from_slice(&q_lock.stdout).unwrap();
+    assert_eq!(q_lock_doc["delivery"]["status"], "rejected_before_submit");
+    assert_eq!(q_lock_doc["delivery"]["failure_kind"], "receive_lock_busy");
+
+    let q_conf = run_cli(
+        &[
+            "message",
+            "query",
+            env.bind_a_path.to_str().unwrap(),
+            "m-kind-post-conflict",
+        ],
+        &[],
+    );
+    assert!(q_conf.status.success());
+    let q_conf_doc: Value = serde_json::from_slice(&q_conf.stdout).unwrap();
+    assert_eq!(q_conf_doc["delivery"]["status"], "unconfirmed");
+    assert_eq!(
+        q_conf_doc["delivery"]["failure_kind"],
+        "payload_conflict_after_submit"
+    );
 }

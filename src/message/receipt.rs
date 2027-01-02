@@ -29,7 +29,7 @@ const ALLOWED_TRANSPORTS: &[&str] = &[
     "remote-accepted",
     "remote-dedup",
 ];
-const ALLOWED_UNCONFIRMED_KINDS: &[&str] = &[
+pub(crate) const ALLOWED_UNCONFIRMED_KINDS: &[&str] = &[
     "timeout",
     "post_submit_identity_changed",
     "post_submit_withdrawn",
@@ -37,9 +37,10 @@ const ALLOWED_UNCONFIRMED_KINDS: &[&str] = &[
     "remote_receipt_lost",
     "remote_unconfirmed",
     "submission_unconfirmed",
+    "payload_conflict_after_submit",
 ];
 const ALLOWED_REVOKED_KINDS: &[&str] = &["orphan_ticket_revoked"];
-const ALLOWED_REFUSAL_KINDS: &[&str] = &[
+pub(crate) const ALLOWED_REFUSAL_KINDS: &[&str] = &[
     "agent_blocked",
     "not_started",
     "spawn_failed",
@@ -56,6 +57,7 @@ const ALLOWED_REFUSAL_KINDS: &[&str] = &[
     "auth_failed",
     "payload_tampered",
     "payload_conflict",
+    "receive_lock_busy",
     "endpoint_invalid",
     "remote_rejected",
     "rejected_before_submit",
