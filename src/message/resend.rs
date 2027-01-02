@@ -33,10 +33,75 @@ pub fn resend<'a>(
     message: &'a Message,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
+    if binding.remote.is_some() {
+        return resend_with_remote_transport(
+            binding_path,
+            binding,
+            message,
+            transport,
+            &crate::remote::NativeRemoteTransport,
+        );
+    }
     let (recipient, history) = authorize_resend(binding_path, binding, message, transport)?;
     let result = dispatch_dedup_resend(binding, recipient, message, &history, transport);
     persist_resend_side_effects(binding_path, binding, message, &result)?;
     result
+}
+
+/// Explicitly resend one previously unconfirmed remote-endpoint message with an injectable
+/// [`crate::remote::RemoteTransport`], gated by CMRA v4 `0x61` (`decide_resend_admission_by_caps`).
+pub fn resend_with_remote_transport<'a>(
+    binding_path: &Path,
+    binding: &'a Binding,
+    message: &'a Message,
+    local_transport: &impl Transport,
+    remote_transport: &impl crate::remote::RemoteTransport,
+) -> Result<Receipt<'a>> {
+    let remote = binding
+        .remote
+        .as_ref()
+        .ok_or("resend_with_remote_transport requires a remote binding")?;
+    authorize_remote_resend(binding_path, binding, remote, message, local_transport)?;
+    let result =
+        crate::remote::send_remote_with(binding, message, local_transport, remote_transport);
+    persist_resend_side_effects(binding_path, binding, message, &result)?;
+    result
+}
+
+fn authorize_remote_resend(
+    binding_path: &Path,
+    binding: &Binding,
+    remote: &crate::remote::RemotePeerBinding,
+    message: &Message,
+    local_transport: &impl Transport,
+) -> Result<()> {
+    crate::authority::runtime::resolve_env()?;
+    crate::remote::route_remote_sender(binding, remote, message, local_transport)?;
+    let history = load_resend_history(binding_path, binding, message)?;
+    admit_via_cmra(remote.capabilities(), &history)?;
+    verify_payload_hash(message, history.payload_sha256.as_deref())?;
+    verify_remote_target_session(remote, message, history.target_session.as_deref())
+}
+
+fn verify_remote_target_session(
+    remote: &crate::remote::RemotePeerBinding,
+    message: &Message,
+    recorded: Option<&str>,
+) -> Result<()> {
+    let Some(expected) = recorded else {
+        return Ok(());
+    };
+    let current = message
+        .to_session_ref
+        .as_deref()
+        .or(remote.remote_address.session_ref.as_deref());
+    if current != Some(expected) {
+        return Err(
+            "resend refused: remote target session_ref conflicts with original unconfirmed receipt"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn authorize_resend<'a>(
@@ -61,19 +126,38 @@ fn load_resend_history(
     message: &Message,
 ) -> Result<ResendHistory> {
     let records = receipt::scan_binding_receipts_for_id(binding_path, binding, &message.id)?;
-    Ok(summarize_history(&records, message))
+    Ok(summarize_history(&records, binding, message))
 }
 
-fn summarize_history(records: &[ReceiptRecord], message: &Message) -> ResendHistory {
+fn summarize_history(
+    records: &[ReceiptRecord],
+    binding: &Binding,
+    message: &Message,
+) -> ResendHistory {
+    let (from_host, to_host) = effective_hosts(binding, message);
     let mut has_accepted = false;
     let mut has_reply = false;
     let mut latest_unconfirmed: Option<&ReceiptRecord> = None;
     let mut saw_old_host = false;
     for rec in records {
-        if is_matching_reply(rec, message) {
+        if is_matching_reply(
+            rec,
+            from_host,
+            &message.from,
+            to_host,
+            &message.to,
+            &message.id,
+        ) {
             has_reply = true;
         }
-        if is_same_direction(rec, message) {
+        if is_same_direction(
+            rec,
+            from_host,
+            &message.from,
+            to_host,
+            &message.to,
+            &message.id,
+        ) {
             if rec.orca_old_host == Some(true) {
                 saw_old_host = true;
             }
@@ -85,6 +169,25 @@ fn summarize_history(records: &[ReceiptRecord], message: &Message) -> ResendHist
         }
     }
     build_history(latest_unconfirmed, has_accepted, has_reply, saw_old_host)
+}
+
+fn effective_hosts<'a>(
+    binding: &'a Binding,
+    message: &'a Message,
+) -> (Option<&'a str>, Option<&'a str>) {
+    match &binding.remote {
+        Some(remote) => (
+            message
+                .from_host
+                .as_deref()
+                .or(Some(remote.local_address.host_id.as_str())),
+            message
+                .to_host
+                .as_deref()
+                .or(Some(remote.remote_address.host_id.as_str())),
+        ),
+        None => (message.from_host.as_deref(), message.to_host.as_deref()),
+    }
 }
 
 fn build_history(
@@ -105,14 +208,34 @@ fn build_history(
     }
 }
 
-fn is_same_direction(rec: &ReceiptRecord, msg: &Message) -> bool {
-    rec.id == msg.id && rec.from == msg.from && rec.to == msg.to
+fn is_same_direction(
+    rec: &ReceiptRecord,
+    from_host: Option<&str>,
+    from: &str,
+    to_host: Option<&str>,
+    to: &str,
+    id: &str,
+) -> bool {
+    rec.id == id
+        && rec.from == from
+        && rec.to == to
+        && rec.from_host.as_deref() == from_host
+        && rec.to_host.as_deref() == to_host
 }
 
-fn is_matching_reply(rec: &ReceiptRecord, msg: &Message) -> bool {
-    rec.reply_to.as_deref() == Some(msg.id.as_str())
-        && rec.from == msg.to
-        && rec.to == msg.from
+fn is_matching_reply(
+    rec: &ReceiptRecord,
+    from_host: Option<&str>,
+    from: &str,
+    to_host: Option<&str>,
+    to: &str,
+    id: &str,
+) -> bool {
+    rec.reply_to.as_deref() == Some(id)
+        && rec.from == to
+        && rec.to == from
+        && rec.from_host.as_deref() == to_host
+        && rec.to_host.as_deref() == from_host
         && rec.delivery == DeliveryStatus::ChannelAccepted
 }
 

@@ -11,6 +11,11 @@ const PIPE_LIMIT: usize = 8 * 1024 * 1024;
 /// Failure before the child CLI process was spawned; nothing could have been submitted.
 #[derive(Debug)]
 pub struct SpawnError(Box<dyn std::error::Error>);
+impl SpawnError {
+    pub fn new(error: impl Into<Box<dyn std::error::Error>>) -> Self {
+        Self(error.into())
+    }
+}
 impl std::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)

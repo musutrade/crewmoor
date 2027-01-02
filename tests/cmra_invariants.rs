@@ -581,6 +581,7 @@ fn sample_binding(base: &Path) -> Binding {
         },
         dispatcher: disp,
         worker: work,
+        remote: None,
     }
 }
 
@@ -683,6 +684,10 @@ fn compact_failure_classification_and_send_outcome_bijection() {
         id: "m-biject".into(),
         from: "lead".into(),
         to: "worker".into(),
+        from_host: None,
+        to_host: None,
+        from_session_ref: None,
+        to_session_ref: None,
         reply_to: None,
         content: "hello".into(),
         handoff: None,

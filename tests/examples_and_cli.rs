@@ -167,6 +167,7 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
             "stop",
             "team",
             "message",
+            "receive",
             "escalation",
             "feedback",
             "issue",
@@ -235,6 +236,7 @@ fn top_level_and_subcommand_help_succeed_and_list_commands() {
     for sub in [
         "team",
         "message",
+        "receive",
         "escalation",
         "feedback",
         "issue",

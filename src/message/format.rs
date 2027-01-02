@@ -20,10 +20,10 @@ pub(crate) fn render(envelope: &Envelope<'_>) -> Result<String> {
 
 fn render_business(envelope: &Envelope<'_>) -> String {
     let msg = envelope.message;
+    let from_label = crate::remote::format_endpoint(msg.from_host.as_deref(), &msg.from);
+    let to_label = crate::remote::format_endpoint(msg.to_host.as_deref(), &msg.to);
     let mut out = format!(
-        "{MESSAGE_PREFIX}{} → {}\n{}\n\n{}",
-        msg.from,
-        msg.to,
+        "{MESSAGE_PREFIX}{from_label} → {to_label}\n{}\n\n{}",
         meta_line(envelope),
         msg.content
     );
@@ -174,19 +174,22 @@ fn system_detail(role: &str, event: &str, is_halt: bool, fact: &Value) -> String
 /// Concise human-readable sender receipt for a successful send.
 pub fn format_receipt(receipt: &Receipt<'_>) -> String {
     let msg = receipt.envelope.message;
+    let from = crate::remote::format_endpoint(msg.from_host.as_deref(), &msg.from);
+    let to = crate::remote::format_endpoint(msg.to_host.as_deref(), &msg.to);
     let status = transport_label(receipt.transport);
     match &receipt.handoff_verification {
         Some(v) => format!(
-            "{} → {}  {}  {status} · 交接验真={}",
-            msg.from, msg.to, msg.id, v.overall
+            "{from} → {to}  {}  {status} · 交接验真={}",
+            msg.id, v.overall
         ),
-        None => format!("{} → {}  {}  {status}", msg.from, msg.to, msg.id),
+        None => format!("{from} → {to}  {}  {status}", msg.id),
     }
 }
 
 fn transport_label(transport: &str) -> &'static str {
     match transport {
-        "accepted" => "已受理（仅表示原生受理，不代表已读、执行或完成）",
+        "accepted" | "remote-accepted" => "已受理（仅表示原生受理，不代表已读、执行或完成）",
+        "remote-dedup" => "已幂等受理（远端账本已登记，未重复注入，不代表已读、执行或完成）",
         "ticket-queued" => "已排队（接收端忙碌，票据待认领，不代表已执行或完成）",
         "hook-injected" => "Hook 已注入（原生 Hook 已注入，不代表已读、执行或完成）",
         _ => "已提交（不代表已读、执行或完成）",

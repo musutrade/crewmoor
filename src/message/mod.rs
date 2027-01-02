@@ -25,7 +25,7 @@ pub use receipt::{
     DeliveryFact, DeliveryStatus, DirectionGroup, QueryReport, ReceiptEntry, ReceiptRecord,
     ReplyFact, format_query_compact, log_path as receipt_log_path, query, record_outcome,
 };
-pub use resend::resend;
+pub use resend::{resend, resend_with_remote_transport};
 #[cfg(test)]
 pub(crate) use transport::resolve_core_send_timeout;
 pub use transport::{
@@ -48,12 +48,20 @@ pub(crate) fn linux_argument_size(text: &str) -> Result<()> {
     size::linux_argument(text)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub id: String,
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_session_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     pub content: String,
@@ -105,15 +113,27 @@ pub struct Receipt<'a> {
 }
 impl Message {
     pub fn validate(&self) -> Result<()> {
-        identifier(&self.id)?;
-        crate::config::name(&self.from)?;
-        crate::config::name(&self.to)?;
+        self.validate_identities()?;
         self.validate_reply_and_content()?;
         self.validate_liveness()?;
         if let Some(claim) = &self.handoff {
             claim.validate()?;
         }
         Ok(())
+    }
+
+    fn validate_identities(&self) -> Result<()> {
+        identifier(&self.id)?;
+        crate::config::name(&self.from)?;
+        crate::config::name(&self.to)?;
+        self.validate_addresses()
+    }
+
+    fn validate_addresses(&self) -> Result<()> {
+        validate_opt_host(self.from_host.as_deref())?;
+        validate_opt_host(self.to_host.as_deref())?;
+        validate_opt_identifier(self.from_session_ref.as_deref())?;
+        validate_opt_identifier(self.to_session_ref.as_deref())
     }
 
     fn validate_liveness(&self) -> Result<()> {
@@ -150,6 +170,20 @@ pub(crate) fn validate_sla_hint(hint: &str) -> Result<()> {
     }
     Ok(())
 }
+
+fn validate_opt_host(host: Option<&str>) -> Result<()> {
+    match host {
+        Some(h) => crate::remote::validate_host_id(h),
+        None => Ok(()),
+    }
+}
+
+fn validate_opt_identifier(value: Option<&str>) -> Result<()> {
+    match value {
+        Some(v) => identifier(v),
+        None => Ok(()),
+    }
+}
 /// Submit one envelope with the unchanged business message and current recipient constraints.
 /// Callers needing automatic per-binding receipt persistence should use [`send_with_receipts`].
 pub fn send<'a>(
@@ -157,6 +191,9 @@ pub fn send<'a>(
     message: &'a Message,
     transport: &impl Transport,
 ) -> Result<Receipt<'a>> {
+    if binding.remote.is_some() {
+        return crate::remote::send_remote(binding, message, transport);
+    }
     let recipient = route(binding, message, transport)?;
     do_send(binding, recipient, message, None, false, transport)
 }
@@ -171,7 +208,33 @@ pub fn send_with_receipts<'a>(
 ) -> Result<Receipt<'a>> {
     crate::authority::runtime::resolve_env()?;
     let result = send(binding, message, transport);
-    if let Err(error) = receipt::record_outcome(binding_path, binding, message, &result) {
+    persist_send_side_effects(binding_path, binding, message, &result)?;
+    result
+}
+
+/// Submit one remote-peer message with an injectable [`crate::remote::RemoteTransport`] while
+/// preserving full receipt persistence and operator escalation semantics.
+pub fn send_with_remote_transport<'a>(
+    binding_path: &std::path::Path,
+    binding: &'a Binding,
+    message: &'a Message,
+    local_transport: &impl Transport,
+    remote_transport: &impl crate::remote::RemoteTransport,
+) -> Result<Receipt<'a>> {
+    crate::authority::runtime::resolve_env()?;
+    let result =
+        crate::remote::send_remote_with(binding, message, local_transport, remote_transport);
+    persist_send_side_effects(binding_path, binding, message, &result)?;
+    result
+}
+
+fn persist_send_side_effects(
+    binding_path: &std::path::Path,
+    binding: &Binding,
+    message: &Message,
+    result: &Result<Receipt<'_>>,
+) -> Result<()> {
+    if let Err(error) = receipt::record_outcome(binding_path, binding, message, result) {
         if error.is::<crate::authority::RattleAuthorityError>() {
             return Err(error);
         }
@@ -181,8 +244,8 @@ pub fn send_with_receipts<'a>(
             binding_path.display()
         );
     }
-    emit_send_escalation(binding_path, binding, message, &result);
-    result
+    emit_send_escalation(binding_path, binding, message, result);
+    Ok(())
 }
 
 pub(crate) fn emit_send_escalation(
@@ -211,52 +274,76 @@ fn build_send_escalation(
     category: crate::decisions::message_protocol::ReceiptCategory,
     failure_kind: &str,
 ) -> Option<crate::escalation::RaiseInput> {
-    use crate::decisions::message_protocol::ReceiptCategory;
-    use crate::escalation::{EscalationKind, RaiseInput};
-    let bid = dedup::binding_id(binding);
-    let recipient_instance = binding
+    let (kind, prefix, summary) =
+        classify_send_escalation(binding, message, category, failure_kind)?;
+    let bid = binding.effective_binding_id();
+    let instance = binding
         .member(&message.to)
         .ok()
         .map(|m| m.context.instance.clone());
+    Some(crate::escalation::RaiseInput {
+        team: binding.team.clone(),
+        kind,
+        dedup_key: format!("{prefix}:{bid}:{}", message.id),
+        role: message.to.clone(),
+        instance,
+        message_id: Some(message.id.clone()),
+        summary,
+        detail: serde_json::json!({
+            "from": message.from,
+            "to": message.to,
+            "message_id": message.id,
+            "failure_kind": failure_kind,
+        }),
+    })
+}
+
+fn classify_send_escalation(
+    binding: &Binding,
+    message: &Message,
+    category: crate::decisions::message_protocol::ReceiptCategory,
+    failure_kind: &str,
+) -> Option<(crate::escalation::EscalationKind, &'static str, String)> {
+    use crate::decisions::message_protocol::ReceiptCategory;
+    use crate::escalation::EscalationKind;
     if category == ReceiptCategory::Unconfirmed {
-        return Some(RaiseInput {
-            team: binding.team.clone(),
-            kind: EscalationKind::UnconfirmedDelivery,
-            dedup_key: format!("unconfirmed:{bid}:{}", message.id),
-            role: message.to.clone(),
-            instance: recipient_instance,
-            message_id: Some(message.id.clone()),
-            summary: format!(
+        return Some((
+            EscalationKind::UnconfirmedDelivery,
+            "unconfirmed",
+            format!(
                 "unconfirmed delivery {} -> {} ({failure_kind})",
                 message.from, message.to
             ),
-            detail: serde_json::json!({
-                "from": message.from,
-                "to": message.to,
-                "message_id": message.id,
-                "failure_kind": failure_kind,
-            }),
-        });
+        ));
+    }
+    classify_pre_submit_escalation(binding, message, failure_kind)
+}
+
+fn classify_pre_submit_escalation(
+    binding: &Binding,
+    message: &Message,
+    failure_kind: &str,
+) -> Option<(crate::escalation::EscalationKind, &'static str, String)> {
+    use crate::escalation::EscalationKind;
+    if binding.remote.is_some() && failure_kind == "session_changed" {
+        return Some((
+            EscalationKind::SessionRejected,
+            "remote_session_rejected",
+            format!(
+                "remote target session changed for {} -> {} (id={})",
+                message.from, message.to, message.id
+            ),
+        ));
     }
     if binding.adapter() == crate::host::HostAdapter::Orca && failure_kind == "agent_blocked" {
-        return Some(RaiseInput {
-            team: binding.team.clone(),
-            kind: EscalationKind::OrcaPromptBlocked,
-            dedup_key: format!("orca_prompt_blocked:{bid}:{}", message.id),
-            role: message.to.clone(),
-            instance: recipient_instance,
-            message_id: Some(message.id.clone()),
-            summary: format!(
+        return Some((
+            EscalationKind::OrcaPromptBlocked,
+            "orca_prompt_blocked",
+            format!(
                 "Orca prompt blocked for {} -> {} (id={})",
                 message.from, message.to, message.id
             ),
-            detail: serde_json::json!({
-                "from": message.from,
-                "to": message.to,
-                "message_id": message.id,
-                "failure_kind": failure_kind,
-            }),
-        });
+        ));
     }
     None
 }
@@ -330,6 +417,17 @@ fn dispatcher_only<'a>(binding: &'a Binding, transport: &impl Transport) -> Resu
     binding.guard()?;
     Ok(recipient)
 }
+/// Deliver one already-authorized message directly into a verified local bound member
+/// (used by `crewmoor receive` to reuse the exact local HostAdapter and Envelope rendering).
+pub(crate) fn deliver_local_target<'a>(
+    binding: &'a Binding,
+    recipient: &'a Member,
+    message: &'a Message,
+    transport: &impl Transport,
+) -> Result<Receipt<'a>> {
+    do_send(binding, recipient, message, None, false, transport)
+}
+
 fn do_send<'a>(
     binding: &'a Binding,
     recipient: &'a Member,
@@ -630,11 +728,23 @@ pub(crate) fn recheck_bound(
     transport: &impl Transport,
 ) -> Result<()> {
     binding.guard()?;
+    recheck_bound_members(binding, is_halt, transport)?;
+    binding.guard()
+}
+
+fn recheck_bound_members(
+    binding: &Binding,
+    is_halt: bool,
+    transport: &impl Transport,
+) -> Result<()> {
+    if binding.remote.is_some() {
+        return binding.check(binding.local_member(), transport);
+    }
     binding.check(&binding.dispatcher, transport)?;
     if !is_halt {
         binding.check(&binding.worker, transport)?;
     }
-    binding.guard()
+    Ok(())
 }
 fn pre_write_refusal(error: &(dyn std::error::Error + 'static)) -> Option<String> {
     let native = error.downcast_ref::<crate::failure::NativeFailure>()?;
@@ -822,6 +932,10 @@ mod tests {
             id: "m-oversize".into(),
             from: "lead".into(),
             to: "worker".into(),
+            from_host: None,
+            to_host: None,
+            from_session_ref: None,
+            to_session_ref: None,
             reply_to: None,
             content: "notice".into(),
             handoff: None,
@@ -920,6 +1034,7 @@ mod tests {
                     process: None,
                 },
             },
+            remote: None,
         }
     }
 }

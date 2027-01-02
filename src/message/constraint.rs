@@ -32,20 +32,37 @@ pub(super) fn load(binding: &Binding, path: &Path) -> Result<Team> {
             path.display()
         )
     })?)?;
+    verify_team_identity(binding, &team)?;
+    verify_bound_roles(binding, &team)?;
+    Ok(team)
+}
+
+fn verify_team_identity(binding: &Binding, team: &Team) -> Result<()> {
     if team.team != binding.team
-        || team.dispatcher != binding.dispatcher.context.registration.role
         || team.runtime != binding.config.runtime
         || team.feedback_registry != binding.config.feedback_registry
     {
         return Err("running team configuration does not match binding".into());
     }
-    for member in [&binding.dispatcher, &binding.worker] {
-        let role = &member.context.registration.role;
-        if team.roles.iter().filter(|r| &r.role == role).count() != 1 {
-            return Err(
-                format!("running team configuration must contain bound role {role} once").into(),
-            );
-        }
+    if binding.remote.is_none() && team.dispatcher != binding.dispatcher.context.registration.role {
+        return Err("running team configuration does not match binding".into());
     }
-    Ok(team)
+    Ok(())
+}
+
+fn verify_bound_roles(binding: &Binding, team: &Team) -> Result<()> {
+    if binding.remote.is_some() {
+        return require_role_once(team, &binding.local_member().context.registration.role);
+    }
+    require_role_once(team, &binding.dispatcher.context.registration.role)?;
+    require_role_once(team, &binding.worker.context.registration.role)
+}
+
+fn require_role_once(team: &Team, role: &str) -> Result<()> {
+    if team.roles.iter().filter(|r| r.role == role).count() != 1 {
+        return Err(
+            format!("running team configuration must contain bound role {role} once").into(),
+        );
+    }
+    Ok(())
 }

@@ -20,6 +20,7 @@ pub mod process;
 pub mod project;
 pub mod project_contract;
 pub mod record;
+pub mod remote;
 pub mod team;
 pub mod tool_policy;
 pub mod trace;

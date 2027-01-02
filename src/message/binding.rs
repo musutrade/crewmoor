@@ -330,6 +330,8 @@ pub struct Binding {
     pub host_binding: HostBindingState,
     pub dispatcher: Member,
     pub worker: Member,
+    /// Optional non-shared-filesystem remote peer endpoint descriptor (Schema v2, Issue #156).
+    pub remote: Option<crate::remote::RemotePeerBinding>,
 }
 
 #[derive(Deserialize)]
@@ -355,6 +357,8 @@ struct BindingV2 {
     host_binding: HostBindingState,
     dispatcher: MemberV2,
     worker: MemberV2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<crate::remote::RemotePeerBinding>,
 }
 
 fn binding_from_v1(v1: BindingV1) -> std::result::Result<Binding, String> {
@@ -370,6 +374,7 @@ fn binding_from_v1(v1: BindingV1) -> std::result::Result<Binding, String> {
         host_binding,
         dispatcher,
         worker,
+        remote: None,
     })
 }
 
@@ -381,6 +386,9 @@ fn binding_from_v2(v2: BindingV2) -> std::result::Result<Binding, String> {
         &v2.dispatcher.host_member,
         &v2.worker.host_member,
     )?;
+    if let Some(ref remote) = v2.remote {
+        remote.validate().map_err(|e| e.to_string())?;
+    }
     Ok(Binding {
         schema_version: v2.schema_version,
         config,
@@ -388,6 +396,7 @@ fn binding_from_v2(v2: BindingV2) -> std::result::Result<Binding, String> {
         host_binding: v2.host_binding,
         dispatcher: member_from_v2(v2.dispatcher),
         worker: member_from_v2(v2.worker),
+        remote: v2.remote,
     })
 }
 
@@ -432,6 +441,7 @@ impl Serialize for Binding {
             host_binding: self.host_binding.clone(),
             dispatcher: member_to_v2(&self.dispatcher),
             worker: member_to_v2(&self.worker),
+            remote: self.remote.clone(),
         };
         wire.serialize(serializer)
     }
@@ -558,9 +568,93 @@ impl Binding {
             host_binding,
             dispatcher,
             worker,
+            remote: None,
         };
         result.guard()?;
         Ok(result)
+    }
+
+    /// Return this host's local member (for remote bindings, honors `remote.local_side`).
+    pub fn local_member(&self) -> &Member {
+        match self.remote.as_ref().map(|r| r.local_side) {
+            Some(crate::remote::RemoteLocalSide::Worker) => &self.worker,
+            _ => &self.dispatcher,
+        }
+    }
+
+    /// Resolve the local target member for `crewmoor receive` against `(target_host_id, target_role)`.
+    pub fn local_member_for_receive(&self, host_id: &str, role: &str) -> Result<&Member> {
+        if let Some(remote) = &self.remote {
+            if remote.local_address.host_id != host_id || remote.local_address.role != role {
+                return Err(format!(
+                    "target binding local endpoint {} disagrees with receive target {host_id}/{role}",
+                    remote.local_address.display_short()
+                )
+                .into());
+            }
+            return Ok(self.local_member());
+        }
+        self.member(role)
+    }
+
+    /// Effective binding identifier (explicit remote `binding_id` or canonical local tuple).
+    pub fn effective_binding_id(&self) -> String {
+        match &self.remote {
+            Some(remote) => remote.binding_id.clone(),
+            None => super::dedup::binding_id(self),
+        }
+    }
+
+    pub fn dispatcher_host(&self) -> Option<&str> {
+        let remote = self.remote.as_ref()?;
+        match remote.local_side {
+            crate::remote::RemoteLocalSide::Dispatcher => Some(&remote.local_address.host_id),
+            crate::remote::RemoteLocalSide::Worker => Some(&remote.remote_address.host_id),
+        }
+    }
+
+    pub fn worker_host(&self) -> Option<&str> {
+        let remote = self.remote.as_ref()?;
+        match remote.local_side {
+            crate::remote::RemoteLocalSide::Dispatcher => Some(&remote.remote_address.host_id),
+            crate::remote::RemoteLocalSide::Worker => Some(&remote.local_address.host_id),
+        }
+    }
+
+    pub fn dispatcher_session_ref(&self) -> Option<&str> {
+        match &self.remote {
+            Some(remote) => match remote.local_side {
+                crate::remote::RemoteLocalSide::Dispatcher => self
+                    .dispatcher
+                    .native_session
+                    .as_deref()
+                    .or(remote.local_address.session_ref.as_deref()),
+                crate::remote::RemoteLocalSide::Worker => remote
+                    .remote_address
+                    .session_ref
+                    .as_deref()
+                    .or(self.dispatcher.native_session.as_deref()),
+            },
+            None => self.dispatcher.native_session.as_deref(),
+        }
+    }
+
+    pub fn worker_session_ref(&self) -> Option<&str> {
+        match &self.remote {
+            Some(remote) => match remote.local_side {
+                crate::remote::RemoteLocalSide::Dispatcher => remote
+                    .remote_address
+                    .session_ref
+                    .as_deref()
+                    .or(self.worker.native_session.as_deref()),
+                crate::remote::RemoteLocalSide::Worker => self
+                    .worker
+                    .native_session
+                    .as_deref()
+                    .or(remote.local_address.session_ref.as_deref()),
+            },
+            None => self.worker.native_session.as_deref(),
+        }
     }
 
     pub fn member(&self, role: &str) -> Result<&Member> {
@@ -572,6 +666,9 @@ impl Binding {
 
     pub fn guard(&self) -> Result<()> {
         validate_schema_version(self.schema_version, "binding")?;
+        if let Some(ref remote) = self.remote {
+            remote.validate()?;
+        }
         self.adapter().guard_binding_socket(self)
     }
 

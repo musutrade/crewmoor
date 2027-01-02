@@ -127,6 +127,11 @@ impl Collector {
             timestamp_ms: ts,
             kind: "rotation",
             role: role.into(),
+            host_id: None,
+            session_ref: None,
+            target_host_id: None,
+            target_role: None,
+            target_session_ref: None,
             instance: inst_label.clone(),
             generation: Some(seq),
             message_id: None,
@@ -325,6 +330,17 @@ fn receipt_to_trace_event(
         timestamp_ms: rec.recorded_ms,
         kind,
         role: rec.from.clone(),
+        host_id: rec.from_host.clone(),
+        session_ref: rec
+            .from_session_ref
+            .as_deref()
+            .map(|s| redact_instance(s, sanitize)),
+        target_host_id: rec.to_host.clone(),
+        target_role: Some(rec.to.clone()),
+        target_session_ref: rec
+            .to_session_ref
+            .as_deref()
+            .map(|s| redact_instance(s, sanitize)),
         instance: inst,
         generation,
         message_id: Some(rec.id.clone()),
@@ -343,7 +359,9 @@ fn receipt_to_trace_event(
 }
 
 fn format_receipt_detail(rec: &ReceiptRecord) -> String {
-    let mut parts = format!("{} -> {} id={}", rec.from, rec.to, rec.id);
+    let from = crate::remote::format_endpoint(rec.from_host.as_deref(), &rec.from);
+    let to = crate::remote::format_endpoint(rec.to_host.as_deref(), &rec.to);
+    let mut parts = format!("{from} -> {to} id={}", rec.id);
     if let Some(tr) = &rec.transport {
         parts.push_str(&format!(" [{tr}]"));
     } else if let Some(fk) = &rec.failure_kind {
@@ -373,6 +391,12 @@ fn feedback_to_trace_event(
         timestamp_ms: ev.received_ms,
         kind,
         role: role.into(),
+        host_id: None,
+        session_ref: (!ev.native_session_id.is_empty())
+            .then(|| redact_instance(&ev.native_session_id, sanitize)),
+        target_host_id: None,
+        target_role: None,
+        target_session_ref: None,
         instance: Some(redact_instance(instance, sanitize)),
         generation,
         message_id: None,
@@ -405,6 +429,11 @@ fn escalation_raised_event(rec: &EscalationRecord, sanitize: bool) -> TraceEvent
         timestamp_ms: rec.recorded_ms,
         kind: "escalation_raised",
         role: rec.role.clone(),
+        host_id: None,
+        session_ref: None,
+        target_host_id: None,
+        target_role: None,
+        target_session_ref: None,
         instance: rec
             .instance
             .as_deref()
@@ -436,6 +465,11 @@ fn escalation_acked_event(ack: &AckRecord, role: &str, sanitize: bool) -> TraceE
         timestamp_ms: ack.acked_ms,
         kind: "escalation_acked",
         role: role.to_owned(),
+        host_id: None,
+        session_ref: None,
+        target_host_id: None,
+        target_role: None,
+        target_session_ref: None,
         instance: None,
         generation: None,
         message_id: None,
@@ -460,6 +494,11 @@ fn escalation_sink_event(res: &SinkResultRecord, role: &str) -> TraceEvent {
         timestamp_ms: res.attempted_ms,
         kind: "escalation_sink",
         role: role.to_owned(),
+        host_id: None,
+        session_ref: None,
+        target_host_id: None,
+        target_role: None,
+        target_session_ref: None,
         instance: None,
         generation: None,
         message_id: None,

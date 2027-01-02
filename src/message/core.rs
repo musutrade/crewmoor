@@ -159,12 +159,24 @@ pub fn submitted(
         .ok_or("missing core send acceptance turn")?;
     binding.guard()?;
     instance(&binding.config, transport)?;
+    recheck_submitted_members(binding, is_halt, transport)?;
+    binding.guard()?;
+    Ok(turn)
+}
+
+fn recheck_submitted_members(
+    binding: &Binding,
+    is_halt: bool,
+    transport: &impl Transport,
+) -> Result<()> {
+    if binding.remote.is_some() {
+        return binding.check(binding.local_member(), transport);
+    }
     binding.check(&binding.dispatcher, transport)?;
     if !is_halt {
         binding.check(&binding.worker, transport)?;
     }
-    binding.guard()?;
-    Ok(turn)
+    Ok(())
 }
 pub(crate) fn antigravity_trigger(
     binding: &Binding,

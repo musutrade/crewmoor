@@ -848,6 +848,10 @@ fn scoped_allow_rule_audits_prunes_expired_converges_on_rotate_and_status_checks
         id: "msg-handoff-1".into(),
         from: "worker".into(),
         to: "lead".into(),
+        from_host: None,
+        to_host: None,
+        from_session_ref: None,
+        to_session_ref: None,
         reply_to: None,
         content: "audit complete".into(),
         handoff: Some(HandoffClaim {
@@ -1194,5 +1198,6 @@ fn sample_binding_for_team(team: &Team, team_dir: &Path, sock: &Path) -> Binding
             native_session: Some("sess-worker".into()),
             opencode: None,
         },
+        remote: None,
     }
 }
